@@ -140,6 +140,97 @@ def compute_supertrend_series(
     return supertrend, direction
 
 
+def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_LENGTH) -> IndicatorSnapshot:
+    """
+    Initialize recursive state variables from a warmup buffer.
+    Matches Pine Script's initial SMA seeding logic.
+    """
+    if len(candles) < length + 1:
+        return IndicatorSnapshot()
+
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    
+    # 1. RMA Seed (SMA of first 'length' bars)
+    tr_raw = []
+    gain_raw = []
+    loss_raw = []
+    plus_dm_raw = []
+    minus_dm_raw = []
+    
+    for i in range(1, length + 1):
+        c, pc = closes[i], closes[i-1]
+        h, ph = highs[i], highs[i-1]
+        l, pl = lows[i], lows[i-1]
+        
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        tr_raw.append(tr)
+        
+        change = c - pc
+        gain_raw.append(max(change, 0))
+        loss_raw.append(max(-change, 0))
+        
+        up = h - ph
+        down = pl - l
+        plus_dm_raw.append(up if (up > down and up > 0) else 0.0)
+        minus_dm_raw.append(down if (down > up and down > 0) else 0.0)
+
+    # Calculate initial averages (SMA)
+    tr_rma = sum(tr_raw) / length
+    gain_rma = sum(gain_raw) / length
+    loss_rma = sum(loss_raw) / length
+    plus_rma = sum(plus_dm_raw) / length
+    minus_rma = sum(minus_dm_raw) / length
+    
+    # DMI/ADX initial DX
+    plus_di = (100.0 * plus_rma / tr_rma) if tr_rma > 0 else 0.0
+    minus_di = (100.0 * minus_rma / tr_rma) if tr_rma > 0 else 0.0
+    dx = 0.0
+    if (plus_di + minus_di) > 0:
+        dx = 100.0 * abs(plus_di - minus_di) / (plus_di + minus_di)
+    
+    from app.strategy.types import RecursiveState
+    atr_rma = tr_rma
+    
+    # VWAP seed
+    tp_series = [(highs[i] + lows[i] + closes[i]) / 3.0 for i in range(length + 1)]
+    vol_series = [candles[i].get("total_volume", candles[i].get("volume", 0)) for i in range(length + 1)]
+    pv_sum = sum(tp * vol for tp, vol in zip(tp_series, vol_series))
+    v_sum = sum(vol_series)
+    
+    state = RecursiveState(
+        rsi_avg_gain=gain_rma,
+        rsi_avg_loss=loss_rma,
+        adx_tr_rma=tr_rma,
+        adx_plus_rma=plus_rma,
+        adx_minus_rma=minus_rma,
+        adx_rma=dx,
+        atr_rma=atr_rma,
+        st_upper=(highs[length] + lows[length]) / 2 + SUPERTREND_FACTOR * atr_rma,
+        st_lower=(highs[length] + lows[length]) / 2 - SUPERTREND_FACTOR * atr_rma,
+        st_dir=1 if closes[length] > ((highs[length] + lows[length]) / 2) else -1,
+        vwap_pv_sum=pv_sum,
+        vwap_v_sum=v_sum,
+        vwma_buffer=[(closes[i], vol_series[i]) for i in range(length - VWMA_LENGTH + 1, length + 1)] if length >= VWMA_LENGTH else [(closes[i], vol_series[i]) for i in range(len(closes))],
+        vwap_session_date=candles[-1].get("date", "")[:10]
+    )
+    state.st_val = state.st_lower if state.st_dir == 1 else state.st_upper
+    
+    # EMA seed (SMA)
+    ema_val = sum(closes[:length]) / length
+    state.ema_val = ema_val
+    
+    return IndicatorSnapshot(
+        rsi=100 - (100 / (1 + (gain_rma/loss_rma))) if loss_rma > 0 else 100,
+        plus_di=plus_di,
+        minus_di=minus_di,
+        adx=dx,
+        ema=ema_val,
+        recursive_state=state
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full indicator computation for a series of straddle candles
 # ---------------------------------------------------------------------------
@@ -259,62 +350,6 @@ def get_snapshot_at(
         supertrend=_val("supertrend"),
         supertrend_direction=_int_val("supertrend_dir"),
     )
-
-
-# ---------------------------------------------------------------------------
-# Crossover / crossunder helpers — matches Pine Script ta.crossover()
-# ---------------------------------------------------------------------------
-
-def crossover(series: list[float | None], threshold: float, bar: int) -> bool:
-    """True when series crosses above threshold at the given bar."""
-    if bar < 1 or bar >= len(series):
-        return False
-    curr = series[bar]
-    prev = series[bar - 1]
-    if curr is None or prev is None:
-        return False
-    return curr > threshold and prev <= threshold
-
-
-def crossunder(series: list[float | None], threshold: float, bar: int) -> bool:
-    """True when series crosses below threshold at the given bar."""
-    if bar < 1 or bar >= len(series):
-        return False
-    curr = series[bar]
-    prev = series[bar - 1]
-    if curr is None or prev is None:
-        return False
-    return curr < threshold and prev >= threshold
-
-
-def series_crossover(
-    series_a: list[float | None],
-    series_b: list[float | None],
-    bar: int,
-) -> bool:
-    """True when series_a crosses above series_b at the given bar."""
-    if bar < 1 or bar >= len(series_a) or bar >= len(series_b):
-        return False
-    a_curr, a_prev = series_a[bar], series_a[bar - 1]
-    b_curr, b_prev = series_b[bar], series_b[bar - 1]
-    if any(v is None for v in (a_curr, a_prev, b_curr, b_prev)):
-        return False
-    return a_curr > b_curr and a_prev <= b_prev
-
-
-def series_crossunder(
-    series_a: list[float | None],
-    series_b: list[float | None],
-    bar: int,
-) -> bool:
-    """True when series_a crosses below series_b at the given bar."""
-    if bar < 1 or bar >= len(series_a) or bar >= len(series_b):
-        return False
-    a_curr, a_prev = series_a[bar], series_a[bar - 1]
-    b_curr, b_prev = series_b[bar], series_b[bar - 1]
-    if any(v is None for v in (a_curr, a_prev, b_curr, b_prev)):
-        return False
-    return a_curr < b_curr and a_prev >= b_prev
 
 
 # ---------------------------------------------------------------------------

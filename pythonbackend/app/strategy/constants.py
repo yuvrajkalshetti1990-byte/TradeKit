@@ -84,7 +84,7 @@ def get_index_config(index: IndexType) -> IndexConfig:
 # ---------------------------------------------------------------------------
 
 INDICATOR_LENGTH = 14        # RSI, DMI, ADX, CHOP period
-ROC_LENGTH = 9               # Rate of Change period
+ROC_LENGTH = 14              # Rate of Change period (Pine: ta.roc(_c, 14))
 EMA_LENGTH = 20              # EMA period
 VWMA_LENGTH = 35             # VWMA period (from settings UI default)
 VWAP_ANCHOR = "Session"      # VWAP anchoring (daily reset)

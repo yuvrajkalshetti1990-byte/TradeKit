@@ -21,6 +21,7 @@ from app.strategy.strategy_runner import (
     stop_runner,
 )
 from app.strategy.types import IndexType
+from app.models.market_model import is_market_open
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
@@ -65,9 +66,11 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
             "status": "success",
             "data": {
                 "engineRunning": False,
+                "marketOpen": is_market_open(),
                 "index": index,
                 "message": "Engine not started",
                 "config": config.to_dict(),
+                "strikes": {},
                 "account": {
                     "initialCapital": config.initial_capital,
                     "currentCapital": config.initial_capital,
@@ -78,7 +81,9 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
             },
         }
 
-    return {"status": "success", "data": runner.get_status()}
+    status = runner.get_status()
+    status["marketOpen"] = is_market_open()
+    return {"status": "success", "data": status}
 
 
 @router.post("/start")
@@ -133,7 +138,7 @@ async def strategy_stop(request: StopRequest) -> dict[str, Any]:
             "data": {"message": f"Engine not running for {request.index}"},
         }
 
-    await stop_runner(idx, square_off=request.squareOff)
+    await stop_runner(idx, square_off=request.squareOff, shutdown_reason="CLEAN_STOP")
     logger.info(f"Strategy engine stopped for {request.index}")
 
     return {
@@ -466,3 +471,76 @@ async def get_validation_summary(index: str = "NIFTY") -> dict[str, Any]:
             "status": "error",
             "message": str(e)
         }
+
+
+@router.get("/v1/strategy/table-snapshot")
+async def get_table_snapshot(index: str = "NIFTY"):
+    runner = get_runner(IndexType[index])
+    if not runner or not runner.is_running:
+        return {"status": "engine_down", "last_snapshot_ts": None, "data": None}
+    
+    from app.strategy.regime_engine import classify_ind_reg
+    rows = []
+    for label, strike in runner.strikes.items():
+        rows.append({
+            "strike":     strike.strike_price,
+            "indicators": {
+                "rsi":      _r(ind.rsi),
+                "roc":      _r(ind.roc),
+                "plusDI":   _r(ind.plus_di),
+                "minusDI":  _r(ind.minus_di),
+                "adx":      _r(ind.adx),
+                "chop":     _r(ind.chop),
+                "ema":      _r(ind.ema),
+                "vwap":     _r(ind.vwap),
+                "vwma":     _r(ind.vwma),
+                "supertrend": _r(ind.supertrend),
+                "supertrendDir": ind.supertrend_direction,
+            },
+        })
+
+    return {
+        "status": "success",
+        "data": {
+            "engineRunning": runner.state.engine_running,
+            "isWarmingUp":   runner.state.is_warming_up,
+            "barIndex":      runner.state.bar_index,
+            "currentTime":   runner.state.current_time.isoformat() if runner.state.current_time else None,
+            "strikes":       strikes_out,
+        },
+    }
+
+
+@router.get("/parity-diff")
+async def parity_diff(index: str = "NIFTY", bars: int = 10) -> dict[str, Any]:
+    """
+    Bar-by-bar parity diff engine.
+
+    Returns the last N bars of engine state for each strike:
+      timestamp | pine_expected | python_value | delta | source_ref
+
+    For: regime, tMode, tType, vwap, vwma, supertrend, lSig, signals.
+    Used to verify parity against Pine Script ground truth.
+    """
+    try:
+        idx = IndexType(index)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
+
+    from app.strategy.parity_diff import get_parity_diff
+    try:
+        result = await get_parity_diff(idx, bars)
+        return {"status": "success", "data": result}
+    except Exception as e:
+        logger.exception(f"Parity diff error: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+def _r(v: float | None, digits: int = 4) -> float | None:
+    """Round indicator value for API output."""
+    if v is None:
+        return None
+    try:
+        return round(float(v), digits)
+    except (TypeError, ValueError):
+        return None

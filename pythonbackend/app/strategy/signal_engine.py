@@ -31,6 +31,7 @@ class SignalResult:
     sell: bool = False
     trig: str = "—"
     panic_long: bool = False
+    cross_event: bool = False
 
 
 @dataclass
@@ -96,8 +97,10 @@ def proc_signal(
     di_m = _nz(bar.di_minus)
     roc = _nz(bar.roc)
 
-    data_ready = ready and ema > 0 and rsi > 0
-    is_choppy = filter_chop and (bar.chop > chop_limit)
+    # DIV-005: Pine uses `not na(_ema) and not na(_rsi)` — checks existence, not sign.
+    # Python `ema > 0` wrongly blocks valid zero values and exact-zero RSI (all-loss bars).
+    data_ready = ready and (bar.ema is not None) and (bar.rsi is not None)
+    is_choppy = filter_chop and (bar.chop is not None and bar.chop > chop_limit)
 
     # --- Panic (always computed) ---
     # Pine: _panicLong = (_safeClose < _safeVWAP) and (_safeVWAP < _safeVWMA)
@@ -131,9 +134,16 @@ def proc_signal(
 
         # New logic (Trend crossover)
         # Pine: _xUnderEMA = ta.crossunder(EMA, VWAP)
-        # Pine: _xUnderVWMA = ta.crossunder(VWMA, VWAP)
-        x_under_ema = (bar.prev_ema >= bar.prev_vwap) and (ema < vwap)
-        x_under_vwma = (bar.prev_vwma >= bar.prev_vwap) and (vwma < vwap)
+        # Pine: _xUnderVWMA = ta.crossunder(VWMA, VWMA)
+        # Pine ta.crossunder returns false if any input is na
+        x_under_ema = False
+        if bar.prev_ema is not None and bar.prev_vwap is not None:
+            x_under_ema = (bar.prev_ema >= bar.prev_vwap) and (ema < vwap)
+            
+        x_under_vwma = False
+        if bar.prev_vwma is not None and bar.prev_vwap is not None:
+            x_under_vwma = (bar.prev_vwma >= bar.prev_vwap) and (vwma < vwap)
+            
         cross_event = x_under_ema or x_under_vwma
 
         if crossover_window == 0:
@@ -199,6 +209,7 @@ def proc_signal(
 
     result.sell = sell_cond
     result.trig = trig_str
+    result.cross_event = cross_event
 
     return result
 

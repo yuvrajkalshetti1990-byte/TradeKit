@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import json
+import logging
 import math
 from datetime import UTC, date, datetime
 from typing import Any
@@ -41,6 +42,7 @@ from app.routes.auth_routes import status_payload
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 SNAPSHOT_FILE = DATA_DIR / "last-close-strikes.json"
@@ -221,428 +223,11 @@ async def translate_straddle_series_self_test():
 
 
 @router.get("/market/strikes")
-async def nifty_strikes(selected_strike: str | None = Query(default=None, alias="selectedStrike")):
-    try:
-        requested_center = _to_float(selected_strike)
-        cached = await read_last_close_snapshot()
-        chain = None
-        intraday = None
-        data_source = "nse"
-
-        if is_connected():
-            try:
-                spot_price = (cached or {}).get("spotPrice")
-                try:
-                    nifty = await fetch_nifty_data()
-                    if nifty and nifty.get("lastPrice"):
-                        spot_price = nifty["lastPrice"]
-                except Exception:
-                    pass
-
-                # --- Fyers Section ---
-                if fyers_model._access_token:
-                    fyers_chain = await asyncio.to_thread(fyers_model.fetch_fyers_option_chain, spot_price, 10)
-                    if fyers_chain and fyers_chain.get("data"):
-                        chain = fyers_chain
-                        data_source = "fyers"
-                        
-                        # Fetch historical candles for each strike to compute indicators
-                        candle_arrays = {}
-                        tasks = []
-                        symbols_to_fetch = []
-                        for row in chain["data"]:
-                            symbols_to_fetch.append(row["CE"]["symbol"])
-                            symbols_to_fetch.append(row["PE"]["symbol"])
-                            
-                        # Limit concurrency to avoid 429s
-                        sem = asyncio.Semaphore(2)
-                        async def throttled_fetch(sym):
-                            async with sem:
-                                res = await fyers_model.fetch_symbol_history(sym)
-                                await asyncio.sleep(0.5) # Small gap
-                                return res
-                                
-                        for sym in symbols_to_fetch:
-                            tasks.append(throttled_fetch(sym))
-                        
-                        histories = await asyncio.gather(*tasks)
-                        now = datetime.now()
-                        today_str = now.strftime("%Y-%m-%d")
-                        
-                        for sym, history in zip(symbols_to_fetch, histories):
-                            candles = []
-                            sym_day_open = None
-                            
-                            # History is already sorted by fetch_symbol_history
-                            # And it is now a list of dicts: {"date": iso, "open": f, ...}
-                            
-                            for c in history:
-                                dt_str = c["date"] # ISO format YYYY-MM-DDTHH:MM:SS
-                                dt_part = dt_str.split("T")[0]
-                                time_part = dt_str.split("T")[1]
-                                hour = int(time_part.split(":")[0])
-                                minute = int(time_part.split(":")[1])
-                                
-                                # First candle of today (>= 09:15)
-                                if dt_part == today_str and sym_day_open is None:
-                                    if hour > 9 or (hour == 9 and minute >= 15):
-                                        sym_day_open = c["open"] # Open price of first candle today
-                                
-                                candles.append({
-                                    "open": c["open"], 
-                                    "high": c["high"], 
-                                    "low": c["low"], 
-                                    "close": c["close"], 
-                                    "volume": c["volume"], 
-                                    "date": dt_str
-                                })
-                            
-                            candle_arrays[sym] = candles
-                            
-                            # Store day open and populate openPrice
-                            for row in chain["data"]:
-                                if row["CE"]["symbol"] == sym:
-                                    row["CE"]["openPrice"] = sym_day_open or (candles[-1]["open"] if candles else 0)
-                                if row["PE"]["symbol"] == sym:
-                                    row["PE"]["openPrice"] = sym_day_open or (candles[-1]["open"] if candles else 0)
-                                    
-                        chain["candleArrays"] = candle_arrays
-                
-                # --- HDFC Sky Section (as fallback or primary if no Fyers) ---
-                if not chain:
-                    hdfc_chain = await asyncio.wait_for(
-                        fetch_nifty_option_chain(spot_price, 2, requested_center),
-                        timeout=12,
-                    )
-                    if hdfc_chain.get("data"):
-                        chain = hdfc_chain
-                        data_source = "hdfc_sky"
-                
-                try:
-                    intraday = await asyncio.wait_for(fetch_nifty_intraday(), timeout=6)
-                except Exception as intraday_err:
-                    print(f"NSE intraday fetch failed: {intraday_err}")
-            except Exception as conn_err:
-                print(f"Broker fetch failed, falling back to NSE: {conn_err}")
-
-        if not chain:
-            chain = await asyncio.wait_for(fetch_nifty_chain(), timeout=8)
-            if not intraday:
-                try:
-                    intraday = await asyncio.wait_for(fetch_nifty_intraday(), timeout=6)
-                except Exception as intraday_err:
-                    print(f"NSE intraday fetch failed while using NSE chain: {intraday_err}")
-            data_source = "nse"
-
-        if not intraday and is_connected() and get_access_token():
-            try:
-                intraday = await fetch_hdfc_intraday()
-            except Exception:
-                pass
-
-        spot_indicators = normalize_indicators(calculate_all(intraday) if intraday else None)
-
-        if not chain or not chain.get("data"):
-            if cached:
-                cached_payload = usable_cached_payload(cached, spot=None, selected_strike=requested_center)
-                if cached_payload:
-                    return {"status": "success", "connected": is_connected(), "data": cached_payload}
-
-                return {
-                    "status": "success",
-                    "connected": is_connected(),
-                    "data": stale_snapshot_payload(cached, spot=None, indicators=spot_indicators),
-                }
-
-            return {
-                "status": "success",
-                "connected": is_connected(),
-                "data": {
-                    "spotPrice": None,
-                    "selectedStrike": requested_center,
-                    "strikes": [],
-                    "indicators": spot_indicators,
-                    "marketOpen": False,
-                },
-            }
-
-        spot = chain.get("underlyingValue") or (cached or {}).get("spotPrice")
-        strike_prices = chain.get("strikePrices") or []
-        nearest_expiry = (chain.get("expiryDates") or [None])[0]
-
-        if not strike_prices:
-            if cached:
-                cached_payload = usable_cached_payload(cached, spot=spot, selected_strike=requested_center)
-                if cached_payload:
-                    return {"status": "success", "connected": is_connected(), "data": cached_payload}
-
-                return {
-                    "status": "success",
-                    "connected": is_connected(),
-                    "data": stale_snapshot_payload(cached, spot=spot, indicators=spot_indicators),
-                }
-
-            return {
-                "status": "success",
-                "connected": is_connected(),
-                "data": {
-                    "spotPrice": spot,
-                    "selectedStrike": requested_center,
-                    "strikes": [],
-                    "indicators": spot_indicators,
-                    "marketOpen": False,
-                },
-            }
-
-        from app.strategy.config import StrategyConfig
-        from app.strategy.types import IndexType
-        
-        # Load saved strategy config to get manual strike overrides
-        strat_config = StrategyConfig.load_from_disk(IndexType.NIFTY)
-        enabled_manual_strikes = [s.price for s in strat_config.strikes if s.enabled and s.price > 0]
-        
-        if enabled_manual_strikes:
-            selected_strikes = sorted(list(set(enabled_manual_strikes)))
-            # If we have manual strikes, the "ATM" for indicator display should be the middle one or closest to spot
-            if requested_center is not None:
-                atm_strike = min(selected_strikes, key=lambda s: abs(s - requested_center))
-            else:
-                atm_strike = min(selected_strikes, key=lambda s: abs(s - (spot or s)))
-        else:
-            center_reference = requested_center if requested_center is not None else spot
-            atm_strike = min(strike_prices, key=lambda strike: abs(strike - (center_reference or strike)))
-            selected_strikes = centered_strike_window(strike_prices, atm_strike, 2)
-
-        chain_data = chain.get("data") or []
-        filtered_data = [
-            row
-            for row in chain_data
-            if row.get("strikePrice") in selected_strikes and row.get("expiryDate") == nearest_expiry
-            ]
-
-        if not filtered_data and (cached or {}).get("strikes"):
-            cached_payload = usable_cached_payload(cached, spot=spot, selected_strike=requested_center)
-            if cached_payload:
-                return {"status": "success", "connected": is_connected(), "data": cached_payload}
-
-            return {
-                "status": "success",
-                "connected": is_connected(),
-                "data": stale_snapshot_payload(cached, spot=spot, indicators=spot_indicators),
-            }
-
-        days_to_expiry = _days_to_expiry(nearest_expiry)
-        market_open_by_clock = is_market_hours_ist()
-        raw_rows = []
-        candle_arrays = chain.get("candleArrays") if isinstance(chain.get("candleArrays"), dict) else {}
-        row_indicators_by_strike: dict[float, dict[str, float | None]] = {}
-        combined_candles_by_strike: dict[float, list[dict[str, Any]]] = {}
-        
-
-        for row in filtered_data:
-            strike = row.get("strikePrice")
-            combined_candles = build_combined_premium_candles(row, candle_arrays)
-            combined_candles_by_strike[strike] = combined_candles
-            # Calculate indicators on resampled candles to match strategy timeframe (e.g. 3m or 5m)
-            from app.strategy.constants import NIFTY_CONFIG
-            interval = NIFTY_CONFIG.timeframe_minutes
-            resampled_candles = resample_candles(combined_candles, interval)
-            row_indicators = normalize_indicators(calculate_all_from_candles(resampled_candles))
-            if has_indicator_values(row_indicators):
-                row_indicators_by_strike[strike] = row_indicators
-
-        selected_indicators = row_indicators_by_strike.get(atm_strike)
-        if not has_indicator_values(selected_indicators):
-            selected_indicators = (
-                spot_indicators
-                if has_indicator_values(spot_indicators)
-                else EMPTY_INDICATORS.copy()
-            )
-        if not has_indicator_values(selected_indicators):
-            selected_indicators = EMPTY_INDICATORS.copy()
-
-        for row in filtered_data:
-            ce = row.get("CE") or {}
-            pe = row.get("PE") or {}
-            strike = row.get("strikePrice")
-            row_indicators = row_indicators_by_strike.get(strike)
-            ce_ltp = pick_ltp(ce)
-            pe_ltp = pick_ltp(pe)
-            ce_open = _to_float(ce.get("openPrice")) or 0
-            pe_open = _to_float(pe.get("openPrice")) or 0
-            straddle_open = ce_open + pe_open
-            straddle_close = ce_ltp + pe_ltp
-            change = round(straddle_close - straddle_open, 2)
-            projected_indicators = load_bot_historical_indicators(strike, straddle_close, straddle_open)
-            fallback_indicators = (
-                selected_indicators
-                if has_indicator_values(selected_indicators)
-                else projected_indicators
-            )
-            effective_indicators = row_indicators if has_indicator_values(row_indicators) else fallback_indicators
-
-            ce_iv = _to_float(ce.get("impliedVolatility")) or 0
-            pe_iv = _to_float(pe.get("impliedVolatility")) or 0
-            ce_vol = _to_float(ce.get("totalTradedVolume")) or 0
-            pe_vol = _to_float(pe.get("totalTradedVolume")) or 0
-
-            ce_iv_calc, pe_iv_calc, combined_iv = calculate_combined_iv(
-                spot, strike, days_to_expiry, ce_ltp, pe_ltp, ce_iv, pe_iv
-            )
-
-            chain_ce_delta = _to_float(ce.get("delta", ce.get("callDelta")))
-            chain_pe_delta = _to_float(pe.get("delta", pe.get("putDelta")))
-            combined_delta = calculate_net_delta(
-                spot, strike, days_to_expiry, chain_ce_delta, chain_pe_delta, ce_iv_calc, pe_iv_calc
-            )
-
-            combined_volume = ce_vol + pe_vol
-            c_volume = _format_volume(combined_volume)
-            flow_metrics = calculate_option_flow_metrics(
-                row,
-                combined_candles_by_strike.get(strike) or [],
-                spot,
-                intraday,
-                days_to_expiry,
-                ce_iv_calc,
-                pe_iv_calc,
-                combined_iv,
-                combined_delta,
-            )
-            ce_gain = ce_ltp - ce_open
-            pe_gain = pe_ltp - pe_open
-            lead_leg = "CE" if ce_gain >= pe_gain else "PE"
-            dominance_symbol = "\u25b2" if ce_gain >= pe_gain else "\u25bc"
-            direction_symbol = "\u2191" if straddle_close > straddle_open else "\u2193"
-            lead = f"{lead_leg} {dominance_symbol} {direction_symbol}"
-
-            regime = calc_regime(straddle_close, straddle_open, ce_gain, pe_gain)
-            ind_reg = calc_ind_reg(
-                effective_indicators.get("rsi"),
-                effective_indicators.get("plusDI"),
-                effective_indicators.get("minusDI"),
-                effective_indicators.get("adx"),
-            )
-            t_mode = calc_mode(
-                effective_indicators.get("rsi"),
-                effective_indicators.get("plusDI"),
-                effective_indicators.get("minusDI"),
-                effective_indicators.get("adx"),
-            )
-            t_type = calc_trade_type(
-                t_mode,
-                effective_indicators.get("chop"),
-                straddle_close,
-                straddle_open,
-                ce_gain,
-                pe_gain,
-            )
-
-            # Calculate dynamic pricing based on indicators
-            from app.models.price_calculator import calculate_dynamic_premium
-            dynamic_pricing = calculate_dynamic_premium(
-                ce_close=ce_ltp,
-                pe_close=pe_ltp,
-                roc=effective_indicators.get("roc"),
-                rsi=effective_indicators.get("rsi"),
-                plus_di=effective_indicators.get("plusDI"),
-                minus_di=effective_indicators.get("minusDI"),
-                adx=effective_indicators.get("adx"),
-                chop=effective_indicators.get("chop"),
-            )
-
-            raw_rows.append(
-                {
-                    "strike": strike,
-                    "cIV": combined_iv,
-                    "open": round(straddle_open, 2),
-                    "ltp": round(straddle_close, 2),
-                    "ce": round(ce_ltp, 2),
-                    "pe": round(pe_ltp, 2),
-                    "change": change,
-                    "lead": lead,
-                    "cDelta": round(combined_delta, 2),
-                    "cVolume": c_volume,
-                    "ivChange": flow_metrics["ivChange"],
-                    "netDelta": flow_metrics["netDelta"],
-                    "deltaChange": flow_metrics["deltaChange"],
-                    "volumeSurge": flow_metrics["volumeSurge"],
-                    "currentVolume": flow_metrics["currentVolume"],
-                    "avgVolume20": flow_metrics["avgVolume20"],
-                    "regime": regime,
-                    "indReg": ind_reg,
-                    "tMode": t_mode,
-                    "tType": t_type,
-                    "isATM": strike == atm_strike,
-                    "combinedIV": combined_iv,
-                    "combinedDelta": combined_delta,
-                    "combinedVolume": combined_volume,
-                    "indicators": row_indicators if has_indicator_values(row_indicators) else effective_indicators,
-                    "indicatorSource": "strike_candles" if has_indicator_values(row_indicators) else "bot_price_projected_3m",
-                    "dynamicPricing": dynamic_pricing,
-                }
-            )
-
-        strikes = merge_rows_with_fallback(raw_rows, (cached or {}).get("strikes") or [])
-        cached_indicators = select_cached_indicators(
-            cached,
-            atm_strike,
-            allow_global=requested_center is None,
-        )
-        resolved_indicators = (
-            selected_indicators
-            if has_indicator_values(selected_indicators)
-            else cached_indicators
-        )
-        if not has_indicator_values(resolved_indicators):
-            resolved_indicators = EMPTY_INDICATORS.copy()
-
-        if strikes:
-            await write_last_close_snapshot(
-                {
-                    "spotPrice": spot,
-                    "atmStrike": atm_strike,
-                    "selectedStrike": atm_strike,
-                    "expiry": nearest_expiry,
-                    "daysToExpiry": days_to_expiry,
-                    "strikes": strikes,
-                    "indicators": resolved_indicators,
-                    "cachedAt": _iso_now(),
-                }
-            )
-
-        return {
-            "status": "success",
-            "connected": is_connected(),
-            "data": {
-                "spotPrice": spot,
-                "atmStrike": atm_strike,
-                "selectedStrike": atm_strike,
-                "expiry": nearest_expiry,
-                "daysToExpiry": days_to_expiry,
-                "strikes": strikes,
-                "indicators": resolved_indicators,
-                "marketOpen": market_open_by_clock,
-                "fallbackSource": data_source,
-            },
-        }
-    except Exception as err:
-        print(f"Error fetching strike data: {err}")
-
-        cached = await read_last_close_snapshot()
-        if cached:
-            cached_payload = usable_cached_payload(cached, spot=None, selected_strike=requested_center)
-            if cached_payload:
-                return {"status": "success", "connected": is_connected(), "data": cached_payload}
-
-            return {
-                "status": "success",
-                "connected": is_connected(),
-                "data": stale_snapshot_payload(cached, spot=None, indicators=None),
-            }
-
-        return JSONResponse({"status": "error", "connected": is_connected(), "message": str(err)}, status_code=500)
-
+async def get_strikes_deprecated():
+    raise HTTPException(
+        status_code=410,
+        detail="REMOVED: Use /v1/strategy/table-snapshot"
+    )
 
 @router.get("/market/strikes/detail")
 async def strike_detail(strike: float = Query(...), ce_ltp: float = Query(...), pe_ltp: float = Query(...)):
@@ -817,7 +402,6 @@ def build_combined_premium_candles(
     candle_arrays: dict[str, dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
     candle_arrays = candle_arrays or {}
-    strike = option_row.get("strikePrice")
     ce_symbol = ((option_row or {}).get("CE") or {}).get("tradingsymbol") or ((option_row or {}).get("CE") or {}).get("symbol")
     pe_symbol = ((option_row or {}).get("PE") or {}).get("tradingsymbol") or ((option_row or {}).get("PE") or {}).get("symbol")
     
@@ -827,73 +411,27 @@ def build_combined_premium_candles(
     pe_val = candle_arrays.get(pe_symbol)
     pe_candles = pe_val.get("candles") if isinstance(pe_val, dict) else pe_val
     
-
     if not ce_candles or not pe_candles:
         return []
 
-    def parse_date(value: Any) -> datetime | None:
-        if not isinstance(value, str):
-            return None
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            try:
-                return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                return None
-
-    pe_by_date: dict[str, list[dict[str, Any]]] = {}
-    pe_pending: list[dict[str, Any]] = []
-    for candle in pe_candles:
-        date_key = candle.get("date")
-        if date_key is not None:
-            pe_by_date.setdefault(date_key, []).append(candle)
-        pe_pending.append(candle)
-
+    # Map PE candles by date for O(1) lookup
+    pe_map = {c.get("date"): c for c in pe_candles if c.get("date")}
+    
     combined: list[dict[str, Any]] = []
-    match_count = 0
-    fallback_count = 0
-    for index, ce in enumerate(ce_candles):
-        pe = None
+    
+    # STRICT TIMESTAMP ALIGNMENT: Only combine if both legs exist for the exact same second
+    for ce in ce_candles:
         ce_date = ce.get("date")
-        if ce_date is not None:
-            candidates = pe_by_date.get(ce_date) or []
-            if candidates:
-                pe = candidates.pop(0)
-                if pe in pe_pending:
-                    pe_pending.remove(pe)
-                match_count += 1
-
-        if pe is None and pe_pending:
-            ce_ts = parse_date(ce_date)
-            if ce_ts is not None:
-                nearest_index = None
-                nearest_delta = None
-                for idx, cand in enumerate(pe_pending):
-                    cand_ts = parse_date(cand.get("date"))
-                    if cand_ts is None:
-                        continue
-                    delta = abs((cand_ts - ce_ts).total_seconds())
-                    if nearest_delta is None or delta < nearest_delta:
-                        nearest_delta = delta
-                        nearest_index = idx
-                if nearest_index is not None and nearest_delta is not None and nearest_delta <= 120:
-                    pe = pe_pending.pop(nearest_index)
-                    fallback_count += 1
-
-        if pe is None and len(pe_candles) == len(ce_candles):
-            pe = pe_candles[index]
-            if pe in pe_pending:
-                pe_pending.remove(pe)
-            fallback_count += 1
-
-        if not pe:
+        if not ce_date:
             continue
-
-        try:
-            combined.append(build_straddle_candle({"ce": ce, "pe": pe, "datetime": ce.get("date")}))
-        except ValueError:
-            continue
+            
+        pe = pe_map.get(ce_date)
+        if pe:
+            try:
+                # build_straddle_candle handles the OHLC combination logic
+                combined.append(build_straddle_candle({"ce": ce, "pe": pe, "datetime": ce_date}))
+            except ValueError:
+                continue
 
     return combined
 
@@ -1064,6 +602,8 @@ def normalize_indicators(indicators: dict[str, Any] | None) -> dict[str, float |
         "plusDI": _to_float(source.get("plusDI", source.get("di_plus"))),
         "adx": _to_float(source.get("adx")),
         "chop": _to_float(source.get("chop")),
+        "supertrend": _to_float(source.get("supertrend")),
+        "st_dir": _to_float(source.get("st_dir", source.get("supertrend_dir"))),
     }
 
 
