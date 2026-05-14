@@ -478,14 +478,15 @@ class StrategyRunner:
                 regime=regime_str,
                 vwap_scope_en=self.config.logic.restrict_vwap_scope,
                 vwap_scope_me=self.config.logic.vwap_scope.is_in_scope(label.value),
-                bars_since_cross=self._bars_since_cross.get(label),
+                bars_since_cross=strike.indicators.recursive_state.bars_since_cross if strike.indicators else None,
             )
             
             if signal.cross_event:
-                self._bars_since_cross[label] = 0
+                if strike.indicators: strike.indicators.recursive_state.bars_since_cross = 0
             else:
-                prev = self._bars_since_cross.get(label)
-                self._bars_since_cross[label] = (prev + 1) if prev is not None else None
+                prev = strike.indicators.recursive_state.bars_since_cross if strike.indicators else None
+                if strike.indicators: strike.indicators.recursive_state.bars_since_cross = (prev + 1) if prev is not None else None
+
             
             last_rejection = "NONE"
 

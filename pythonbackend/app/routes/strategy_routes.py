@@ -482,6 +482,10 @@ async def get_table_snapshot(index: str = "NIFTY"):
     from app.strategy.regime_engine import classify_ind_reg
     rows = []
     for label, strike in runner.strikes.items():
+        ind_dict = strike.indicators.to_dict()
+        if "recursiveState" in ind_dict and "vwma_buffer" in ind_dict["recursiveState"]:
+            del ind_dict["recursiveState"]["vwma_buffer"]
+
         rows.append({
             "strike":     strike.strike_price,
             "indicators": {

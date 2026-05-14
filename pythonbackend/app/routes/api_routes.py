@@ -31,7 +31,6 @@ from app.models.indicator_model import (
     translate_strike_payload,
 )
 from app.models.market_model import fetch_market_index_data, fetch_nifty_chain, fetch_nifty_data, fetch_nifty_intraday
-from app.models.price_calculator import (
     calculate_roc_adjustment,
     calculate_rsi_adjustment,
     calculate_di_adjustment,
@@ -245,7 +244,6 @@ async def strike_detail(strike: float = Query(...), ce_ltp: float = Query(...), 
     - pe_ltp: Put LTP
     """
     try:
-        from app.models.price_calculator import calculate_dynamic_premium
 
         detail_indicators, indicator_source = await resolve_strike_detail_indicators(strike)
         

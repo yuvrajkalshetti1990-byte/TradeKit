@@ -229,6 +229,9 @@ class RecursiveState:
     # Readiness flag
     is_ready: bool = False
 
+    # DIV-012: Ensure cross events survive restarts
+    bars_since_cross: int | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v is not None}
 

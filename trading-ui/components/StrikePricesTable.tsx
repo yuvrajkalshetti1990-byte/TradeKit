@@ -610,7 +610,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
             {visibleStrikeData.length === 0 ? (
               <tr>
                 <td colSpan={16} className="px-4 py-8 text-center text-gray-500">
-                  {loading ? 'Loading strike data...' : !marketOpen ? 'Market is closed - showing last close prices.' : 'No strike data available'}
+                  {engineRunning === null ? 'Loading strike data...' : 'No strike data available'}
                 </td>
               </tr>
             ) : visibleStrikeData.map((row, i) => {

@@ -148,6 +148,9 @@ def update_indicators_incremental(
     pv_sum = sum(p * v for p, v in buf if v > 0)
     v_sum  = sum(v for _, v in buf if v > 0)
     vwma = pv_sum / v_sum if v_sum > 0 else c
+    
+    # DIV-012: Copy over bars_since_cross
+    next_rec.bars_since_cross = prev_rec.bars_since_cross
 
     return IndicatorSnapshot(
         rsi=rsi,
