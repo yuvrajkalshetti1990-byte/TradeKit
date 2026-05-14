@@ -480,218 +480,79 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
-function projectIndicatorsFromSelectedPrice(
-  indicators: Indicators,
-  selectedRow?: StrikeRow
-): Indicators {
-  if (!selectedRow || !hasIndicatorValues(indicators) || !selectedRow.open || !selectedRow.ltp) {
-    return indicators;
-  }
-
-  const botOpen = 526.5;
-  const botClose = 524.5;
-  const botMovePct = ((botClose - botOpen) / botOpen) * 100;
-  const currentMovePct = ((selectedRow.ltp - selectedRow.open) / selectedRow.open) * 100;
-  const moveDelta = currentMovePct - botMovePct;
-  const trendForce = Math.abs(moveDelta);
-  const bearish = moveDelta < 0;
-
-  let plusDI = indicators.plusDI ?? 0;
-  let minusDI = indicators.minusDI ?? 0;
-  if (bearish) {
-    minusDI += trendForce * 1.4;
-    plusDI = Math.max(0, plusDI - trendForce * 0.8);
-  } else {
-    plusDI += trendForce * 1.4;
-    minusDI = Math.max(0, minusDI - trendForce * 0.8);
-  }
-
-  return {
-    roc: Number(((indicators.roc ?? 0) + moveDelta).toFixed(2)),
-    rsi: Number(clamp((indicators.rsi ?? 50) + moveDelta * 2.5, 0, 100).toFixed(2)),
-    minusDI: Number(clamp(minusDI, 0, 100).toFixed(2)),
-    plusDI: Number(clamp(plusDI, 0, 100).toFixed(2)),
-    adx: Number(clamp((indicators.adx ?? 20) + trendForce * 0.5, 0, 100).toFixed(2)),
-    chop: Number(clamp((indicators.chop ?? 50) - trendForce * 0.35, 0, 100).toFixed(2)),
-  };
-}
 
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
   const [manualPopupData, setManualPopupData] = useState<{strike: string; ce: string; pe: string; spot: string} | null>(null);
 
-  // Live data state
-  const [strikeData, setStrikeData] = useState<StrikeRow[]>([]);
+  const [engineRunning, setEngineRunning] = useState<boolean | null>(null);
+  const [engineStrikes, setEngineStrikes] = useState<StrikeRow[]>([]);
   const [selectedStrike, setSelectedStrike] = useState<number | null>(null);
-  const [spotPrice, setSpotPrice] = useState<string | null>(null);
-  const [indicators, setIndicators] = useState<Indicators>(EMPTY_INDICATORS);
-  const [indicatorSource, setIndicatorSource] = useState<string | null>(null);
-  const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
-  const [marketOpen, setMarketOpen] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [strikeLevelIndicators, setStrikeLevelIndicators] = useState<Indicators | null>(null);
-  const [strikeLevelIndicatorSource, setStrikeLevelIndicatorSource] = useState<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
-  // Restore last known snapshot on initial mount (useful when market is offline)
   useEffect(() => {
-    try {
-      const cachedRaw = localStorage.getItem(STRIKES_CACHE_KEY);
-      if (!cachedRaw) {
-        return;
-      }
+    const fetchEngineSnapshot = async () => {
+      try {
+        const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
+        const data = await res.json();
+        
+        if (!data || data.status === 'engine_down') {
+          setEngineRunning(false);
+          setEngineStrikes([]);
+          return;
+        }
 
-      const cached = JSON.parse(cachedRaw) as StrikeSnapshotCache;
-      if (!isUsableCachedSnapshot(cached)) {
-        localStorage.removeItem(STRIKES_CACHE_KEY);
-        return;
+        if (data.status === 'success' && data.data) {
+          // No warming up check needed if table-snapshot handles it, but we assume if we get data, it's running
+          setEngineRunning(true);
+          if (data.data.strikes?.length > 0) {
+            const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
+              strike:     s.strike,
+              cIV:        0,
+              open:       s.open,
+              ltp:        s.ltp,
+              ce:         s.ce,
+              pe:         s.pe,
+              change:     s.change,
+              lead:       s.ce >= s.pe ? 'CE ▲ ↑' : 'PE ▼ ↓',
+              cDelta:     0,
+              cVolume:    '—',
+              regime:     s.regime,
+              indReg:     s.indReg,
+              tMode:      s.tMode,
+              tType:      s.tType,
+              isATM:      s.isATM,
+              indicators: {
+                rsi:      s.indicators?.rsi     ?? null,
+                roc:      s.indicators?.roc     ?? null,
+                adx:      s.indicators?.adx     ?? null,
+                plusDI:   s.indicators?.plusDI  ?? null,
+                minusDI:  s.indicators?.minusDI ?? null,
+                chop:     s.indicators?.chop    ?? null,
+              },
+              indicatorSource: 'engine',
+            }));
+            setEngineStrikes(mapped);
+          } else {
+            setEngineStrikes([]);
+          }
+        }
+      } catch (err) {
+        setEngineRunning(false);
+        setEngineStrikes([]);
       }
-
-      if (cached?.strikes?.length) {
-        setStrikeData(cached.strikes);
-      }
-      const cachedSelectedStrike = Number(cached?.selectedStrike ?? cached?.strikes?.find((row) => row.isATM)?.strike);
-      if (Number.isFinite(cachedSelectedStrike)) {
-        setSelectedStrike(cachedSelectedStrike);
-      }
-      if (cached?.spotPrice !== null && cached?.spotPrice !== undefined) {
-        setSpotPrice(String(cached.spotPrice));
-      }
-      if (hasIndicatorValues(cached?.indicators)) {
-        setIndicators((prev) => ({ ...prev, ...cached.indicators }));
-        setIndicatorSource(cached.fallbackSource || 'local_cache');
-      }
-    } catch (error) {
-      console.error('Error restoring strike cache:', error);
-    }
+    };
+    fetchEngineSnapshot();
+    const interval = setInterval(fetchEngineSnapshot, 3000);
+    return () => clearInterval(interval);
   }, []);
 
-  // Fetch strike data every 5 seconds
-  useEffect(() => {
-    const fetchStrikes = async () => {
-      try {
-        const query = selectedStrike !== null ? `?selectedStrike=${encodeURIComponent(String(selectedStrike))}` : '';
-        const res = await fetch(`/api/market/strikes${query}`);
-        const result = await res.json();
-        setBackendConnected(result.connected ?? false);
-
-        if (result.status === 'success' && result.data) {
-          const fallbackSource = result.data.fallbackSource || 'live';
-          if (result.data.isStale || fallbackSource === 'stale_snapshot') {
-            setStrikeData([]);
-            setIndicators(EMPTY_INDICATORS);
-            setIndicatorSource('stale_snapshot');
-            setMarketOpen(false);
-            localStorage.removeItem(STRIKES_CACHE_KEY);
-            if (result.data.spotPrice !== null && result.data.spotPrice !== undefined) {
-              setSpotPrice(String(result.data.spotPrice));
-            }
-            return;
-          }
-
-          if (result.data.spotPrice !== null && result.data.spotPrice !== undefined) {
-            setSpotPrice(String(result.data.spotPrice));
-          }
-          const resolvedSelectedStrike = Number(result.data.selectedStrike ?? result.data.atmStrike);
-          if (Number.isFinite(resolvedSelectedStrike)) {
-            setSelectedStrike(resolvedSelectedStrike);
-          }
-          if (result.data.strikes?.length > 0) {
-            setStrikeData(result.data.strikes);
-            try {
-              localStorage.setItem(
-                STRIKES_CACHE_KEY,
-                JSON.stringify({
-                  strikes: result.data.strikes,
-                  indicators: result.data.indicators || {},
-                  spotPrice: result.data.spotPrice ?? null,
-                  selectedStrike: result.data.selectedStrike ?? result.data.atmStrike ?? selectedStrike,
-                  expiry: result.data.expiry ?? null,
-                  cachedAt: result.data.cachedAt ?? null,
-                  fallbackSource,
-                  isStale: false,
-                  updatedAt: new Date().toISOString(),
-                })
-              );
-            } catch (cacheError) {
-              console.error('Error writing strike cache:', cacheError);
-            }
-          }
-          if (hasIndicatorValues(result.data.indicators)) {
-            setIndicators({ ...EMPTY_INDICATORS, ...result.data.indicators });
-            setIndicatorSource(fallbackSource);
-          } else {
-            setIndicators(EMPTY_INDICATORS);
-            setIndicatorSource(null);
-          }
-          setMarketOpen(result.data.marketOpen ?? false);
-        }
-      } catch (error) {
-        console.error('Error fetching strikes:', error);
-        setBackendConnected(false);
-      } finally {
-        setLoading(false);
-      }
-
-    };
-
-    fetchStrikes();
-    const interval = setInterval(fetchStrikes, 5000);
-    return () => clearInterval(interval);
-  }, [selectedStrike]);
-
-  // Fetch strike-level indicators when strike is selected
-  useEffect(() => {
-    if (!selectedStrike || !strikeData.length) {
-      setStrikeLevelIndicators(null);
-      setStrikeLevelIndicatorSource(null);
-      return;
-    }
-
-    const fetchStrikeDetail = async () => {
-      try {
-        const selectedRow = strikeData.find((row) => Number(row.strike) === selectedStrike);
-        if (!selectedRow) {
-          setStrikeLevelIndicators(null);
-          setStrikeLevelIndicatorSource(null);
-          return;
-        }
-        if (hasIndicatorValues(selectedRow.indicators)) {
-          setStrikeLevelIndicators(null);
-          setStrikeLevelIndicatorSource(null);
-          return;
-        }
-
-        const ce = selectedRow.ce || 0;
-        const pe = selectedRow.pe || 0;
-
-        const res = await fetch(
-          `/api/market/strikes/detail?strike=${selectedStrike}&ce_ltp=${ce}&pe_ltp=${pe}`
-        );
-        const result = await res.json();
-
-        if (result.status === 'success' && result.data?.indicators) {
-          setStrikeLevelIndicators(result.data.indicators);
-          setStrikeLevelIndicatorSource(result.data.indicatorSource || null);
-        } else {
-          setStrikeLevelIndicators(null);
-          setStrikeLevelIndicatorSource(null);
-        }
-      } catch (error) {
-        console.error('Error fetching strike detail:', error);
-        setStrikeLevelIndicators(null);
-        setStrikeLevelIndicatorSource(null);
-      }
-    };
-
-    fetchStrikeDetail();
-  }, [selectedStrike, strikeData]);
-
   if (!mounted) {
+
     return (
       <div className={`bg-gray-800 text-white p-4 rounded-lg shadow-lg ${className}`}>
         <div className="animate-pulse">
@@ -710,73 +571,26 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
     );
   }
 
-  const selectedStrikeRow = selectedStrike !== null
-    ? strikeData.find((row) => Number(row.strike) === selectedStrike)
-    : strikeData.find((row) => row.isATM);
-  const selectedRowIndicators = selectedStrikeRow?.indicators;
-  const selectedRowIndicatorSource = selectedStrikeRow?.indicatorSource || indicatorSource || 'bot_historical';
-  const hasSelectedRowIndicators = hasIndicatorValues(selectedRowIndicators);
-  const hasStrikeLevelIndicators = hasIndicatorValues(strikeLevelIndicators);
-  const hasUsableStrikeLevelIndicators =
-    hasStrikeLevelIndicators && strikeLevelIndicatorSource !== 'spot_fallback';
-  
-  // For a selected strike, prefer strike-specific indicators.
-  // If these are unavailable, fall back to the live market-level indicators.
-  const rawDisplayedIndicators: Indicators = hasSelectedRowIndicators
-    ? { ...EMPTY_INDICATORS, ...selectedRowIndicators }
-    : hasUsableStrikeLevelIndicators
-      ? { ...EMPTY_INDICATORS, ...strikeLevelIndicators }
-      : indicators;
-  const displayedIndicatorSource = hasSelectedRowIndicators
-    ? selectedRowIndicatorSource
-    : hasUsableStrikeLevelIndicators
-      ? strikeLevelIndicatorSource
-      : indicatorSource;
-  const isFallbackIndicatorSource = displayedIndicatorSource === 'spot_fallback';
-  const isCachedIndicatorSource = ['last_snapshot', 'local_cache', 'cached_strike'].includes(displayedIndicatorSource || '');
-  const isStaleIndicatorSource = displayedIndicatorSource === 'stale_snapshot';
-  const isPriceProjectedSource =
-    displayedIndicatorSource === 'bot_price_projected_3m' ||
-    (
-      Boolean(selectedStrikeRow) &&
-      hasIndicatorValues(rawDisplayedIndicators) &&
-      displayedIndicatorSource !== 'strike_candles' &&
-      displayedIndicatorSource !== 'spot_fallback' &&
-      displayedIndicatorSource !== 'stale_snapshot'
-    );
-  const shouldProjectSelectedPrice = isPriceProjectedSource;
-  const displayedIndicators = shouldProjectSelectedPrice
-    ? projectIndicatorsFromSelectedPrice(rawDisplayedIndicators, selectedStrikeRow)
-    : rawDisplayedIndicators;
 
-  const hasDisplayedIndicators = hasIndicatorValues(displayedIndicators);
-  const showLiveIndicators = hasDisplayedIndicators && !isCachedIndicatorSource && !isStaleIndicatorSource;
-  const showCachedIndicators = hasDisplayedIndicators && isCachedIndicatorSource;
-  const indicatorLabel = isPriceProjectedSource
-    ? 'BOT 3M PRICE PROJECTED'
-    : showLiveIndicators
-      ? selectedStrike
-        ? isFallbackIndicatorSource
-          ? 'MARKET INDICATORS'
-          : displayedIndicatorSource === 'bot_historical'
-            ? 'BOT HISTORICAL INDICATORS'
-            : 'STRIKE LEVEL INDICATORS'
-        : 'LIVE INDICATORS'
-    : showCachedIndicators
-      ? 'CACHED INDICATORS'
-      : isStaleIndicatorSource
-        ? 'STALE SNAPSHOT'
-        : 'NO INDICATOR CANDLES';
-  const indicatorHint = !hasDisplayedIndicators
-    ? backendConnected === false
-      ? 'HDFC Sky is disconnected. Connect broker to fetch CE/PE candles for ROC, RSI, DI, ADX and CHOP.'
-      : backendConnected === null
-        ? 'Checking HDFC Sky connection and option candles for ROC, RSI, DI, ADX and CHOP.'
-      : displayedIndicatorSource === 'last_snapshot'
-        ? 'Showing cached prices only. The cached snapshot has no option candle indicators.'
-        : 'HDFC Sky is connected, but CE/PE option candles are unavailable for this strike.'
-    : null;
-  const visibleStrikeData = centerStrikeRows(strikeData, selectedStrike);
+  if (engineRunning === false) {
+    return (
+      <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className} flex items-center justify-center p-12`}>
+        <div className="text-gray-400 text-lg font-semibold flex flex-col items-center">
+          <span className="text-4xl mb-3">💤</span>
+          Engine offline
+        </div>
+      </div>
+    );
+  }
+
+  const visibleStrikeData = centerStrikeRows(engineStrikes, selectedStrike);
+  const selectedStrikeRow = selectedStrike !== null
+    ? engineStrikes.find((row) => Number(row.strike) === selectedStrike)
+    : engineStrikes.find((row) => row.isATM);
+    
+  const displayedIndicators = selectedStrikeRow?.indicators || EMPTY_INDICATORS;
+  const indicatorLabel = 'ENGINE INDICATORS';
+  const indicatorHint = null;
 
   return (
     <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className}`}>
