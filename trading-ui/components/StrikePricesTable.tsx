@@ -299,8 +299,7 @@ interface StrikeRow {
   tType: string;
   isATM: boolean;
   indicators?: Indicators;
-  indicatorSource?: string;
-  dynamicPricing?: DynamicPricing;
+
 }
 
 interface Indicators {
@@ -312,37 +311,7 @@ interface Indicators {
   chop: number | null;
 }
 
-interface DynamicPricing {
-  base_premium: number;
-  ce_close: number;
-  pe_close: number;
-  dynamic_premium: number;
-  adjustment_factor: number;
-  premium_adjustment_points: number;
-  premium_adjustment_percent: number;
-  adjustments: {
-    roc_factor: number;
-    rsi_factor: number;
-    di_factor: number;
-    adx_factor: number;
-    chop_factor: number;
-  };
-  indicators: Indicators;
-}
 
-interface StrikeSnapshotCache {
-  strikes?: StrikeRow[];
-  indicators?: Indicators;
-  spotPrice?: string | number | null;
-  selectedStrike?: string | number | null;
-  expiry?: string | null;
-  cachedAt?: string | null;
-  updatedAt?: string | null;
-  fallbackSource?: string | null;
-  isStale?: boolean;
-}
-
-const STRIKES_CACHE_KEY = 'market.strikes.last_snapshot.v4';
 
 const EMPTY_INDICATORS: Indicators = {
   rsi: null,
@@ -353,13 +322,7 @@ const EMPTY_INDICATORS: Indicators = {
   chop: null,
 };
 
-function hasIndicatorValues(indicators?: Partial<Indicators> | null) {
-  if (!indicators) {
-    return false;
-  }
 
-  return Object.values(indicators).some((value) => value !== null && value !== undefined);
-}
 
 function formatIndicatorValue(value: number | null, digits = 1) {
   if (value === null || Number.isNaN(value)) {
@@ -407,45 +370,7 @@ function volumeSurgeClass(value?: number | null) {
   return 'text-slate-300';
 }
 
-function parseDateOnly(value?: string | null) {
-  if (!value) {
-    return null;
-  }
 
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
-function isUsableCachedSnapshot(snapshot?: StrikeSnapshotCache | null) {
-  if (!snapshot?.strikes?.length || snapshot.isStale) {
-    return false;
-  }
-
-  // Old localStorage entries did not include expiry/spot metadata. Do not reuse
-  // them because they can show expired strikes with fresh-looking timestamps.
-  if (!snapshot.expiry || snapshot.spotPrice === null || snapshot.spotPrice === undefined) {
-    return false;
-  }
-
-  const expiry = parseDateOnly(snapshot.expiry);
-  if (!expiry) {
-    return false;
-  }
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  expiry.setHours(0, 0, 0, 0);
-  if (expiry < today) {
-    return false;
-  }
-
-  const timestamp = parseDateOnly(snapshot.cachedAt || snapshot.updatedAt);
-  if (!timestamp) {
-    return false;
-  }
-
-  return Date.now() - timestamp.getTime() <= 3 * 24 * 60 * 60 * 1000;
-}
 
 function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius = 2) {
   if (rows.length <= (radius * 2) + 1 && centerStrike === null) {
@@ -476,9 +401,7 @@ function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius
   return rows.slice(start, end).slice(0, windowSize);
 }
 
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, value));
-}
+
 
 
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
@@ -534,7 +457,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                 minusDI:  s.indicators?.minusDI ?? null,
                 chop:     s.indicators?.chop    ?? null,
               },
-              indicatorSource: 'engine',
+
             }));
             setEngineStrikes(mapped);
           } else {
@@ -658,7 +581,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                         strike: String(row.strike),
                         ce: String(row.ce),
                         pe: String(row.pe),
-                        spot: spotPrice ?? '--'
+                        spot: '--'
                       });
                       setShowManualPopup(true);
                     }}
@@ -698,11 +621,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                 CENTER {selectedStrike}
               </span>
             ) : null}
-            {isStaleIndicatorSource ? (
-              <span className="text-slate-400">
-                Live option-chain data is unavailable. Expired cached strikes were cleared.
-              </span>
-            ) : null}
+
             {indicatorHint ? (
               <span className="text-slate-400">
                 {indicatorHint}
@@ -776,96 +695,6 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
             </div>
           ) : null}
 
-          {/* Dynamic Pricing Section */}
-          {selectedStrikeRow && selectedStrikeRow.dynamicPricing ? (
-            <div className="mt-4 border-t border-slate-700 pt-3">
-              <div className="mb-2 font-semibold text-slate-300 text-[11px]">DYNAMIC PRICING</div>
-              <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-                <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                  <div className="text-[9px] font-semibold tracking-wide text-slate-500">BASE PREMIUM</div>
-                  <div className="text-sm font-bold text-white">
-                    {selectedStrikeRow.dynamicPricing.base_premium?.toFixed(2) || '--'}
-                  </div>
-                  <div className="text-[8px] text-slate-400">(CE + PE)</div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                  <div className="text-[9px] font-semibold tracking-wide text-slate-500">DYNAMIC PREMIUM</div>
-                  <div className={`text-sm font-bold ${(selectedStrikeRow.dynamicPricing.premium_adjustment_percent ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                    {selectedStrikeRow.dynamicPricing.dynamic_premium?.toFixed(2) || '--'}
-                  </div>
-                  <div className="text-[8px] text-slate-400">
-                    {(selectedStrikeRow.dynamicPricing.premium_adjustment_percent ?? 0) >= 0 ? '+' : ''}{selectedStrikeRow.dynamicPricing.premium_adjustment_percent?.toFixed(2)}%
-                  </div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                  <div className="text-[9px] font-semibold tracking-wide text-slate-500">ADJUSTMENT</div>
-                  <div className="text-sm font-bold text-cyan-400">
-                    {selectedStrikeRow.dynamicPricing.adjustment_factor?.toFixed(4) || '--'}
-                  </div>
-                  <div className="text-[8px] text-slate-400">
-                    {selectedStrikeRow.dynamicPricing.premium_adjustment_points?.toFixed(2) || '0'} pts
-                  </div>
-                </div>
-                <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                  <div className="text-[9px] font-semibold tracking-wide text-slate-500">CONFIDENCE</div>
-                  <div className={`text-sm font-bold ${(selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) <= 1.01 && (selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) >= 0.99 ? 'text-yellow-400' : (selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) < 0.99 ? 'text-green-400' : 'text-orange-400'}`}>
-                    {(selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) <= 1.01 && (selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) >= 0.99 ? 'NEUTRAL' : (selectedStrikeRow.dynamicPricing.adjustment_factor ?? 1) < 0.99 ? 'HIGH' : 'LOW'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Indicator Adjustments Breakdown */}
-              {selectedStrikeRow.dynamicPricing.adjustments && (
-                <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-5">
-                  <div className="rounded border border-slate-700 bg-slate-900/40 px-2 py-1">
-                    <div className="text-[8px] font-semibold text-slate-400">ROC Factor</div>
-                    <div className="text-xs font-bold text-orange-300">
-                      {selectedStrikeRow.dynamicPricing.adjustments.roc_factor?.toFixed(4)}
-                    </div>
-                    <div className="text-[7px] text-slate-500">
-                      {((selectedStrikeRow.dynamicPricing.adjustments.roc_factor ?? 1 - 1) * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-700 bg-slate-900/40 px-2 py-1">
-                    <div className="text-[8px] font-semibold text-slate-400">RSI Factor</div>
-                    <div className="text-xs font-bold text-blue-300">
-                      {selectedStrikeRow.dynamicPricing.adjustments.rsi_factor?.toFixed(4)}
-                    </div>
-                    <div className="text-[7px] text-slate-500">
-                      {((selectedStrikeRow.dynamicPricing.adjustments.rsi_factor ?? 1 - 1) * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-700 bg-slate-900/40 px-2 py-1">
-                    <div className="text-[8px] font-semibold text-slate-400">DI Factor</div>
-                    <div className="text-xs font-bold text-purple-300">
-                      {selectedStrikeRow.dynamicPricing.adjustments.di_factor?.toFixed(4)}
-                    </div>
-                    <div className="text-[7px] text-slate-500">
-                      {((selectedStrikeRow.dynamicPricing.adjustments.di_factor ?? 1 - 1) * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-700 bg-slate-900/40 px-2 py-1">
-                    <div className="text-[8px] font-semibold text-slate-400">ADX Factor</div>
-                    <div className="text-xs font-bold text-cyan-300">
-                      {selectedStrikeRow.dynamicPricing.adjustments.adx_factor?.toFixed(4)}
-                    </div>
-                    <div className="text-[7px] text-slate-500">
-                      {((selectedStrikeRow.dynamicPricing.adjustments.adx_factor ?? 1 - 1) * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                  <div className="rounded border border-slate-700 bg-slate-900/40 px-2 py-1">
-                    <div className="text-[8px] font-semibold text-slate-400">CHOP Factor</div>
-                    <div className="text-xs font-bold text-green-300">
-                      {selectedStrikeRow.dynamicPricing.adjustments.chop_factor?.toFixed(4)}
-                    </div>
-                    <div className="text-[7px] text-slate-500">
-                      {((selectedStrikeRow.dynamicPricing.adjustments.chop_factor ?? 1 - 1) * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : null}
         </div>
       </div>
     </div>
