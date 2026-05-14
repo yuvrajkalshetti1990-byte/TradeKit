@@ -690,7 +690,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
         {/* Indicators Footer */}
         <div className="border-t border-gray-700 bg-[#020617] text-[11px] px-3 py-2">
           <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px]">
-            <span className={`rounded px-2 py-0.5 font-semibold ${showLiveIndicators ? 'bg-emerald-900/40 text-emerald-300' : showCachedIndicators ? 'bg-amber-900/40 text-amber-300' : 'bg-slate-900/60 text-slate-400'}`}>
+            <span className={`rounded px-2 py-0.5 font-semibold bg-emerald-900/40 text-emerald-300`}>
               {indicatorLabel}
             </span>
             {selectedStrike !== null ? (
