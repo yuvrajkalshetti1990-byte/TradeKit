@@ -14,61 +14,147 @@ from app.strategy.types import TradeState, IndexType, StrikeLabel, OptionType, T
 
 logger = logging.getLogger(__name__)
 
+async def record_trade_event(
+    trade_id: str,
+    session_id: str | None,
+    event_type: str,
+    old_status: str | None,
+    new_status: str | None,
+    reason: str | None = None,
+    payload: dict | None = None,
+    db: aiosqlite.Connection | None = None
+) -> None:
+    """Append-only audit event log for trade state transitions."""
+    if db is None:
+        async with get_db_connection() as new_db:
+            await _execute_audit_insert(new_db, trade_id, session_id, event_type, old_status, new_status, reason, payload)
+            await new_db.commit()
+    else:
+        await _execute_audit_insert(db, trade_id, session_id, event_type, old_status, new_status, reason, payload)
+
+async def _execute_audit_insert(db: aiosqlite.Connection, trade_id, session_id, event_type, old_status, new_status, reason, payload):
+    await db.execute(
+        """
+        INSERT INTO trade_audit_events 
+        (trade_id, session_id, event_type, old_status, new_status, event_reason, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            trade_id,
+            session_id,
+            event_type,
+            old_status,
+            new_status,
+            reason,
+            json.dumps(payload) if payload else None,
+            datetime.now().isoformat()
+        )
+    )
+
 
 async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = "") -> None:
-    """Save or update a trade in the database."""
+    """Save or update a trade in the database with strict provenance immutability."""
     async with get_db_connection() as db:
-        await db.execute(
-            """
-            INSERT OR REPLACE INTO trades 
-            (trade_id, index_name, strike_label, strike_price, direction, option_type, 
-             entry_price, entry_time, exit_price, exit_time, exit_reason, lots, 
-             realized_pnl, status, current_price, highest_high, lowest_low,
-             sl_safe, trailing_sl_active, trailing_sl_level, floating_pnl, date,
-             source, is_replay, prev_regime, execution_score, signal_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                trade.trade_id,
-                trade.index.value if hasattr(trade.index, "value") else trade.index,
-                trade.strike_label.value if hasattr(trade.strike_label, "value") else trade.strike_label,
-                trade.strike_price,
-                trade.direction.value if hasattr(trade.direction, "value") else trade.direction,
-                trade.option_type.value if hasattr(trade.option_type, "value") else trade.option_type,
-                trade.entry_price,
-                trade.entry_time.isoformat() if trade.entry_time else None,
-                trade.exit_price if trade.exit_time else None,
-                trade.exit_time.isoformat() if trade.exit_time else None,
-                trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
-                trade.lots,
-                trade.realized_pnl if trade.exit_time else None,
-                status,
-                trade.current_price,
-                trade.highest_high,
-                trade.lowest_low,
-                1 if trade.sl_safe else 0,
-                1 if trade.trailing_sl_active else 0,
-                trade.trailing_sl_level,
-                trade.floating_pnl,
-                date_str,
-                getattr(trade, "source", "LIVE").value if hasattr(getattr(trade, "source", "LIVE"), "value") else getattr(trade, "source", "LIVE"),
-                1 if getattr(trade, "is_replay", False) else 0,
-                getattr(trade, "prev_regime", None),
-                getattr(trade, "execution_score", None),
-                trade.signal_type.value if hasattr(trade, "signal_type") and hasattr(trade.signal_type, "value") else getattr(trade, "signal_type", "base")
+        # Check if trade already exists to handle immutability and state transitions
+        async with db.execute("SELECT status, origin_type FROM trades WHERE trade_id = ?", (trade.trade_id,)) as cursor:
+            existing = await cursor.fetchone()
+        
+        old_status = existing[0] if existing else None
+        
+        if not existing:
+            # First time save: INSERT
+            await db.execute(
+                """
+                INSERT INTO trades 
+                (trade_id, index_name, strike_label, strike_price, direction, option_type, 
+                 entry_price, entry_time, exit_price, exit_time, exit_reason, lots, 
+                 realized_pnl, status, current_price, highest_high, lowest_low,
+                 sl_safe, trailing_sl_active, trailing_sl_level, floating_pnl, date,
+                 source, is_replay, prev_regime, execution_score, signal_type,
+                 origin_type, resolution_type, created_session_id, resolved_session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade.trade_id,
+                    trade.index.value if hasattr(trade.index, "value") else trade.index,
+                    trade.strike_label.value if hasattr(trade.strike_label, "value") else trade.strike_label,
+                    trade.strike_price,
+                    trade.direction.value if hasattr(trade.direction, "value") else trade.direction,
+                    trade.option_type.value if hasattr(trade.option_type, "value") else trade.option_type,
+                    trade.entry_price,
+                    trade.entry_time.isoformat() if trade.entry_time else None,
+                    trade.exit_price if trade.exit_time else None,
+                    trade.exit_time.isoformat() if trade.exit_time else None,
+                    trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
+                    trade.lots,
+                    trade.realized_pnl if trade.exit_time else None,
+                    status,
+                    trade.current_price,
+                    trade.highest_high,
+                    trade.lowest_low,
+                    1 if trade.sl_safe else 0,
+                    1 if trade.trailing_sl_active else 0,
+                    trade.trailing_sl_level,
+                    trade.floating_pnl,
+                    date_str,
+                    getattr(trade, "source", "LIVE").value if hasattr(getattr(trade, "source", "LIVE"), "value") else getattr(trade, "source", "LIVE"),
+                    1 if getattr(trade, "is_replay", False) else 0,
+                    getattr(trade, "prev_regime", None),
+                    getattr(trade, "execution_score", None),
+                    trade.signal_type.value if hasattr(trade, "signal_type") and hasattr(trade.signal_type, "value") else getattr(trade, "signal_type", "base"),
+                    trade.origin_type.value if hasattr(trade.origin_type, "value") else trade.origin_type,
+                    trade.resolution_type.value if trade.resolution_type and hasattr(trade.resolution_type, "value") else (trade.resolution_type if trade.resolution_type else None),
+                    trade.created_session_id,
+                    trade.resolved_session_id
+                )
             )
-        )
+            await record_trade_event(trade.trade_id, trade.created_session_id, "TRADE_OPEN", None, status, payload={"origin": trade.origin_type}, db=db)
+        else:
+            # Update: EXCLUDE origin_type to enforce immutability
+            await db.execute(
+                """
+                UPDATE trades SET 
+                exit_price = ?, exit_time = ?, exit_reason = ?, realized_pnl = ?, status = ?, 
+                current_price = ?, highest_high = ?, lowest_low = ?, sl_safe = ?, 
+                trailing_sl_active = ?, trailing_sl_level = ?, floating_pnl = ?, 
+                resolution_type = ?, resolved_session_id = ?
+                WHERE trade_id = ?
+                """,
+                (
+                    trade.exit_price if trade.exit_time else None,
+                    trade.exit_time.isoformat() if trade.exit_time else None,
+                    trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
+                    trade.realized_pnl if trade.exit_time else None,
+                    status,
+                    trade.current_price,
+                    trade.highest_high,
+                    trade.lowest_low,
+                    1 if trade.sl_safe else 0,
+                    1 if trade.trailing_sl_active else 0,
+                    trade.trailing_sl_level,
+                    trade.floating_pnl,
+                    trade.resolution_type.value if trade.resolution_type and hasattr(trade.resolution_type, "value") else (trade.resolution_type if trade.resolution_type else None),
+                    trade.resolved_session_id,
+                    trade.trade_id
+                )
+            )
+            if old_status != status:
+                await record_trade_event(trade.trade_id, trade.resolved_session_id, "STATE_TRANSITION", old_status, status, reason=trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason, db=db)
         await db.commit()
 
 
-async def load_active_trades(index_name: str) -> list[TradeState]:
-    """Load all active trades for an index to rehydrate memory state."""
+async def load_active_trades(index_name: str, date_str: str = None) -> list[TradeState]:
+    """Load all active trades for an index to rehydrate memory state. Optionally filters by date."""
     trades = []
     async with get_db_connection() as db:
-        async with db.execute(
-            "SELECT * FROM trades WHERE index_name = ? AND status = 'ACTIVE'",
-            (index_name,)
-        ) as cursor:
+        query = "SELECT * FROM trades WHERE index_name = ? AND status = 'ACTIVE'"
+        params = [index_name]
+        
+        if date_str:
+            query += " AND date = ?"
+            params.append(date_str)
+            
+        async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             for row in rows:
                 row_dict = dict(row)
@@ -94,8 +180,16 @@ async def load_active_trades(index_name: str) -> list[TradeState]:
                 setattr(t, "prev_regime", row_dict.get("prev_regime"))
                 setattr(t, "execution_score", row_dict.get("execution_score"))
                 from app.strategy.types import TradeSource
-                t.source = TradeSource(row_dict["source"]) if row_dict.get("source") else TradeSource.LIVE
                 t.is_replay = bool(row_dict.get("is_replay"))
+                
+                # Rehydrate new telemetry and session fields
+                from app.strategy.types import TradeOrigin, TradeResolution
+                t.origin_type = TradeOrigin(row_dict.get("origin_type", "SIGNAL"))
+                res_type = row_dict.get("resolution_type")
+                t.resolution_type = TradeResolution(res_type) if res_type else None
+                t.created_session_id = row_dict.get("created_session_id")
+                t.resolved_session_id = row_dict.get("resolved_session_id")
+                
                 trades.append(t)
     return trades
 
@@ -163,24 +257,85 @@ async def save_signal(
         )
         await db.commit()
 
-async def save_strike_state(strike_price: float, state_dict: dict):
-    """Save the current strike state as JSON to the database."""
+async def save_strike_state(strike_price: float, state_dict: dict, date_str: str = "") -> None:
+    """Save the current strike state as JSON to the database, keyed by (strike_price, date)."""
     async with get_db_connection() as db:
-        await db.execute('''
-            INSERT INTO strike_state (strike_price, data)
-            VALUES (?, ?)
-            ON CONFLICT(strike_price) DO UPDATE SET data=excluded.data
-        ''', (strike_price, json.dumps(state_dict)))
+        await db.execute(
+            'INSERT OR REPLACE INTO strike_state (strike_price, date, data) VALUES (?, ?, ?)',
+            (strike_price, date_str, json.dumps(state_dict))
+        )
         await db.commit()
 
-async def load_strike_state_json(strike_price: float) -> dict | None:
-    """Load the strike state from the database."""
+async def load_strike_state_json(strike_price: float, date_str: str | None = None) -> dict | None:
+    """Load the strike state from the database. If date_str is provided, only returns a row
+    matching that date — stale rows from prior sessions are silently ignored."""
     async with get_db_connection() as db:
-        async with db.execute('SELECT data FROM strike_state WHERE strike_price = ?', (strike_price,)) as cursor:
-            row = await cursor.fetchone()
-            if row:
-                return json.loads(row[0])
+        if date_str:
+            async with db.execute(
+                'SELECT data FROM strike_state WHERE strike_price = ? AND date = ?',
+                (strike_price, date_str)
+            ) as cursor:
+                row = await cursor.fetchone()
+        else:
+            async with db.execute(
+                'SELECT data FROM strike_state WHERE strike_price = ? ORDER BY date DESC LIMIT 1',
+                (strike_price,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row:
+            return json.loads(row[0])
     return None
+
+async def load_last_session_snapshot() -> tuple[str | None, list[dict]]:
+    """
+    Return all strike_state rows for the most recent date in the DB.
+    Used by get_table_snapshot() when the engine is offline.
+    Returns (last_date, [{"strike_price": float, "data": dict}, ...]) ordered by strike_price.
+    """
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT MAX(date) as max_date FROM strike_state WHERE date != ''"
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row or not row["max_date"]:
+            return None, []
+        last_date = row["max_date"]
+        async with db.execute(
+            "SELECT strike_price, data FROM strike_state WHERE date = ? ORDER BY strike_price",
+            (last_date,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+    result = []
+    for r in rows:
+        raw = r["data"] if isinstance(r, dict) else r[1]
+        if raw:
+            try:
+                result.append({"strike_price": r["strike_price"] if isinstance(r, dict) else r[0],
+                                "data": json.loads(raw)})
+            except Exception:
+                pass
+    return last_date, result
+
+
+async def save_market_data(key: str, value: str) -> None:
+    async with get_db_connection() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO market_data (key, value, updated_at) VALUES (?, ?, ?)",
+            (key, value, datetime.utcnow().isoformat())
+        )
+        await db.commit()
+
+
+async def load_market_data(key: str) -> str | None:
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT value FROM market_data WHERE key = ?", (key,)
+        ) as cursor:
+            row = await cursor.fetchone()
+    if row:
+        return row["value"] if isinstance(row, dict) else row[0]
+    return None
+
 
 async def load_trade_history(strike_price: float = None, limit: int = None) -> list[dict]:
     """Load trade history from the database."""
@@ -198,6 +353,26 @@ async def load_trade_history(strike_price: float = None, limit: int = None) -> l
         async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+async def save_operational_event(
+    event_type: str, index_name: str | None = None, strike_label: str | None = None, 
+    message: str | None = None, details: dict | None = None
+) -> None:
+    """Save an operational event (reset, failure, recovery) to the DB."""
+    timestamp = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            """
+            INSERT INTO operational_events 
+            (timestamp, event_type, index_name, strike_label, message, details_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                timestamp, event_type, index_name, strike_label, 
+                message, json.dumps(details) if details else None
+            )
+        )
+        await db.commit()
 
 async def save_audit_log(
     timestamp: str, index_name: str, strike_price: float, ohlc: dict, 
@@ -284,6 +459,135 @@ async def save_strike_migration(
             (
                 index_name, timestamp, old_strike, new_strike, 
                 old_premium, new_premium, reason, json.dumps(details) if details else None
+            )
+        )
+        await db.commit()
+
+# ---------------------------------------------------------------------------
+# Engine Session & Lifecycle Reconciliation
+# ---------------------------------------------------------------------------
+
+async def create_engine_session(session_id: str, index_name: str) -> None:
+    """Create a new engine session record."""
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            "INSERT INTO engine_sessions (session_id, index_name, started_at) VALUES (?, ?, ?)",
+            (session_id, index_name, now_str)
+        )
+        await db.commit()
+
+async def close_engine_session(session_id: str, termination_type: str) -> None:
+    """Close an engine session with a termination type."""
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            "UPDATE engine_sessions SET ended_at = ?, termination_type = ? WHERE session_id = ?",
+            (now_str, termination_type, session_id)
+        )
+        await db.commit()
+
+async def get_last_engine_session(index_name: str) -> dict | None:
+    """Get the last engine session for an index."""
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT * FROM engine_sessions WHERE index_name = ? ORDER BY started_at DESC LIMIT 1",
+            (index_name,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                return dict(row)
+    return None
+
+async def cancel_all_active_trades(index_name: str, exit_reason: str, shutdown_reason: str, session_id: str | None = None) -> int:
+    """Transition all ACTIVE trades for an index to CANCELLED with resolution tracing."""
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        # Get active trades to record events for each
+        async with db.execute("SELECT trade_id FROM trades WHERE index_name = ? AND status = 'ACTIVE'", (index_name,)) as cursor:
+            active_ids = [row[0] for row in await cursor.fetchall()]
+            
+        count = len(active_ids)
+            
+        if count > 0:
+            res_type = "CANCELLED_BY_ENGINE_STOP"
+            if shutdown_reason == "CRASH_RECOVERY":
+                res_type = "CANCELLED_BY_RECOVERY"
+                
+            await db.execute(
+                """
+                UPDATE trades 
+                SET status = 'CANCELLED', exit_time = ?, exit_reason = ?, 
+                    resolution_type = ?, resolved_session_id = ?
+                WHERE index_name = ? AND status = 'ACTIVE'
+                """,
+                (now_str, exit_reason, res_type, session_id, index_name)
+            )
+            
+            # Record audit events for each cancellation
+            for trade_id in active_ids:
+                await record_trade_event(
+                    trade_id=trade_id,
+                    session_id=session_id,
+                    event_type="SYSTEM_CANCELLATION",
+                    old_status="ACTIVE",
+                    new_status="CANCELLED",
+                    reason=res_type,
+                    db=db
+                )
+                
+            # Log this reconciliation
+            logger.warning(f"LIFECYCLE RECONCILIATION: Cancelled {count} orphaned ACTIVE trades for {index_name} due to {shutdown_reason}.")
+            await db.commit()
+            
+        return count
+
+async def get_db_active_count(index_name: str, date_str: str = None) -> int:
+    """Get the true count of ACTIVE trades from the database."""
+    async with get_db_connection() as db:
+        query = "SELECT COUNT(*) FROM trades WHERE index_name = ? AND status = 'ACTIVE'"
+        params = [index_name]
+        if date_str:
+            query += " AND date = ?"
+            params.append(date_str)
+            
+        async with db.execute(query, params) as cursor:
+            return (await cursor.fetchone())[0]
+
+# ---------------------------------------------------------------------------
+# Shadow Validation Persistence
+# ---------------------------------------------------------------------------
+
+async def save_execution_hash(session_id: str, timestamp: str, hash_val: str, state_dict: dict = None) -> None:
+    """Persist deterministic execution hash for long-duration auditing."""
+    async with get_db_connection() as db:
+        await db.execute(
+            "INSERT INTO execution_hashes (session_id, timestamp, hash, state_json) VALUES (?, ?, ?, ?)",
+            (session_id, timestamp, hash_val, json.dumps(state_dict, default=lambda o: o.isoformat() if isinstance(o, datetime) else str(o)) if state_dict else None)
+        )
+        await db.commit()
+
+async def save_shadow_report(date_str: str, summary: dict, report_details: dict) -> None:
+    """Save a daily shadow validation report."""
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            """
+            INSERT INTO shadow_audit_reports 
+            (date, total_bars, divergence_count, drift_count, breach_count, 
+             missed_candles, recovery_events, report_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                date_str,
+                summary.get("total_bars", 0),
+                summary.get("divergence_count", 0),
+                summary.get("drift_count", 0),
+                summary.get("breach_count", 0),
+                summary.get("missed_candles", 0),
+                summary.get("recovery_events", 0),
+                json.dumps(report_details),
+                now_str
             )
         )
         await db.commit()

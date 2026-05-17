@@ -4,6 +4,8 @@ import time
 from typing import Any
 
 import httpx
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from app.config import USER_AGENT
 
@@ -122,3 +124,29 @@ def _to_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return numeric if numeric == numeric and numeric not in {float("inf"), float("-inf")} else None
+
+
+def is_trading_session(dt: datetime) -> bool:
+    """Check if a specific datetime is within NSE market hours (9:15 AM - 3:30 PM IST, Mon-Fri)"""
+    IST = ZoneInfo("Asia/Kolkata")
+    # Ensure dt is in IST
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    else:
+        dt = dt.astimezone(IST)
+    
+    # Monday = 0, Friday = 4
+    if dt.weekday() > 4:
+        return False
+        
+    start_time = dt.replace(hour=9, minute=15, second=0, microsecond=0)
+    # Market closes at 15:30. Allowing processing until 15:31 for final candle.
+    end_time = dt.replace(hour=15, minute=31, second=0, microsecond=0)
+    
+    return start_time <= dt <= end_time
+
+
+def is_market_open() -> bool:
+    """Check if current system time is within NSE market hours."""
+    IST = ZoneInfo("Asia/Kolkata")
+    return is_trading_session(datetime.now(IST))

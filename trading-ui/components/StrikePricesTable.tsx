@@ -38,7 +38,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
   const [marketProtection, setMarketProtection] = useState(false);
   const [triggerEnabled, setTriggerEnabled] = useState(false);
   const [triggerPrice, setTriggerPrice] = useState('');
-  
+
   // Draggable state
   const [position, setPosition] = useState(getPopupStartPosition);
   const [isDragging, setIsDragging] = useState(false);
@@ -59,7 +59,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
     const types = [];
     if (selectedTypes.call) types.push('CE');
     if (selectedTypes.put) types.push('PE');
-    
+
     alert(`✅ ${actionNames[action]} executed!\nStrike: ${strike}\nType(s): ${types.join(', ')}\nQuantity: ${quantity} lots`);
     onClose();
   };
@@ -105,18 +105,18 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
 
   return (
     <div className="fixed z-50" onClick={(e) => e.stopPropagation()}>
-      <div 
+      <div
         ref={popupRef}
         className="bg-gray-800 border border-gray-600 rounded-lg shadow-xl w-80 text-white fixed"
-        style={{ 
-          left: position.x, 
+        style={{
+          left: position.x,
           top: position.y,
           cursor: isDragging ? 'grabbing' : 'default'
         }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header - Draggable */}
-        <div 
+        <div
           className="flex justify-between items-center px-4 py-3 border-b border-gray-600 cursor-grab active:cursor-grabbing bg-gray-700 rounded-t-lg"
           onMouseDown={handleMouseDown}
         >
@@ -278,28 +278,18 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
 
 interface StrikeRow {
   strike: number;
-  cIV: number;
   open: number;
   ltp: number;
   ce: number;
   pe: number;
   change: number;
   lead: string;
-  cDelta: number;
-  cVolume: string;
-  ivChange?: number | null;
-  netDelta?: number | null;
-  deltaChange?: number | null;
-  volumeSurge?: number | null;
-  currentVolume?: number | null;
-  avgVolume20?: number | null;
   regime: string;
   indReg: string;
   tMode: string;
   tType: string;
   isATM: boolean;
   indicators?: Indicators;
-
 }
 
 interface Indicators {
@@ -332,43 +322,6 @@ function formatIndicatorValue(value: number | null, digits = 1) {
   return Number.isInteger(value) ? String(value) : value.toFixed(digits);
 }
 
-function formatSignedValue(value?: number | null, digits = 2) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return '--';
-  }
-
-  const formatted = value.toFixed(digits);
-  return value > 0 ? `+${formatted}` : formatted;
-}
-
-function formatMultiplier(value?: number | null) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return '--';
-  }
-
-  return `${value.toFixed(1)}x`;
-}
-
-function signedValueClass(value?: number | null, positive = 'text-green-400', negative = 'text-red-400') {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return 'text-gray-400';
-  }
-
-  return value >= 0 ? positive : negative;
-}
-
-function volumeSurgeClass(value?: number | null) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return 'text-gray-400';
-  }
-  if (value >= 2.5) {
-    return 'text-orange-300 font-bold';
-  }
-  if (value >= 1.5) {
-    return 'text-yellow-300 font-bold';
-  }
-  return 'text-slate-300';
-}
 
 
 
@@ -407,11 +360,17 @@ function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
-  const [manualPopupData, setManualPopupData] = useState<{strike: string; ce: string; pe: string; spot: string} | null>(null);
+  const [manualPopupData, setManualPopupData] = useState<{ strike: string; ce: string; pe: string; spot: string } | null>(null);
 
   const [engineRunning, setEngineRunning] = useState<boolean | null>(null);
+  const [isWarmingUp, setIsWarmingUp] = useState<boolean>(false);
+  const [isLastSession, setIsLastSession] = useState<boolean>(false);
+  const [lastSessionDate, setLastSessionDate] = useState<string | null>(null);
   const [engineStrikes, setEngineStrikes] = useState<StrikeRow[]>([]);
   const [selectedStrike, setSelectedStrike] = useState<number | null>(null);
+  const [debugInfo, setDebugInfo] = useState<{ snapshotTs: string | null; lastBarTs: string | null; dataFreshSec: number | null; barIndex: number | null; renderTs: string | null }>({
+    snapshotTs: null, lastBarTs: null, dataFreshSec: null, barIndex: null, renderTs: null,
+  });
 
   useEffect(() => {
     setMounted(true);
@@ -422,42 +381,79 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
       try {
         const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
         const data = await res.json();
-        
+
         if (!data || data.status === 'engine_down') {
           setEngineRunning(false);
+          setIsLastSession(false);
+          setLastSessionDate(null);
           setEngineStrikes([]);
           return;
         }
 
-        if (data.status === 'success' && data.data) {
-          // No warming up check needed if table-snapshot handles it, but we assume if we get data, it's running
-          setEngineRunning(true);
+        if (data.status === 'last_session' && data.data) {
+          setEngineRunning(false);
+          setIsLastSession(true);
+          setLastSessionDate(data.last_session_date ?? null);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
-              strike:     s.strike,
-              cIV:        0,
-              open:       s.open,
-              ltp:        s.ltp,
-              ce:         s.ce,
-              pe:         s.pe,
-              change:     s.change,
-              lead:       s.ce >= s.pe ? 'CE ▲ ↑' : 'PE ▼ ↓',
-              cDelta:     0,
-              cVolume:    '—',
-              regime:     s.regime,
-              indReg:     s.indReg,
-              tMode:      s.tMode,
-              tType:      s.tType,
-              isATM:      s.isATM,
+              strike: s.strike,
+              open: s.open,
+              ltp: s.ltp,
+              ce: s.ce,
+              pe: s.pe,
+              change: s.change,
+              lead: s.lead,
+              regime: s.regime,
+              indReg: s.indReg,
+              tMode: s.tMode,
+              tType: s.tType,
+              isATM: s.isATM,
               indicators: {
-                rsi:      s.indicators?.rsi     ?? null,
-                roc:      s.indicators?.roc     ?? null,
-                adx:      s.indicators?.adx     ?? null,
-                plusDI:   s.indicators?.plusDI  ?? null,
-                minusDI:  s.indicators?.minusDI ?? null,
-                chop:     s.indicators?.chop    ?? null,
+                rsi: s.indicators?.rsi ?? null,
+                roc: s.indicators?.roc ?? null,
+                adx: s.indicators?.adx ?? null,
+                plusDI: s.indicators?.plusDI ?? null,
+                minusDI: s.indicators?.minusDI ?? null,
+                chop: s.indicators?.chop ?? null,
               },
+            }));
+            setEngineStrikes(mapped);
+          }
+          return;
+        }
 
+        if (data.status === 'success' && data.data) {
+          setDebugInfo({
+            snapshotTs: data.data.snapshotTs ?? null,
+            lastBarTs: data.data.lastBarTs ?? null,
+            dataFreshSec: data.data.dataFreshSec ?? null,
+            barIndex: data.data.barIndex ?? null,
+            renderTs: new Date().toISOString(),
+          });
+          setEngineRunning(true);
+          setIsWarmingUp(data.data.isWarmingUp ?? false);
+          if (data.data.strikes?.length > 0) {
+            const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
+              strike: s.strike,
+              open: s.open,
+              ltp: s.ltp,
+              ce: s.ce,
+              pe: s.pe,
+              change: s.change,
+              lead: s.lead,
+              regime: s.regime,
+              indReg: s.indReg,
+              tMode: s.tMode,
+              tType: s.tType,
+              isATM: s.isATM,
+              indicators: {
+                rsi: s.indicators?.rsi ?? null,
+                roc: s.indicators?.roc ?? null,
+                adx: s.indicators?.adx ?? null,
+                plusDI: s.indicators?.plusDI ?? null,
+                minusDI: s.indicators?.minusDI ?? null,
+                chop: s.indicators?.chop ?? null,
+              },
             }));
             setEngineStrikes(mapped);
           } else {
@@ -465,8 +461,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           }
         }
       } catch (err) {
-        setEngineRunning(false);
-        setEngineStrikes([]);
+        // Preserve last known state on transient errors; stale banner catches data age
       }
     };
     fetchEngineSnapshot();
@@ -495,7 +490,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   }
 
 
-  if (engineRunning === false) {
+  if (engineRunning === false && !isLastSession) {
     return (
       <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className} flex items-center justify-center p-12`}>
         <div className="text-gray-400 text-lg font-semibold flex flex-col items-center">
@@ -510,18 +505,38 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const selectedStrikeRow = selectedStrike !== null
     ? engineStrikes.find((row) => Number(row.strike) === selectedStrike)
     : engineStrikes.find((row) => row.isATM);
-    
+
   const displayedIndicators = selectedStrikeRow?.indicators || EMPTY_INDICATORS;
   const indicatorLabel = 'ENGINE INDICATORS';
-  const indicatorHint = null;
+
+  const fresh = debugInfo.dataFreshSec;
+  const isStale = fresh !== null && fresh > 120;
+  const isDegraded = fresh !== null && fresh > 300;
 
   return (
     <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className}`}>
-      <div className="overflow-x-auto">
+      {isLastSession && lastSessionDate && (
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center bg-yellow-900/50 text-yellow-300">
+          Showing last session: {lastSessionDate} — Engine offline
+        </div>
+      )}
+      {isWarmingUp && (
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center bg-blue-900/40 text-blue-300">
+          WARMING UP — loading historical bars, indicators not yet available
+        </div>
+      )}
+      {isStale && (
+        <div className={`px-3 py-1.5 text-[10px] font-bold text-center ${isDegraded ? 'bg-red-900/60 text-red-300' : 'bg-yellow-900/50 text-yellow-300'}`}>
+          {isDegraded
+            ? `DEGRADED — ENGINE DATA ${fresh}s OLD. NO FRESH CANDLES.`
+            : `STALE ENGINE DATA — last bar received ${fresh}s ago`}
+        </div>
+      )}
+      <div className={`overflow-x-auto ${isDegraded ? 'opacity-40' : ''}`}>
         <table className="w-full text-[10px] border-collapse">
           <thead className="bg-[#1d4ed8]">
             <tr>
-              {["STRIKE", "C.IV", "IV CHG", "OPEN", "LTP", "CE", "PE", "CHANGE", "LEAD", "NET DELTA", "VOL SURGE", "REGIME", "IND.REG", "T.MODE", "T.TYPE", "MANUAL"].map(h => (
+              {["STRIKE", "OPEN", "LTP", "CE", "PE", "CHANGE", "LEAD", "REGIME", "IND.REG", "T.MODE", "T.TYPE", "MANUAL"].map(h => (
                 <th key={h} className="px-1 py-1 text-left font-bold text-white border-r border-blue-900 whitespace-nowrap">
                   {h}
                 </th>
@@ -532,65 +547,55 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           <tbody>
             {visibleStrikeData.length === 0 ? (
               <tr>
-                <td colSpan={16} className="px-4 py-8 text-center text-gray-500">
+                <td colSpan={12} className="px-4 py-8 text-center text-gray-500">
                   {engineRunning === null ? 'Loading strike data...' : 'No strike data available'}
                 </td>
               </tr>
             ) : visibleStrikeData.map((row, i) => {
               const isSelectedCenter = selectedStrike !== null ? Number(row.strike) === selectedStrike : row.isATM;
               return (
-              <tr
-                key={i}
-                onClick={() => setSelectedStrike(Number(row.strike))}
-                className={`cursor-pointer border-t border-gray-800 transition-colors ${isSelectedCenter ? 'bg-yellow-900/40 border-yellow-600' : 'hover:bg-gray-800/50'}`}
-              >
-                <td className={`px-1 py-1 font-mono ${isSelectedCenter ? 'text-yellow-300 font-bold' : 'text-gray-400'}`}>{row.strike}</td>
-                <td className="px-1 py-1 text-purple-400 font-semibold">{row.cIV}</td>
-                <td className={`px-1 py-1 font-semibold ${signedValueClass(row.ivChange)}`}>
-                  {formatSignedValue(row.ivChange, 2)}
-                </td>
-                <td className="px-1 py-1 text-gray-400">{row.open}</td>
-                <td className="px-1 py-1 font-bold text-white">{row.ltp}</td>
-                <td className="px-1 py-1 text-blue-300 font-semibold">{row.ce}</td>
-                <td className="px-1 py-1 text-red-300 font-semibold">{row.pe}</td>
-                <td className={`px-1 py-1 font-bold ${row.change >= 0 ? "text-green-400" : "text-red-400"}`}>
-                  {row.change >= 0 ? '+' : ''}{row.change}
-                </td>
-                <td className="px-1 py-1 text-orange-400">
-                  {row.lead}
-                </td>
-                <td className={`px-1 py-1 font-semibold ${signedValueClass(row.netDelta ?? row.cDelta)}`}>
-                  {formatSignedValue(row.netDelta ?? row.cDelta, 2)}
-                </td>
-                <td className={`px-1 py-1 ${volumeSurgeClass(row.volumeSurge)}`}>
-                  {formatMultiplier(row.volumeSurge)}
-                </td>
-                <td className={`px-1 py-1 font-bold text-center ${row.regime === 'BEARISH' ? 'text-red-400' : row.regime === 'SHORT COV' ? 'text-orange-400' : row.regime === 'BULLISH' ? 'text-green-400' : 'text-gray-400'}`}>
-                  {row.regime}
-                </td>
-                <td className={`px-1 py-1 font-semibold ${row.indReg === 'Bullish' ? 'text-green-400' : row.indReg === 'Bearish' ? 'text-red-400' : row.indReg === 'Neutral' ? 'text-yellow-400' : 'text-gray-400'}`}>{row.indReg}</td>
-                <td className="px-1 py-1 text-blue-400 font-semibold">{row.tMode}</td>
-                <td className="px-1 py-1 text-green-400 font-semibold">{row.tType}</td>
+                <tr
+                  key={i}
+                  onClick={() => setSelectedStrike(Number(row.strike))}
+                  className={`cursor-pointer border-t border-gray-800 transition-colors ${isSelectedCenter ? 'bg-yellow-900/40 border-yellow-600' : 'hover:bg-gray-800/50'}`}
+                >
+                  <td className={`px-1 py-1 font-mono ${isSelectedCenter ? 'text-yellow-300 font-bold' : 'text-gray-400'}`}>{row.strike}</td>
+                  <td className="px-1 py-1 text-gray-400">{row.open}</td>
+                  <td className="px-1 py-1 font-bold text-white">{row.ltp}</td>
+                  <td className="px-1 py-1 text-blue-300 font-semibold">{row.ce}</td>
+                  <td className="px-1 py-1 text-red-300 font-semibold">{row.pe}</td>
+                  <td className={`px-1 py-1 font-bold ${row.change >= 0 ? "text-green-400" : "text-red-400"}`}>
+                    {row.change >= 0 ? '+' : ''}{row.change}
+                  </td>
+                  <td className="px-1 py-1 text-orange-400">
+                    {row.lead}
+                  </td>
+                  <td className={`px-1 py-1 font-bold text-center ${row.regime === 'BEARISH' ? 'text-red-400' : row.regime === 'SHORT COV' ? 'text-orange-400' : row.regime === 'BULLISH' ? 'text-green-400' : 'text-gray-400'}`}>
+                    {row.regime}
+                  </td>
+                  <td className={`px-1 py-1 font-semibold ${row.indReg === 'Bullish' ? 'text-green-400' : row.indReg === 'Bearish' ? 'text-red-400' : row.indReg === 'Neutral' ? 'text-yellow-400' : 'text-gray-400'}`}>{row.indReg}</td>
+                  <td className="px-1 py-1 text-blue-400 font-semibold">{row.tMode}</td>
+                  <td className="px-1 py-1 text-green-400 font-semibold">{row.tType}</td>
 
-                {/* MANUAL Column */}
-                <td className="px-1 py-1">
-                  <button
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setManualPopupData({
-                        strike: String(row.strike),
-                        ce: String(row.ce),
-                        pe: String(row.pe),
-                        spot: '--'
-                      });
-                      setShowManualPopup(true);
-                    }}
-                    className="px-2 py-0.5 bg-green-600 hover:bg-green-700 text-white text-[10px] font-bold rounded transition-colors"
-                  >
-                    Trade
-                  </button>
-                </td>
-              </tr>
+                  {/* MANUAL Column */}
+                  <td className="px-1 py-1">
+                    <button
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setManualPopupData({
+                          strike: String(row.strike),
+                          ce: String(row.ce),
+                          pe: String(row.pe),
+                          spot: '--'
+                        });
+                        setShowManualPopup(true);
+                      }}
+                      className="px-2 py-0.5 bg-green-600 hover:bg-green-700 text-white text-[10px] font-bold rounded transition-colors"
+                    >
+                      Trade
+                    </button>
+                  </td>
+                </tr>
               );
             })}
           </tbody>
@@ -622,11 +627,6 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               </span>
             ) : null}
 
-            {indicatorHint ? (
-              <span className="text-slate-400">
-                {indicatorHint}
-              </span>
-            ) : null}
           </div>
           <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
             <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
@@ -667,34 +667,24 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
             </div>
           </div>
           {selectedStrikeRow ? (
-            <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+            <div className="mt-2 grid grid-cols-1">
               <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
                 <div className="text-[9px] font-semibold tracking-wide text-slate-500">COMB PREMIUM</div>
                 <div className="text-sm font-bold text-white">
                   {Number.isFinite(selectedStrikeRow.ltp) ? selectedStrikeRow.ltp.toFixed(2) : '--'}
                 </div>
               </div>
-              <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                <div className="text-[9px] font-semibold tracking-wide text-slate-500">IV CHG</div>
-                <div className={`text-sm font-bold ${signedValueClass(selectedStrikeRow.ivChange)}`}>
-                  {formatSignedValue(selectedStrikeRow.ivChange, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                <div className="text-[9px] font-semibold tracking-wide text-slate-500">NET DELTA</div>
-                <div className={`text-sm font-bold ${signedValueClass(selectedStrikeRow.netDelta ?? selectedStrikeRow.cDelta)}`}>
-                  {formatSignedValue(selectedStrikeRow.netDelta ?? selectedStrikeRow.cDelta, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                <div className="text-[9px] font-semibold tracking-wide text-slate-500">VOL SURGE</div>
-                <div className={`text-sm ${volumeSurgeClass(selectedStrikeRow.volumeSurge)}`}>
-                  {formatMultiplier(selectedStrikeRow.volumeSurge)}
-                </div>
-              </div>
             </div>
           ) : null}
 
+          {/* DEBUG: live data health strip */}
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-0.5 text-[9px] text-slate-500 font-mono border-t border-slate-800 pt-1">
+            <span>BAR#{debugInfo.barIndex ?? '--'}</span>
+            <span>FRESH: <span className={debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 300 ? 'text-red-400' : debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 120 ? 'text-yellow-400' : 'text-green-400'}>{debugInfo.dataFreshSec !== null ? `${debugInfo.dataFreshSec}s` : '--'}</span></span>
+            <span>LAST BAR: {debugInfo.lastBarTs ? debugInfo.lastBarTs.slice(11, 19) : '--'}</span>
+            <span>SNAP: {debugInfo.snapshotTs ? debugInfo.snapshotTs.slice(11, 19) : '--'}</span>
+            <span>RENDER: {debugInfo.renderTs ? debugInfo.renderTs.slice(11, 19) : '--'}</span>
+          </div>
         </div>
       </div>
     </div>

@@ -38,32 +38,59 @@ const Navbar: React.FC<NavbarProps> = ({
   const [showAIChat, setShowAIChat] = useState(false);
   const [niftyPrice, setNiftyPrice] = useState<number | null>(null);
   const [niftyChange, setNiftyChange] = useState<number | null>(null);
+  const [niftyLocked, setNiftyLocked] = useState(false);
+  const [lastSpotDate, setLastSpotDate] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [broker, setBroker] = useState<string | null>(null);
   const [tradingMode, setTradingMode] = useState<'paper' | 'live'>('paper');
   const [lastUpdated, setLastUpdated] = useState<string>('');
 
-  // Fetch NIFTY price on component mount and set up interval
+  const isMarketOpen = (): boolean => {
+    const now = new Date();
+    const dayStr = now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' });
+    if (dayStr === 'Sat' || dayStr === 'Sun') return false;
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata', hour: 'numeric', minute: 'numeric', hour12: false
+    }).formatToParts(now);
+    const h = parseInt(parts.find(p => p.type === 'hour')?.value ?? '0');
+    const m = parseInt(parts.find(p => p.type === 'minute')?.value ?? '0');
+    const mins = h * 60 + m;
+    return mins >= 9 * 60 && mins <= 15 * 60 + 32;
+  };
+
   useEffect(() => {
-    const fetchNiftyPrice = async () => {
+    const fetchNavData = async () => {
       try {
-        const response = await fetch('/api/market/nifty-price');
-        const result = await response.json();
-        
-        if (result.status === 'success' && result.data?.price) {
-          setNiftyPrice(result.data.price);
-          setNiftyChange(result.data.changePercent ?? null);
-          setConnected(result.connected ?? false);
-          setLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
-        } else {
-          setConnected(result.connected ?? false);
-        }
-        
-        // Fetch global status for broker info
+        // Auth status — single source of truth for connection + broker
         const statusRes = await fetch('/auth/status');
         const status = await statusRes.json();
+        setConnected(status.connected ?? false);
         setBroker(status.broker);
-        
+
+        // NIFTY spot from engine snapshot (single source of truth — no separate polling).
+        // Shows '--' when engine is down, which is correct: no engine = no live data.
+        const snapRes = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
+        const snap = await snapRes.json();
+        if (!isMarketOpen()) {
+          setNiftyLocked(true);
+          // Show persisted close price from last session when market is closed.
+          if (snap.data?.niftySpot != null) {
+            setNiftyPrice(snap.data.niftySpot);
+            setLastSpotDate(snap.data.lastSpotDate ?? null);
+          }
+        } else {
+          setNiftyLocked(false);
+          setLastSpotDate(null);
+          if (snap.status === 'success' && snap.data?.niftySpot != null) {
+            setNiftyPrice(snap.data.niftySpot);
+            setNiftyChange(snap.data.niftyChangePercent ?? null);
+            setLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+          } else {
+            setNiftyPrice(null);
+            setNiftyChange(null);
+          }
+        }
+
         // Load trading mode from localStorage (synced with modal)
         const savedSettings = localStorage.getItem('tradingSettings');
         if (savedSettings) {
@@ -71,13 +98,13 @@ const Navbar: React.FC<NavbarProps> = ({
           setTradingMode(settings.tradingMode || 'paper');
         }
       } catch (error) {
-        console.error('Error fetching NIFTY price:', error);
+        console.error('Error fetching nav data:', error);
         setConnected(false);
       }
     };
 
-    fetchNiftyPrice();
-    const interval = setInterval(fetchNiftyPrice, 5000);
+    fetchNavData();
+    const interval = setInterval(fetchNavData, 5000);
     return () => clearInterval(interval);
   }, []);
 
@@ -138,11 +165,17 @@ const Navbar: React.FC<NavbarProps> = ({
                 <span className="text-white font-semibold">
                   {niftyPrice.toLocaleString('en-IN')}
                 </span>
-                {niftyChange !== null && (
+                {niftyLocked && lastSpotDate ? (
+                  <span className="ml-1 text-gray-400">
+                    ({new Date(lastSpotDate + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })})
+                  </span>
+                ) : niftyLocked ? (
+                  <span className="ml-1 text-gray-400">(closed)</span>
+                ) : niftyChange !== null ? (
                   <span className={`ml-1 ${niftyChange >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                     ({niftyChange >= 0 ? '+' : ''}{niftyChange}%)
                   </span>
-                )}
+                ) : null}
               </>
             ) : (
               <span className="text-gray-500">--</span>

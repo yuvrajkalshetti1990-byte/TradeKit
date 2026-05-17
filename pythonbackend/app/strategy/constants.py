@@ -32,7 +32,7 @@ class IndexConfig:
 
 NIFTY_CONFIG = IndexConfig(
     index=IndexType.NIFTY,
-    timeframe_minutes=5,
+    timeframe_minutes=3,
     lot_size=65,
     strike_step=50.0,
     exchange="NFO",

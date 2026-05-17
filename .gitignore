@@ -49,3 +49,16 @@ Thumbs.db
 .vscode/settings.json
 *.pem
 
+# ── Local state / Databases / Secrets ──────────────────────────
+*.db
+pythonbackend/data/fyers-token.json
+pythonbackend/data/last-close-strikes.json
+pythonbackend/data/strategy_config_*.json
+
+# ── Blast Context (agent states) ──────────────────────────────
+.blast_context/
+blast_context/
+pythonbackend/.blast_context/
+
+
+

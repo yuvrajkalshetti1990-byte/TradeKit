@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import enum
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, time
 from typing import Any
 
@@ -232,6 +232,10 @@ class RecursiveState:
     # DIV-012: Ensure cross events survive restarts
     bars_since_cross: int | None = None
 
+    # Rolling windows for non-recursive indicators
+    roc_buffer: list[float] = field(default_factory=list)               # last ROC_LENGTH+1 closes
+    chop_buffer: list[tuple[float, float, float]] = field(default_factory=list)  # (high, low, tr) per bar, last INDICATOR_LENGTH bars
+
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v is not None}
 
@@ -239,7 +243,10 @@ class RecursiveState:
     def from_dict(cls, data: dict[str, Any]) -> "RecursiveState":
         if "vwma_buffer" in data and isinstance(data["vwma_buffer"], list):
             data["vwma_buffer"] = [tuple(x) for x in data["vwma_buffer"]]
-        return cls(**data)
+        if "chop_buffer" in data and isinstance(data["chop_buffer"], list):
+            data["chop_buffer"] = [tuple(x) for x in data["chop_buffer"]]
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid})
 
 
 @dataclass
@@ -484,7 +491,17 @@ class StrategyState:
     # Engine control
     engine_running: bool = False
     is_warming_up: bool = False
+    is_ready_for_market: bool = False
     timeframe_minutes: int = 3
-    
+    shutdown_reason: str | None = None
+
+    # Wall-clock time when the last bar data was successfully received.
+    # Used for stale-data detection — distinct from current_time which is the
+    # bar's open-time timestamp (always ~tf_min behind wall clock).
+    last_data_received_at: datetime | None = None
+
+    # ATM Tracking
+    current_atm_strike: float = 0.0
+
     # ATM Tracking
     current_atm_strike: float = 0.0

@@ -10,12 +10,13 @@ import logging
 from app.routes.api_routes import router as api_router
 from app.routes.auth_routes import router as auth_router
 from app.routes.strategy_routes import router as strategy_router
+from app.routes.ai_analysis_routes import router as ai_analysis_router
+
 from app.models.indicator_model import calc_rsi, calc_roc, calc_dmi_adx, calc_chop
 from db.database import init_db
 from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse
 from fastapi import Request
-
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ app.add_middleware(
 app.include_router(auth_router, prefix="/auth")
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(strategy_router)
+app.include_router(ai_analysis_router, prefix="/api/v1/ai-analysis", tags=["AI Analysis"])
 
 
 @app.get("/")

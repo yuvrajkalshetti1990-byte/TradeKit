@@ -58,6 +58,8 @@ class StrikeState:
     hh: float | None = None       # highest high (TSL tracking for long)
     sl_safe: bool = False         # smart SL disable flag
     is_long: bool = False         # direction flag for P&L calc
+    # Prevents repeated forced entries when ignore_logic=True; set True after first forced entry, reset daily.
+    forced_entry_used: bool = False
     trig: str = "—"               # trigger description
     current_trade_id: str | None = None  # tracks the database ID of the active trade
 
@@ -75,6 +77,14 @@ class StrikeState:
     low: float = 0.0
     close: float = 0.0
 
+    # Intra-bar tick tracking for tick-authority execution controls.
+    # Reset to None when a new candle is received in _update_strike_data().
+    # None means "no valid quote received yet this bar" — exit/entry logic must guard against it.
+    # tick_high tracks running intra-bar high (used for Fixed TGT, TSL on long).
+    # tick_low tracks running intra-bar low (used for Fixed SL, Smart SL Disable, TSL on short).
+    tick_high: float | None = None
+    tick_low: float | None = None
+
     # Day open values
     day_open: float | None = None
     ce_day_open: float | None = None
@@ -87,6 +97,7 @@ class StrikeState:
     # Per-strike indicators
     indicators: IndicatorSnapshot = field(default_factory=IndicatorSnapshot)
     prev_indicators: IndicatorSnapshot | None = None
+    prev2_indicators: IndicatorSnapshot | None = None
 
     # Per-strike overlays (EMA, VWAP, VWMA) — needed for signal/exit logic
     ema: float | None = None
@@ -112,7 +123,10 @@ class StrikeState:
     @property
     def is_ready(self) -> bool:
         """True if we have valid data and indicators are fully warmed up."""
-        if self.close <= 0 or self.day_open is None:
+        if self.close <= 0:
+            return False
+        # Session anchors must be present
+        if self.day_open is None or self.ce_day_open is None or self.pe_day_open is None:
             return False
         # Indicators are ready if EMA and VWMA are populated (meaning warmup is complete)
         if not self.indicators.has_values():
@@ -132,6 +146,21 @@ class StrikeState:
             run += (self.close - self.epLong)
         return run
 
+    def __init__(self, label: StrikeLabel):
+        self.label = label
+        self.strike_price = 0.0
+        self.open = 0.0
+        self.high = 0.0
+        self.low = 0.0
+        self.close = 0.0
+        self.ce_close = 0.0
+        self.pe_close = 0.0
+        self.indicators = IndicatorSnapshot()
+        self.prev_indicators = None
+        self.prev2_indicators = None
+        self.candle_buffer = []
+        self.daily_reset()
+
     def daily_reset(self) -> None:
         """
         Reset all per-day state. Called on ta.change(time("D"))!=0.
@@ -148,6 +177,7 @@ class StrikeState:
         self.ll = None
         self.sl_safe = False
         self.is_long = False
+        self.forced_entry_used = False
         self.trig = "—"
         self.current_trade_id = None
         self.cnt_short = 0
@@ -155,8 +185,11 @@ class StrikeState:
         self.day_open = None
         self.ce_day_open = None
         self.pe_day_open = None
+        self.prev_ohlc = None
         self.candle_buffer.clear()
         self.prev_indicators = None
+        self.tick_high = None
+        self.tick_low = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for API responses."""
@@ -173,12 +206,80 @@ class StrikeState:
             "pnlPoints": round(self.current_pnl_points, 2),
             "slSafe": self.sl_safe,
             "isLong": self.is_long,
+            "forcedEntryUsed": self.forced_entry_used,
             "trig": self.trig,
             "cntShort": self.cnt_short,
             "cntLong": self.cnt_long,
             "close": round(self.close, 2),
             "dayOpen": self.day_open,
+            "ceDayOpen": self.ce_day_open,
+            "peDayOpen": self.pe_day_open,
+            "ceClose": round(self.ce_close, 2),
+            "peClose": round(self.pe_close, 2),
+            "prevOhlc": self.prev_ohlc,
+            "indicators": self.indicators.to_dict() if self.indicators else None,
+            "prevIndicators": self.prev_indicators.to_dict() if self.prev_indicators else None,
+            "prev2Indicators": self.prev2_indicators.to_dict() if self.prev2_indicators else None,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StrikeState":
+        """Rehydrate from dictionary (DB or API)."""
+        from app.strategy.types import StrikeLabel
+        label = StrikeLabel(data["label"])
+        state = cls(label=label)
+        state.strike_price = data.get("strikePrice", 0.0)
+        
+        state.lSig = data.get("lSig", 0)
+        state.lSigLong = data.get("lSigLong", 0)
+        state.ep = data.get("ep")
+        state.epLong = data.get("epLong")
+        
+        if data.get("entryTime"):
+            state.et = datetime.fromisoformat(data["entryTime"])
+        if data.get("exitTime"):
+            state.xt = datetime.fromisoformat(data["exitTime"])
+            
+        state.banked = data.get("banked", 0.0)
+        state.sl_safe = data.get("slSafe", False)
+        state.is_long = data.get("isLong", False)
+        state.forced_entry_used = data.get("forcedEntryUsed", False)
+        state.trig = data.get("trig", "—")
+        state.cnt_short = data.get("cntShort", 0)
+        state.cnt_long = data.get("cntLong", 0)
+        state.day_open = data.get("dayOpen")
+        state.ce_day_open = data.get("ceDayOpen")
+        state.pe_day_open = data.get("peDayOpen")
+        state.prev_ohlc = data.get("prevOhlc")
+        
+        ind_data = data.get("indicators")
+        if ind_data:
+            from app.strategy.types import IndicatorSnapshot, RecursiveState
+            rec_data = ind_data.get("recursiveState", {})
+            state.indicators = IndicatorSnapshot(
+                rsi=ind_data.get("rsi"),
+                roc=ind_data.get("roc"),
+                plus_di=ind_data.get("plusDI"),
+                minus_di=ind_data.get("minusDI"),
+                adx=ind_data.get("adx"),
+                chop=ind_data.get("chop"),
+                ema=ind_data.get("ema"),
+                vwap=ind_data.get("vwap"),
+                vwma=ind_data.get("vwma"),
+                supertrend=ind_data.get("supertrend"),
+                supertrend_direction=ind_data.get("supertrendDir"),
+                recursive_state=RecursiveState.from_dict(rec_data) if rec_data else RecursiveState(),
+            )
+            
+            p_ind_data = data.get("prevIndicators")
+            if p_ind_data:
+                state.prev_indicators = IndicatorSnapshot.from_dict(p_ind_data)
+                
+            p2_ind_data = data.get("prev2Indicators")
+            if p2_ind_data:
+                state.prev2_indicators = IndicatorSnapshot.from_dict(p2_ind_data)
+            
+        return state
 
 
 # Map Pine's table labels (ITM2, ITM1, ATM, OTM1, OTM2) to StrikeLabel

@@ -30,6 +30,16 @@ async def fyers_login():
     return RedirectResponse(url)
 
 
+@router.get("/fyers/auth-url")
+async def fyers_auth_url():
+    """Return the Fyers OAuth URL as JSON so the frontend can open it in a new tab."""
+    try:
+        url = fyers_model.get_login_url()
+        return {"status": "success", "url": url}
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
 @router.get("/fyers/callback")
 async def fyers_callback(auth_code: str | None = Query(None), code: str | None = Query(None)):
     code_to_use = auth_code or code
@@ -194,6 +204,38 @@ async def status_payload():
 @router.get("/status")
 async def status():
     return await status_payload()
+
+
+@router.post("/fyers/set-token")
+async def fyers_set_token(payload: dict[str, Any] = Body(...)):
+    """Accept a manually-pasted Fyers access token, save it, and validate it."""
+    token = (payload.get("access_token") or "").strip()
+    if not token:
+        return JSONResponse({"status": "error", "message": "access_token is required"}, status_code=400)
+    fyers_model.save_token(token)
+    try:
+        valid = await fyers_model.validate_token()
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": f"Validation error: {e}"}, status_code=500)
+    if valid:
+        return {"status": "success", "message": "Fyers connected successfully"}
+    return JSONResponse(
+        {"status": "error", "message": "Token saved but Fyers rejected it — may be expired or wrong format"},
+        status_code=400,
+    )
+
+
+@router.get("/fyers/token-status")
+async def fyers_token_status():
+    """Check whether the current Fyers access token is present and valid."""
+    has_token = bool(fyers_model._access_token)
+    if not has_token:
+        return {"status": "success", "valid": False, "has_token": False}
+    try:
+        valid = await fyers_model.validate_token()
+    except Exception:
+        valid = False
+    return {"status": "success", "valid": valid, "has_token": True}
 
 
 @router.post("/credentials")

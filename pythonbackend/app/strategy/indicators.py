@@ -199,6 +199,24 @@ def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_
     pv_sum = sum(tp * vol for tp, vol in zip(tp_series, vol_series))
     v_sum = sum(vol_series)
     
+    # Seed ROC buffer: last ROC_LENGTH+1 closes
+    roc_seed = closes[-(ROC_LENGTH + 1):] if len(closes) >= ROC_LENGTH + 1 else list(closes)
+
+    # Seed CHOP buffer: last `length` candles as (high, low, tr) tuples
+    chop_seed_candles = candles[-length:] if len(candles) >= length else candles
+    chop_seed: list[tuple[float, float, float]] = []
+    for i, candle in enumerate(chop_seed_candles):
+        if i == 0:
+            _tr = candle["high"] - candle["low"]
+        else:
+            _prev = chop_seed_candles[i - 1]
+            _tr = max(
+                candle["high"] - candle["low"],
+                abs(candle["high"] - _prev["close"]),
+                abs(candle["low"] - _prev["close"]),
+            )
+        chop_seed.append((candle["high"], candle["low"], _tr))
+
     state = RecursiveState(
         rsi_avg_gain=gain_rma,
         rsi_avg_loss=loss_rma,
@@ -212,8 +230,10 @@ def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_
         st_dir=1 if closes[length] > ((highs[length] + lows[length]) / 2) else -1,
         vwap_pv_sum=pv_sum,
         vwap_v_sum=v_sum,
-        vwma_buffer=[(closes[i], vol_series[i]) for i in range(length - VWMA_LENGTH + 1, length + 1)] if length >= VWMA_LENGTH else [(closes[i], vol_series[i]) for i in range(len(closes))],
-        vwap_session_date=candles[-1].get("date", "")[:10]
+        vwma_buffer=list(zip(closes[-VWMA_LENGTH:], [c.get("total_volume", c.get("volume", 0)) for c in candles[-VWMA_LENGTH:]])),
+        vwap_session_date=candles[-1].get("date", "")[:10],
+        roc_buffer=roc_seed,
+        chop_buffer=chop_seed,
     )
     state.st_val = state.st_lower if state.st_dir == 1 else state.st_upper
     

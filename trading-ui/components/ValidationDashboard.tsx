@@ -19,9 +19,14 @@ interface ValidationData {
     net_pnl: number;
     win_rate: number;
     profit_factor: number;
-    total_trades: number;
+    signal_trades_today: number;
+    active_signal_trades: number;
+    closed_signal_trades: number;
+    cancelled_signal_trades: number;
     max_drawdown: number;
+    invariant_breach?: boolean;
   };
+  system_events?: Record<string, number>;
   integrity: {
     duplicates: number;
     restarts: number;
@@ -57,7 +62,27 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
       
       const result = await res.json();
       if (result.status === 'success') {
-        setData(result.data);
+        const payload = result.data;
+        
+        // STRICT CONTRACT AUDIT
+        const requiredFields = ['summary', 'integrity', 'regime', 'badges'];
+        const missing = requiredFields.filter(f => !payload[f]);
+        
+        if (missing.length > 0) {
+          console.error(`STRICT CONTRACT BREACH: Missing root sections: ${missing.join(', ')}`);
+          setError(`Telemetry Contract Breach: ${missing.join(', ')}`);
+          return;
+        }
+
+        const requiredSummary = ['net_pnl', 'win_rate', 'profit_factor', 'signal_trades_today'];
+        const missingSummary = requiredSummary.filter(f => payload.summary[f] === undefined);
+        if (missingSummary.length > 0) {
+          console.error(`STRICT CONTRACT BREACH: Missing summary fields: ${missingSummary.join(', ')}`);
+          setError(`Telemetry Data Incomplete: ${missingSummary.join(', ')}`);
+          return;
+        }
+
+        setData(payload);
         setError(null);
       } else {
         setError(result.message || 'Failed to load telemetry');
@@ -126,10 +151,23 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Daily Summary */}
         <div className="lg:col-span-2 bg-gray-900/50 backdrop-blur-md border border-gray-800 rounded-2xl p-6">
+          {/* STATE DIVERGENCE WARNING */}
+          {data?.summary?.invariant_breach && (
+            <div className="mb-6 p-4 bg-red-900/50 border border-red-500 rounded-xl flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <AlertTriangle className="text-red-400" size={24} />
+                <div>
+                  <h4 className="text-red-400 font-bold uppercase tracking-widest text-sm">CRITICAL: STATE DIVERGENCE</h4>
+                  <p className="text-red-200 text-sm">Memory state and Database state have diverged. Reconciliation failed.</p>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between mb-6">
             <h3 className="text-lg font-semibold text-white flex items-center gap-2">
               <BarChart3 className="text-blue-400" size={20} />
-              Daily Validation Summary
+              Today's Validation Summary
             </h3>
             <span className="text-xs text-gray-500 uppercase tracking-widest">Paper Trade: Day 1 of 30</span>
           </div>
@@ -150,8 +188,23 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
               <div className="text-xl font-bold text-blue-400">{data?.summary?.profit_factor || 0}</div>
             </div>
             <div className="p-4 bg-gray-800/50 rounded-xl border border-gray-700">
-              <div className="text-gray-400 text-xs mb-1 uppercase tracking-wider">Total Trades</div>
-              <div className="text-xl font-bold text-purple-400">{data?.summary?.total_trades || 0}</div>
+              <div className="text-gray-400 text-xs mb-1 uppercase tracking-wider">Signal Trades Today</div>
+              <div className="text-xl font-bold text-purple-400">{data?.summary?.signal_trades_today || 0}</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-4 mt-4">
+            <div className="p-4 bg-gray-800/50 rounded-xl border border-gray-700">
+              <div className="text-gray-400 text-xs mb-1 uppercase tracking-wider">Active</div>
+              <div className="text-xl font-bold text-yellow-400">{data?.summary?.active_signal_trades || 0}</div>
+            </div>
+            <div className="p-4 bg-gray-800/50 rounded-xl border border-gray-700">
+              <div className="text-gray-400 text-xs mb-1 uppercase tracking-wider">Closed</div>
+              <div className="text-xl font-bold text-gray-300">{data?.summary?.closed_signal_trades || 0}</div>
+            </div>
+            <div className="p-4 bg-gray-800/50 rounded-xl border border-gray-700">
+              <div className="text-gray-400 text-xs mb-1 uppercase tracking-wider">Cancelled</div>
+              <div className="text-xl font-bold text-red-400">{data?.summary?.cancelled_signal_trades || 0}</div>
             </div>
           </div>
         </div>
@@ -190,6 +243,21 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
               </span>
             </div>
           </div>
+
+          {/* System Events Section */}
+          {data?.system_events && Object.keys(data.system_events).length > 0 && (
+            <div className="mt-8 pt-6 border-t border-gray-800">
+              <h4 className="text-xs font-bold text-gray-500 uppercase tracking-widest mb-4">Reconciliation Events</h4>
+              <div className="space-y-3">
+                {Object.entries(data.system_events).map(([event, count]) => (
+                  <div key={event} className="flex items-center justify-between text-xs">
+                    <span className="text-gray-400 capitalize">{event.replace(/_/g, ' ').toLowerCase()}</span>
+                    <span className="text-red-400/80 font-mono font-bold">{count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

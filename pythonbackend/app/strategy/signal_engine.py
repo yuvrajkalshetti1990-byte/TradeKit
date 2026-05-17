@@ -122,6 +122,7 @@ def proc_signal(
     # --- Sell condition ---
     sell_cond = False
     trig_str = "—"
+    cross_event = False
 
     if data_ready and in_session and not is_choppy and enabled:
         # Old logic (Momentum)

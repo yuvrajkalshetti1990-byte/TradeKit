@@ -17,6 +17,8 @@ TOKEN_FILE = DATA_DIR / "fyers-token.json"
 
 _fyers_instance = None
 _access_token = None
+_auth_error_count = 0
+_last_auth_attempt = 0
 
 def load_token():
     global _access_token
@@ -32,8 +34,32 @@ def load_token():
 # Load token on startup
 load_token()
 
+async def validate_token():
+    """Verify if the current token is valid by making a lightweight profile call."""
+    fyers = get_fyers_instance()
+    if not fyers:
+        return False
+    
+    try:
+        # get_profile is a lightweight way to check token validity
+        response = await asyncio.to_thread(fyers.get_profile)
+        if response and response.get("s") == "ok":
+            return True
+        logger.warning(f"Fyers token validation failed: {response}")
+        return False
+    except Exception as e:
+        logger.error(f"Token validation error: {e}")
+        return False
+
 def get_fyers_instance():
-    global _fyers_instance, _access_token
+    global _fyers_instance, _access_token, _auth_error_count, _last_auth_attempt
+    
+    # Check for lockout (30 seconds) if we've had too many errors recently
+    now = time.time()
+    if _auth_error_count >= 5 and (now - _last_auth_attempt) < 30:
+        logger.warning("Fyers Auth Lockout: Too many failures. Please wait 30s.")
+        return None
+
     if _fyers_instance:
         return _fyers_instance
     
@@ -50,13 +76,17 @@ def get_fyers_instance():
             )
             return _fyers_instance
         except Exception as e:
+            _auth_error_count += 1
+            _last_auth_attempt = now
             logger.error(f"Failed to initialize FyersModel: {e}")
             return None
     return None
 
 def save_token(token):
-    global _access_token
+    global _access_token, _fyers_instance, _auth_error_count
     _access_token = token
+    _fyers_instance = None       # force re-init with new token
+    _auth_error_count = 0        # reset lockout counter
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with open(TOKEN_FILE, "w") as f:
         json.dump({"access_token": token}, f)
@@ -112,6 +142,15 @@ def fetch_market_price(symbol: str):
                     "changePercent": quote.get("chp"),
                     "symbol": symbol
                 }
+        elif response.get("code") == 403 or "blocked" in str(response).lower():
+            from db.models import save_operational_event
+            asyncio.create_task(save_operational_event(
+                event_type="CLOUDFLARE_BLOCK",
+                severity="CRITICAL",
+                message=f"Cloudflare block detected during quotes fetch for {symbol}",
+                metadata={"response": response}
+            ))
+            logger.error(f"CLOUDFLARE BLOCK DETECTED: {response}")
     except Exception as e:
         logger.error(f"Fyers fetch error for {symbol}: {e}")
         
@@ -226,69 +265,118 @@ def fetch_fyers_option_chain(spot_price, count=5):
     return None
 
 _history_cache = {}
-_history_cache_expiry = 300 # seconds (5 minutes)
+_history_cache_expiry = 30  # seconds — short enough for live candle fetches to see fresh data
+_history_semaphore = asyncio.Semaphore(1)
 
 async def fetch_symbol_history(symbol, resolution="1", range_from=None, range_to=None):
-    """Fetch historical data for a symbol with basic caching"""
+    """Fetch historical data for a symbol with caching, serial throttling, and 429 retry."""
     cache_key = f"{symbol}_{resolution}_{range_from}_{range_to}"
-    now = time.time()
-    
+    now_ts = time.time()
+
     if cache_key in _history_cache:
         cached_data, timestamp = _history_cache[cache_key]
-        if now - timestamp < _history_cache_expiry:
+        if now_ts - timestamp < _history_cache_expiry:
             return cached_data
-            
+
     fyers = get_fyers_instance()
     if not fyers:
         return []
-        
-    if not range_from:
-        # Fetch since yesterday to ensure 100+ candles for warm-up
-        to_dt = datetime.now()
-        from_dt = to_dt - timedelta(days=2) # 2 days to be safe for weekends
-        range_from = from_dt.strftime("%Y-%m-%d")
-        range_to = to_dt.strftime("%Y-%m-%d")
-        
-    data = {
-        "symbol": symbol,
-        "resolution": resolution,
-        "date_format": "1",
-        "range_from": range_from,
-        "range_to": range_to,
-        "cont_flag": "1"
-    }
-    
-    logger.info(f"Fetching history for {symbol}: {data}")
+
     try:
-        # Run synchronous SDK call in a thread to avoid blocking event loop
-        response = await asyncio.to_thread(fyers.history, data)
-        if response.get("s") == "ok":
-            raw_candles = response.get("candles", [])
-            logger.info(f"Fyers history success for {symbol}: {len(raw_candles)} raw candles")
-            candles = []
-            for c in raw_candles:
-                # Fyers format: [timestamp, open, high, low, close, volume]
-                if len(c) >= 6:
-                    dt = datetime.fromtimestamp(c[0], MARKET_TZ)
-                    candles.append({
-                        "date": dt.isoformat(),
-                        "open": float(c[1]),
-                        "high": float(c[2]),
-                        "low": float(c[3]),
-                        "close": float(c[4]),
-                        "volume": int(c[5])
-                    })
-            _history_cache[cache_key] = (candles, time.time())
-            return candles
-        else:
-            logger.warning(f"Fyers history failed for {symbol}: {response}")
+        if not range_from:
+            now = datetime.now(MARKET_TZ)
+            range_from = now.strftime("%Y-%m-%d")
+            range_to = now.strftime("%Y-%m-%d")
+
+        data = {
+            "symbol": symbol,
+            "resolution": resolution,
+            "date_format": "1",
+            "range_from": range_from,
+            "range_to": range_to,
+            "cont_flag": "1"
+        }
+
+        async with _history_semaphore:
+            for attempt in range(1, 4):
+                response = await asyncio.to_thread(fyers.history, data)
+
+                if response and response.get("s") == "ok":
+                    candles = response.get("candles", [])
+                    formatted = []
+                    for c in candles:
+                        formatted.append({
+                            "date": datetime.fromtimestamp(c[0], MARKET_TZ).isoformat(),
+                            "open": float(c[1]),
+                            "high": float(c[2]),
+                            "low": float(c[3]),
+                            "close": float(c[4]),
+                            "volume": int(c[5])
+                        })
+                    _history_cache[cache_key] = (formatted, now_ts)
+                    await asyncio.sleep(0.3)
+                    return formatted
+
+                _code = response.get("code") if response else None
+                if _code == 429:
+                    if attempt < 3:
+                        logger.warning(f"FYERS_429_RETRY | symbol={symbol} | attempt={attempt}")
+                        await asyncio.sleep(1.0)
+                    else:
+                        logger.error(f"FYERS_429_EXHAUSTED | symbol={symbol} | returning empty — strike will be skipped")
+                        return []
+                else:
+                    logger.error(f"Fyers history failed for {symbol}: {response}")
+                    return []
     except Exception as e:
-        logger.error(f"Error fetching history for {symbol}: {e}")
-        
+        logger.error(f"Fyers history error for {symbol}: {e}")
+
     return []
 
 _quotes_cache = {}
 _quotes_cache_expiry = 5 # seconds
+
+# ---------------------------------------------------------------------------
+# Fyers WebSocket
+# ---------------------------------------------------------------------------
+
+_ws_socket = None  # module-level reference; tracks our live FyersDataSocket
+
+def create_ws_socket(access_token: str, on_message, on_error):
+    """
+    Return a connected FyersDataSocket, creating a fresh one if necessary.
+    Resets the SDK singleton before construction to prevent __init__ re-running
+    on a live connection.
+    """
+    global _ws_socket
+    from fyers_apiv3.FyersWebsocket.data_ws import FyersDataSocket as _FDS
+    if _ws_socket is not None and _ws_socket.is_connected():
+        return _ws_socket
+    # Reset the SDK singleton so we get a clean instance
+    _FDS._instance = None
+    _ws_socket = _FDS(
+        access_token=access_token,
+        on_message=on_message,
+        on_error=on_error,
+        log_path=str(DATA_DIR),
+        reconnect=True,
+        reconnect_retry=5,
+    )
+    return _ws_socket
+
+
+def close_ws_socket() -> None:
+    """Close and discard the active WebSocket connection."""
+    global _ws_socket
+    if _ws_socket is not None:
+        from fyers_apiv3.FyersWebsocket.data_ws import FyersDataSocket as _FDS
+        try:
+            _ws_socket.close_connection()
+        except Exception:
+            pass
+        _FDS._instance = None
+        _ws_socket = None
+
 
 def fetch_positions():
     """Fetch live positions from Fyers."""
@@ -307,12 +395,12 @@ def fetch_positions():
         
     return None
 
-def fetch_quotes(symbols):
-    """Fetch quotes with a short cache to avoid 429s"""
+def fetch_quotes(symbols, use_cache: bool = True):
+    """Fetch live quotes. Pass use_cache=False from the tick loop to bypass the 5s cache."""
     cache_key = ",".join(sorted(symbols))
     now = time.time()
-    
-    if cache_key in _quotes_cache:
+
+    if use_cache and cache_key in _quotes_cache:
         cached_data, timestamp = _quotes_cache[cache_key]
         if now - timestamp < _quotes_cache_expiry:
             return cached_data

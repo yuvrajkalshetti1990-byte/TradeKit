@@ -101,7 +101,7 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
     );
   }
 
-  const { strikes, account } = statusData;
+  const { strikes = {}, account } = statusData;
   const userLotSize = configData.lotSize || 25; // Default NIFTY lot size
   const lotsShort = configData.short?.lots || 1;
   const lotsLong = configData.long?.lots || 1;

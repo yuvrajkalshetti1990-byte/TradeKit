@@ -16,7 +16,7 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path("strategy_data.db")
+DB_PATH = Path(__file__).parent.parent.parent / "strategy_data.db"
 
 
 async def init_db() -> None:
@@ -51,7 +51,11 @@ async def init_db() -> None:
                     execution_score REAL,
                     source TEXT DEFAULT 'LIVE',
                     is_replay INTEGER DEFAULT 0,
-                    signal_type TEXT DEFAULT 'TREND'
+                    signal_type TEXT DEFAULT 'TREND',
+                    origin_type TEXT DEFAULT 'SIGNAL',
+                    resolution_type TEXT,
+                    created_session_id TEXT,
+                    resolved_session_id TEXT
                 )
             """)
 
@@ -61,8 +65,46 @@ async def init_db() -> None:
                 await db.commit()
                 logger.info("Database Migration: Added signal_type column to trades table.")
             except Exception:
-                # Column likely already exists, ignore error
                 pass
+
+            # Migration: Add new telemetry columns to trades
+            for col, default_val in [
+                ("origin_type", "'SIGNAL'"),
+                ("resolution_type", "NULL"),
+                ("created_session_id", "NULL"),
+                ("resolved_session_id", "NULL"),
+                ("notes", "NULL"),
+            ]:
+                try:
+                    await db.execute(f"ALTER TABLE trades ADD COLUMN {col} TEXT DEFAULT {default_val}")
+                    await db.commit()
+                    logger.info(f"Database Migration: Added {col} column to trades table.")
+                except Exception:
+                    pass
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS engine_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    index_name TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    termination_type TEXT
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS trade_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_id TEXT NOT NULL,
+                    session_id TEXT,
+                    event_type TEXT,
+                    old_status TEXT,
+                    new_status TEXT,
+                    event_reason TEXT,
+                    payload_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
             
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS strategy_state (
@@ -99,10 +141,20 @@ async def init_db() -> None:
 
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS strike_state (
-                    strike_price REAL PRIMARY KEY,
-                    data TEXT
+                    strike_price REAL NOT NULL,
+                    date TEXT NOT NULL DEFAULT '',
+                    data TEXT,
+                    PRIMARY KEY (strike_price, date)
                 )
             """)
+
+            # Migration: add date column if this is an existing single-PK table
+            try:
+                await db.execute("ALTER TABLE strike_state ADD COLUMN date TEXT NOT NULL DEFAULT ''")
+                await db.commit()
+                logger.info("Database Migration: Added date column to strike_state table.")
+            except Exception:
+                pass
 
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -178,9 +230,56 @@ async def init_db() -> None:
                     details TEXT
                 )
             """)
+
+            # --- Shadow Validation & Observability ---
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS execution_hashes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    state_json TEXT
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS shadow_audit_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL,
+                    total_bars INTEGER DEFAULT 0,
+                    divergence_count INTEGER DEFAULT 0,
+                    drift_count INTEGER DEFAULT 0,
+                    breach_count INTEGER DEFAULT 0,
+                    missed_candles INTEGER DEFAULT 0,
+                    recovery_events INTEGER DEFAULT 0,
+                    report_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS operational_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    event_type TEXT NOT NULL, -- RECURSIVE_RESET, ANCHOR_FAILURE, SYNTHETIC_MISALIGNMENT, CRASH_RECOVERY
+                    index_name TEXT,
+                    strike_label TEXT,
+                    message TEXT,
+                    details_json TEXT
+                )
+            """)
             
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS market_data (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            await db.execute("PRAGMA journal_mode=WAL")
             await db.commit()
-            logger.info(f"Database initialized at {DB_PATH}")
+            logger.info(f"Database initialized at {DB_PATH} in WAL mode.")
     except Exception as e:
         logger.error(f"Database initialization failed: {e}")
 

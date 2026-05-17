@@ -21,7 +21,7 @@ export default function Home() {
   const [qtpIndex, setQTPIndex] = useState('NIFTY');
   const [strategyStatus, setStrategyStatus] = useState<any>(null);
   const [timeframe, setTimeframe] = useState('3');
-  
+
   // Strike prices per index (10 strikes each, in S1-S5 groups)
   const strikesByIndex: Record<string, { group: string; strikes: string[] }[]> = {
     NIFTY: [
@@ -46,7 +46,7 @@ export default function Home() {
       { group: 'S5', strikes: ['25200', '25250'] },
     ],
   };
-  
+
   const [qtpSelectedStrikes, setQtpSelectedStrikes] = useState<Record<string, boolean>>({});
   const [qtpQty, setQtpQty] = useState('1');
   const [qtpPrice, setQtpPrice] = useState('');
@@ -59,15 +59,15 @@ export default function Home() {
   const [qtpDragOffset, setQtpDragOffset] = useState({ x: 0, y: 0 });
   const qtpRef = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
-  
+
   useEffect(() => {
     setMounted(true);
   }, []);
-  
+
   const containerRef = useRef<HTMLDivElement>(null);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState('NIFTY');
-  
+
   // MTM Trailing for all indices
   const [mtmTarget, setMtmTarget] = useState('');
   const [mtmSL, setMtmSL] = useState('');
@@ -233,10 +233,10 @@ export default function Home() {
 
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!isDragging || !isResizable || !containerRef.current) return;
-    
+
     const rect = containerRef.current.getBoundingClientRect();
     const newLeftWidth = ((e.clientX - rect.left) / rect.width) * 100;
-    
+
     if (newLeftWidth >= 20 && newLeftWidth <= 80) {
       setLeftWidth(Math.round(newLeftWidth));
     }
@@ -279,7 +279,7 @@ export default function Home() {
       const res = await fetch('/api/v1/strategy/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        body: JSON.stringify({
           index: selectedIndex,
           config: { timeframe_minutes: parseInt(newTf) }
         })
@@ -301,17 +301,17 @@ export default function Home() {
   };
 
   const handleQTPAction = (action: 'LE' | 'LX' | 'SE' | 'SX') => {
-    const actionNames: {[key: string]: string} = {
+    const actionNames: { [key: string]: string } = {
       'LE': 'Long Entry',
       'LX': 'Long Exit',
       'SE': 'Short Entry',
       'SX': 'Short Exit'
     };
-    
+
     const selectedStrikes = Object.entries(qtpSelectedStrikes)
       .filter(([_, selected]) => selected)
       .map(([strike, _]) => strike);
-    
+
     const message = `${actionNames[action]} initiated for ${qtpIndex}\nStrike(s): ${selectedStrikes.join(', ') || 'None'}`;
     console.log(message);
     alert(`✅ ${message}`);
@@ -323,13 +323,13 @@ export default function Home() {
 
   return (
     <MainLayout>
-      <div 
+      <div
         className="bg-[#0b1220] min-h-screen text-white p-1 select-none"
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
       >
-        
+
         {/* Header Controls */}
         <div className="mb-2 flex flex-wrap gap-3 items-center justify-between">
           <div className="flex items-center gap-4">
@@ -359,16 +359,20 @@ export default function Home() {
               <div className="flex items-center gap-2">
                 {strategyStatus?.engineRunning ? (
                   strategyStatus.isWarmingUp ? (
-                    <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse">
+                    <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse" title="Engine is gathering data bars">
                       ⏳ WARMING UP
                     </span>
-                  ) : (
-                    <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold">
+                  ) : strategyStatus.marketOpen ? (
+                    <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active and market is open">
                       ● LIVE
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
+                      🌙 MARKET CLOSED
                     </span>
                   )
                 ) : (
-                  <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold">
+                  <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine is not running">
                     ● HALTED
                   </span>
                 )}
@@ -377,7 +381,7 @@ export default function Home() {
               {/* Timeframe Selector */}
               <div className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold">
                 <span className="text-[10px] opacity-70">TF:</span>
-                <select 
+                <select
                   value={timeframe}
                   onChange={(e) => handleTimeframeChange(e.target.value)}
                   className="bg-transparent border-none focus:outline-none text-xs cursor-pointer"
@@ -392,36 +396,33 @@ export default function Home() {
               <span className="text-white">BANK NIFTY: <span className={bankNiftyPrice ? "text-blue-400 font-bold" : "text-gray-500"}>{bankNiftyPrice?.toLocaleString('en-IN') || '--'}</span></span>
               <span className="text-white">VIX: <span className={vixPrice ? "text-orange-400 font-bold" : "text-gray-500"}>{vixPrice?.toFixed(2) || '--'}</span></span>
             </div>
-            
+
             {/* View Switcher */}
             <div className="hidden lg:flex gap-1 bg-gray-800 rounded-lg p-1">
               <button
                 onClick={() => setActiveTab('dashboard')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${
-                  activeTab === 'dashboard'
+                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'dashboard'
                     ? 'bg-blue-600 text-white'
                     : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                }`}
+                  }`}
               >
                 📋 Dashboard
               </button>
               <button
                 onClick={() => setActiveTab('charts')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${
-                  activeTab === 'charts'
+                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'charts'
                     ? 'bg-blue-600 text-white'
                     : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                }`}
+                  }`}
               >
                 📊 Charts
               </button>
               <button
                 onClick={() => setActiveTab('validation')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${
-                  activeTab === 'validation'
+                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
                     ? 'bg-blue-600 text-white'
                     : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                }`}
+                  }`}
               >
                 ⚖️ Validation
               </button>
@@ -431,8 +432,8 @@ export default function Home() {
 
         {/* NEW Startup Orchestrator - One-Click Beginner Flow */}
         <div className="mb-6">
-          <StartupOrchestrator 
-            selectedIndex={selectedIndex} 
+          <StartupOrchestrator
+            selectedIndex={selectedIndex}
             onStatusChange={(running) => setEngineRunning(running)}
           />
         </div>
@@ -445,11 +446,10 @@ export default function Home() {
               <button
                 key={index}
                 onClick={() => setSelectedIndex(index)}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${
-                  selectedIndex === index
+                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
                     ? 'bg-blue-600 text-white'
                     : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                }`}
+                  }`}
               >
                 {index}
               </button>
@@ -458,7 +458,7 @@ export default function Home() {
 
 
           {/* Square Off All */}
-          <button 
+          <button
             onClick={handleSquareOffAll}
             className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded text-sm transition-colors flex items-center gap-2"
           >
@@ -491,7 +491,7 @@ export default function Home() {
           </div>
 
           {/* QTP Button */}
-          <button 
+          <button
             onClick={() => {
               setQtpPosition({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
               setShowQTPPopup(true);
@@ -529,8 +529,8 @@ export default function Home() {
                 </div>
 
                 {/* Ongoing Trades Table */}
-                <OngoingTradesTable 
-                  trades={strategyStatus?.trades || []} 
+                <OngoingTradesTable
+                  trades={strategyStatus?.trades || []}
                   engineRunning={strategyStatus?.engineRunning || false}
                   index={selectedIndex}
                 />
@@ -555,39 +555,39 @@ export default function Home() {
 
         {/* QTP Popup - Only closes on X button, Draggable */}
         {showQTPPopup && (
-          <div 
+          <div
             ref={qtpRef}
             className="fixed bg-gray-800 border border-gray-600 rounded-lg w-full max-w-3xl max-h-[90vh] overflow-y-auto z-50 shadow-2xl"
-            style={{ 
-              left: qtpPosition.x, 
+            style={{
+              left: qtpPosition.x,
               top: qtpPosition.y,
               cursor: qtpDragging ? 'grabbing' : 'default'
             }}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Draggable Header */}
-            <div 
-                className="flex justify-between items-center p-4 border-b border-gray-600 cursor-grab active:cursor-grabbing bg-gray-700 rounded-t-lg"
-                onMouseDown={handleQtpMouseDown}
-              >
-                <h3 className="text-white font-bold text-lg">🎯 Quick Trade Panel (QTP)</h3>
-                <div className="flex gap-2">
-                  <button 
-                    onClick={() => setActiveTab('validation')}
-                    className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${activeTab === 'validation' ? 'bg-orange-600 text-white shadow-lg shadow-orange-900/20' : 'text-gray-400 hover:text-white'}`}
-                  >
-                    Validation
-                  </button>
-                  <button 
-                    onClick={() => setShowQTPPopup(false)}
-                    className="text-gray-400 hover:text-white text-2xl font-bold px-2 py-1 hover:bg-gray-600 rounded"
-                  >
-                    ✕
-                  </button>
-                </div>
+            <div
+              className="flex justify-between items-center p-4 border-b border-gray-600 cursor-grab active:cursor-grabbing bg-gray-700 rounded-t-lg"
+              onMouseDown={handleQtpMouseDown}
+            >
+              <h3 className="text-white font-bold text-lg">🎯 Quick Trade Panel (QTP)</h3>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setActiveTab('validation')}
+                  className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${activeTab === 'validation' ? 'bg-orange-600 text-white shadow-lg shadow-orange-900/20' : 'text-gray-400 hover:text-white'}`}
+                >
+                  Validation
+                </button>
+                <button
+                  onClick={() => setShowQTPPopup(false)}
+                  className="text-gray-400 hover:text-white text-2xl font-bold px-2 py-1 hover:bg-gray-600 rounded"
+                >
+                  ✕
+                </button>
               </div>
-              
-              <div className="p-6">
+            </div>
+
+            <div className="p-6">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 {/* Left Column: Strategy Configuration */}
                 <div className="space-y-4">
@@ -625,8 +625,8 @@ export default function Home() {
                   {/* Index Selection */}
                   <div>
                     <label className="block text-sm text-gray-300 mb-2 font-bold">Select Index</label>
-                    <select 
-                      value={qtpIndex} 
+                    <select
+                      value={qtpIndex}
                       onChange={(e) => {
                         setQTPIndex(e.target.value);
                         setQtpSelectedStrikes({});
@@ -719,17 +719,16 @@ export default function Home() {
                         <div className="text-xs text-blue-400 font-bold mb-1">{group.group}</div>
                         <div className="grid grid-cols-2 gap-2">
                           {group.strikes.map((strike) => (
-                            <label 
-                              key={strike} 
-                              className={`flex items-center space-x-2 p-2 rounded cursor-pointer transition-colors ${
-                                qtpSelectedStrikes[strike] ? 'bg-blue-600' : 'bg-gray-600 hover:bg-gray-500'
-                              }`}
+                            <label
+                              key={strike}
+                              className={`flex items-center space-x-2 p-2 rounded cursor-pointer transition-colors ${qtpSelectedStrikes[strike] ? 'bg-blue-600' : 'bg-gray-600 hover:bg-gray-500'
+                                }`}
                             >
-                              <input 
-                                type="checkbox" 
+                              <input
+                                type="checkbox"
                                 checked={qtpSelectedStrikes[strike] || false}
                                 onChange={(e) => setQtpSelectedStrikes(prev => ({ ...prev, [strike]: e.target.checked }))}
-                                className="w-4 h-4 accent-blue-500" 
+                                className="w-4 h-4 accent-blue-500"
                               />
                               <span className="text-sm text-white font-mono">{strike}</span>
                             </label>
@@ -743,8 +742,8 @@ export default function Home() {
                   </div>
                 </div>
               </div>
-              </div>
             </div>
+          </div>
         )}
       </div>
     </MainLayout>

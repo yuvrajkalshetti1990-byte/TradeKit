@@ -31,6 +31,7 @@ from app.models.indicator_model import (
     translate_strike_payload,
 )
 from app.models.market_model import fetch_market_index_data, fetch_nifty_chain, fetch_nifty_data, fetch_nifty_intraday
+from app.models.price_calculator import (
     calculate_roc_adjustment,
     calculate_rsi_adjustment,
     calculate_di_adjustment,
@@ -60,58 +61,73 @@ async def nifty_price():
         from app.models import fyers_model, zerodha_model
         
         # Try Fyers first if connected
+        # Symbol: NSE:NIFTY50-INDEX (NSE spot index, NOT futures)
+        # Price type: LTP (last traded price, REST quote — not a candle close)
         if fyers_model._access_token:
             fyers_data = await asyncio.to_thread(fyers_model.fetch_nifty_price)
             if fyers_data:
+                ts = _iso_now()
+                logger.info(f"NIFTY_PRICE [fyers] symbol=NSE:NIFTY50-INDEX price={fyers_data['price']} chg={fyers_data['changePercent']}% ts={ts}")
                 return {
                     "status": "success",
                     "connected": True,
                     "data": {
                         "symbol": "NIFTY 50",
+                        "exchangeSymbol": "NSE:NIFTY50-INDEX",
+                        "priceType": "LTP",
                         "price": fyers_data["price"],
                         "change": fyers_data["change"],
                         "changePercent": fyers_data["changePercent"],
-                        "timestamp": _iso_now(),
+                        "timestamp": ts,
                         "source": "fyers",
                     },
                 }
-        
+
         # Try Zerodha
         if zerodha_model._access_token:
             kite_data = await asyncio.to_thread(zerodha_model.fetch_nifty_price)
             if kite_data:
+                ts = _iso_now()
+                logger.info(f"NIFTY_PRICE [zerodha] price={kite_data['price']} ts={ts}")
                 return {
                     "status": "success",
                     "connected": True,
                     "data": {
                         "symbol": "NIFTY 50",
+                        "exchangeSymbol": "NSE:NIFTY50",
+                        "priceType": "LTP",
                         "price": kite_data["price"],
                         "change": kite_data["change"],
                         "changePercent": kite_data["changePercent"],
-                        "timestamp": _iso_now(),
+                        "timestamp": ts,
                         "source": "zerodha",
                     },
                 }
 
         nifty = await fetch_nifty_data()
         if nifty:
+            price = nifty.get("lastPrice") or nifty.get("last")
+            ts = _iso_now()
+            logger.info(f"NIFTY_PRICE [nse_scraper] price={price} ts={ts}")
             return {
                 "status": "success",
                 "connected": is_connected(),
                 "data": {
                     "symbol": "NIFTY 50",
-                    "price": nifty.get("lastPrice") or nifty.get("last"),
+                    "exchangeSymbol": "NSE:NIFTY50",
+                    "priceType": "LTP",
+                    "price": price,
                     "prevClose": nifty.get("previousClose"),
                     "change": round(_to_float(nifty.get("change")) or 0, 2),
                     "changePercent": round(_to_float(nifty.get("pChange")) or 0, 1),
-                    "timestamp": _iso_now(),
+                    "timestamp": ts,
                     "source": "nse",
                 },
             }
 
         return {"status": "error", "connected": is_connected(), "message": "No NIFTY data"}
     except Exception as err:
-        print(f"Error fetching NIFTY price: {err}")
+        logger.error(f"NIFTY_PRICE error: {err}")
         return JSONResponse({"status": "error", "connected": is_connected(), "message": str(err)}, status_code=500)
 @router.get("/market/banknifty-price")
 async def banknifty_price():
@@ -225,7 +241,7 @@ async def translate_straddle_series_self_test():
 async def get_strikes_deprecated():
     raise HTTPException(
         status_code=410,
-        detail="REMOVED: Use /v1/strategy/table-snapshot"
+        detail="REMOVED: Use /api/v1/strategy/table-snapshot"
     )
 
 @router.get("/market/strikes/detail")

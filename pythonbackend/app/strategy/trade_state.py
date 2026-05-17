@@ -19,6 +19,8 @@ from app.strategy.types import (
     StrategyState,
     TradeDirection,
     TradeState,
+    TradeOrigin,
+    TradeResolution,
 )
 from db.models import save_trade, save_strategy_state
 
@@ -34,8 +36,24 @@ def create_trade(
     lots: int,
     prev_regime: str | None = None,
     execution_score: float | None = None,
-) -> TradeState:
-    """Create a new trade state."""
+    origin_type: TradeOrigin = TradeOrigin.SIGNAL,
+    session_id: str | None = None,
+) -> TradeState | None:
+    """Create a new trade state. Returns None if creation is blocked by execution safety guards."""
+    from app.models.market_model import is_trading_session
+    import logging
+    _log = logging.getLogger(__name__)
+
+    # Guard B: Hard final validation
+    if not is_trading_session(entry_time):
+        _log.warning(
+            f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
+            f"action=DROP_TRADE_OBJECT | "
+            f"weekday={entry_time.strftime('%A')} | "
+            f"time={entry_time.strftime('%H:%M:%S')} IST"
+        )
+        return None
+
     trade = TradeState(
         trade_id=f"{index.value}_{direction.value}_{uuid.uuid4().hex[:8]}",
         index=index,
@@ -52,6 +70,8 @@ def create_trade(
         current_price=entry_price,
         prev_regime=prev_regime,
         execution_score=execution_score,
+        origin_type=origin_type,
+        created_session_id=session_id,
     )
     return trade
 
@@ -105,12 +125,16 @@ async def record_trade_entry(state: StrategyState, trade: TradeState, current_da
     await save_strategy_state(state.index.value, state.day_open, state.daily.short_trades, state.daily.long_trades, current_date)
 
 
-async def record_trade_exit(state: StrategyState, trade: TradeState, current_date: str) -> None:
+async def record_trade_exit(state: StrategyState, trade: TradeState, current_date: str, session_id: str | None = None) -> None:
     """Move trade from active to closed and update account and persist to DB."""
     state.active_trades = [t for t in state.active_trades if t.trade_id != trade.trade_id]
     state.closed_trades.append(trade)
     state.account.realized_pnl += trade.realized_pnl
     state.daily.realized_pnl += trade.realized_pnl
+    
+    # Set resolution metadata
+    trade.resolution_type = TradeResolution.CLOSED
+    trade.resolved_session_id = session_id
     
     await save_trade(trade, status="CLOSED", date_str=current_date)
 

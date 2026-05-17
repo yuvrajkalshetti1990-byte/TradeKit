@@ -4,6 +4,7 @@ Achieves 1:1 parity with Pine Script's recursive indicator logic.
 """
 
 from __future__ import annotations
+import math
 from typing import Any
 from app.strategy.types import IndicatorSnapshot, RecursiveState
 from app.strategy.constants import (
@@ -152,11 +153,38 @@ def update_indicators_incremental(
     # DIV-012: Copy over bars_since_cross
     next_rec.bars_since_cross = prev_rec.bars_since_cross
 
+    # 9. ROC Step — rolling window of ROC_LENGTH+1 closes
+    roc_buf = list(prev_rec.roc_buffer) + [c]
+    if len(roc_buf) > ROC_LENGTH + 1:
+        roc_buf = roc_buf[-(ROC_LENGTH + 1):]
+    next_rec.roc_buffer = roc_buf
+    roc = None
+    if len(roc_buf) >= ROC_LENGTH + 1:
+        old_c = roc_buf[0]
+        if old_c != 0 and math.isfinite(old_c):
+            roc = ((c - old_c) / old_c) * 100
+
+    # 10. CHOP Step — rolling window of length (high, low, tr) tuples
+    chop_buf = list(prev_rec.chop_buffer) + [(h, l, tr)]
+    if len(chop_buf) > length:
+        chop_buf = chop_buf[-length:]
+    next_rec.chop_buffer = chop_buf
+    chop = None
+    if len(chop_buf) >= length:
+        tr_sum = sum(e[2] for e in chop_buf)
+        highest = max(e[0] for e in chop_buf)
+        lowest = min(e[1] for e in chop_buf)
+        price_range = highest - lowest
+        if tr_sum > 0 and price_range > 0:
+            chop = 100 * (math.log10(tr_sum / price_range) / math.log10(length))
+
     return IndicatorSnapshot(
         rsi=rsi,
+        roc=roc,
         plus_di=plus_di,
         minus_di=minus_di,
         adx=next_rec.adx_rma,
+        chop=chop,
         ema=next_rec.ema_val,
         vwap=vwap,
         vwma=vwma,

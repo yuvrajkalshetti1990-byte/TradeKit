@@ -25,17 +25,15 @@ from zoneinfo import ZoneInfo
 
 from app.strategy.config import StrategyConfig
 from app.strategy.constants import (
-    MARKET_CLOSE_HOUR,
-    MARKET_CLOSE_MINUTE,
     MARKET_OPEN_HOUR,
     MARKET_OPEN_MINUTE,
     INDICATOR_LENGTH,
     get_index_config,
 )
 from app.strategy.directional_state import DirectionalEngine
-from app.strategy.entry_engine import can_enter_short, can_enter_long, is_in_session, can_long_start
+from app.strategy.entry_engine import can_enter_short, can_enter_long, is_in_session, can_long_start, can_short_start
 from app.strategy.exit_engine import check_short_exit, check_long_exit
-from app.strategy.data_engine import fetch_all_strikes, fetch_strike_candles, StrikeCandleSet
+from app.strategy.data_engine import fetch_all_strikes, fetch_strike_candles, StrikeCandleSet, _is_on_grid
 from app.strategy.indicators import compute_all_indicators, get_latest_snapshot, get_snapshot_at
 from app.strategy.regime_engine import (
     classify_ind_reg,
@@ -54,6 +52,7 @@ from app.strategy.trade_state import (
     record_trade_exit,
     update_floating_pnl,
 )
+from app.models.market_model import is_trading_session
 from app.strategy.types import (
     ExitReason,
     IndicatorSnapshot,
@@ -96,7 +95,15 @@ class StrategyRunner:
         self.state.account.current_capital = config.initial_capital
         self.directional_engine = DirectionalEngine()
         self._task: asyncio.Task[None] | None = None
+        self._tick_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+
+        # WebSocket transport
+        self._ws = None                              # FyersDataSocket instance
+        self._ltp_cache: dict[str, float] = {}      # sym → latest LTP from WS
+        self._tick_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=100)  # WS → asyncio bridge; bounded so latest tick wins
+        self._dropped_tick_count: int = 0
+        self._time_exit_latencies: list[float] = []
         self._index_config = get_index_config(config.index)
         self.broker_adapter = get_broker_adapter(self.config.broker, self.config)
         self.alert_engine = AlertEngine()
@@ -218,8 +225,8 @@ class StrategyRunner:
                 pos_map = {p['symbol']: p for p in live_positions if p['netQty'] != 0}
                 
                 for label, strike in self.strikes.items():
-                    ce_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "CE")
-                    pe_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "PE")
+                    ce_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "CE", self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
+                    pe_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "PE", self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
                     
                     ce_pos = pos_map.get(ce_sym)
                     pe_pos = pos_map.get(pe_sym)
@@ -280,14 +287,33 @@ class StrategyRunner:
 
     async def _startup_routine(self) -> None:
         """Background routine for warmup and loop."""
+        logger.info(f"LIFECYCLE: _startup_routine started [{self.config.index.value}]")
         try:
             await self._backfill_strikes()
             self.state.is_warming_up = False
-            # IMPORTANT: Re-sync after backfill — daily_reset() inside backfill wipes lSig.
-            await self._sync_strike_state_from_db()
+            _now = datetime.now(MARKET_TZ)
+            if self._is_market_hours(_now):
+                # Within market hours: reset stale-data clocks so the live loop doesn't
+                # halt due to the gap between the last backfilled candle and engine start.
+                self.state.current_time = _now
+                self.state.last_data_received_at = _now
+                # IMPORTANT: Re-sync after backfill — daily_reset() inside backfill wipes lSig.
+                await self._sync_strike_state_from_db()
+            self.state.is_ready_for_market = True
+            logger.info(f"LIFECYCLE: READY_FOR_MARKET [{self.config.index.value}]")
+            self._start_ws()
+            self._tick_task = asyncio.create_task(self._tick_loop())
+            logger.info(f"LIFECYCLE: warmup complete, entering _run_loop [{self.config.index.value}]")
             await self._run_loop()
+            logger.info(f"LIFECYCLE: _run_loop exited cleanly [{self.config.index.value}]")
+        except asyncio.CancelledError:
+            logger.info(f"LIFECYCLE: task cancelled [{self.config.index.value}]")
+            self.state.shutdown_reason = "TASK_CANCELLED"
+            self.state.engine_running = False
         except Exception as e:
-            logger.error(f"Error in strategy background routine: {e}", exc_info=True)
+            reason = f"UNHANDLED_EXCEPTION: {type(e).__name__}: {e}"
+            logger.error(f"LIFECYCLE: {reason} [{self.config.index.value}]", exc_info=True)
+            self.state.shutdown_reason = reason
             self.state.engine_running = False
 
     async def stop(self, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
@@ -301,6 +327,16 @@ class StrategyRunner:
             # Paper mode strict reconciliation: never leave ACTIVE rows
             from db.models import cancel_all_active_trades
             await cancel_all_active_trades(self.config.index.value, "ENGINE_STOP", shutdown_reason, getattr(self, "session_id", None))
+
+        self._stop_ws()
+
+        if self._tick_task:
+            self._tick_task.cancel()
+            try:
+                await self._tick_task
+            except asyncio.CancelledError:
+                pass
+            self._tick_task = None
 
         if self._task:
             self._task.cancel()
@@ -346,41 +382,57 @@ class StrategyRunner:
 
                 now = datetime.now(MARKET_TZ)
 
+                logger.debug(f"LOOP_TICK [{self.config.index.value}] bar_index={self.state.bar_index} now={now.isoformat()}")
+
                 # 1. Check Risk Kill Switches
                 if await self._check_risk_limits():
-                    logger.critical("Stopping strategy due to risk limit breach.")
+                    reason = "RISK_LIMIT_BREACH"
+                    logger.critical(f"ENGINE STOP: {reason}")
+                    self.state.shutdown_reason = reason
                     self.state.engine_running = False
                     break
 
                 # 2. Check for Stale Data
-                if self.state.current_time:
-                    age = (now - self.state.current_time).total_seconds()
+                # Use last_data_received_at (wall-clock time data arrived) NOT current_time
+                # (which is the bar's open-time timestamp, always ~tf_min behind wall clock).
+                # Without this distinction stale_data_halt_sec=300 fires every bar on NIFTY
+                # because age = now - bar_open_time = ~603s > 300s after every 5-min bar.
+                ref_time = self.state.last_data_received_at or self.state.current_time
+                if ref_time:
+                    age = (now - ref_time).total_seconds()
                     if age > self.config.risk.stale_data_halt_sec:
-                        msg = f"RISK HALT: Data is stale ({age:.0f}s old). Last update: {self.state.current_time}"
+                        msg = f"RISK HALT: Data is stale ({age:.0f}s). Last received: {ref_time.isoformat()}"
                         logger.error(msg)
                         await self.alert_engine.emit_critical_halt(msg)
+                        self.state.shutdown_reason = f"STALE_DATA ({age:.0f}s)"
                         self.state.engine_running = False
                         break
 
                 # 3. Lifecycle Invariant Check
+                # Only count trades that are currently active (is_active=True).
+                # active_trades list accumulates both open and closed TradeState objects;
+                # comparing raw len() against db_active (DB active-only count) always
+                # diverges after the first trade exits → false-positive STATE DIVERGENCE halt.
                 if not getattr(self, "invariant_breach", False):
                     from db.models import get_db_active_count
                     db_active = await get_db_active_count(self.config.index.value, now.strftime("%Y-%m-%d"))
-                    mem_active = len(self.state.active_trades)
+                    mem_active = len([t for t in self.state.active_trades if t.is_active])
                     if db_active != mem_active:
                         self.invariant_breach = True
                         msg = f"STATE DIVERGENCE DETECTED: DB ACTIVE = {db_active}, MEMORY ACTIVE = {mem_active}"
                         logger.critical(msg)
                         from db.models import save_audit_log
                         await save_audit_log(now.isoformat(), self.config.index.value, 0, {}, {}, "", "", "", "CRITICAL_INVARIANT_BREACH", msg, {}, now.strftime("%Y-%m-%d"))
+                        self.state.shutdown_reason = f"STATE_DIVERGENCE db={db_active} mem={mem_active}"
                         self.state.engine_running = False
                         break
 
                 if self._is_market_hours(now):
-                    # Check for ATM migration before processing the bar
-                    await self._check_atm_migration(now)
                     # Exchange Timestamp Authority: Target the candle that just CLOSED.
-                    target_time = (now - timedelta(minutes=1)).replace(second=0, microsecond=0)
+                    # Snap to the previous tf-minute grid boundary (Fyers uses open-time as candle timestamp).
+                    # E.g. tf=5, now=14:20:03 → floor(20/5)*5=20 → 14:20:00 - 5min = 14:15:00
+                    tf_floor_min = (now.minute // tf) * tf
+                    target_time = now.replace(minute=tf_floor_min, second=0, microsecond=0) - timedelta(minutes=tf)
                     await self._process_bar(target_time)
                 else:
                     # Post-market reporting trigger (15:31 IST)
@@ -389,7 +441,9 @@ class StrategyRunner:
                         await generate_daily_shadow_report()
                         logger.info("Daily shadow validation report generated.")
 
-                    logger.debug("Outside market hours, waiting...")
+                    logger.info(
+                        f"MARKET_CLOSED_GUARD | day={now.strftime('%A')} | time={now.strftime('%H:%M:%S')} IST"
+                    )
                     # Sleep 1 minute if outside hours
                     try:
                         await asyncio.wait_for(self._stop_event.wait(), timeout=60)
@@ -423,7 +477,10 @@ class StrategyRunner:
         await ensure_daily_counters(self.state, date_str)
 
         self.state.current_time = target_candle_time
+        self.state.last_data_received_at = datetime.now(MARKET_TZ)
         self.state.bar_index += 1
+
+        logger.info(f"PROCESS_BAR [{self.config.index.value}] bar={self.state.bar_index} target={target_candle_time.isoformat()}")
 
         # Fetch per-strike data for this exact candle timestamp
         await self._update_strike_data(target_candle_time, candles_data)
@@ -431,6 +488,7 @@ class StrategyRunner:
         # Session checks (driven by exchange timestamp)
         session_active = is_in_session(target_candle_time)
         long_start_ok = can_long_start(target_candle_time, self.config.long.start_time)
+        short_start_ok = can_short_start(target_candle_time, self.config.short.start_time)
 
         # Determine strict mode
         use_strict = self.config.logic.calc_mode.value != "Simple"
@@ -480,7 +538,12 @@ class StrategyRunner:
                 vwap_scope_me=self.config.logic.vwap_scope.is_in_scope(label.value),
                 bars_since_cross=strike.indicators.recursive_state.bars_since_cross if strike.indicators else None,
             )
-            
+            logger.debug(
+                f"SIGNAL_SOURCE=LIVE | bar_time={current_time.isoformat()} | "
+                f"strike={label.value} | buy={signal.buy} | sell={signal.sell} | "
+                f"trig={signal.trig} | cross={signal.cross_event}"
+            )
+
             if signal.cross_event:
                 if strike.indicators: strike.indicators.recursive_state.bars_since_cross = 0
             else:
@@ -539,9 +602,35 @@ class StrategyRunner:
                     max_short_trades=self.config.short.max_trades,
                     restrict_scope=self.config.short.restrict_scope,
                     scope_allowed=scope_ok,
+                    in_session=session_active,
+                    can_short_start=short_start_ok,
+                    day_enabled=self.config.short.days.is_enabled(current_time.weekday()),
+                    ignore_logic=self.config.short.ignore_logic,
+                    forced_entry_used=strike.forced_entry_used,
                 )
                 if allowed:
-                    await self._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                    # Guard A: Hard validation before trade creation
+                    if not is_trading_session(current_time):
+                        logger.warning(
+                            f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
+                            f"action=SKIP_SHORT_ENTRY | strike={label.value} | "
+                            f"target={current_time.isoformat()} | "
+                            f"weekday={current_time.strftime('%A')} | "
+                            f"time={current_time.strftime('%H:%M:%S')} IST"
+                        )
+                    else:
+                        _forced_before = strike.forced_entry_used
+                        if reason == "short_entry_ignore_logic":
+                            strike.forced_entry_used = True
+                        await self._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                        if reason == "short_entry_ignore_logic":
+                            logger.info(
+                                f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
+                                f"strike={label.value} | trade_id={strike.current_trade_id} | "
+                                f"reason={reason} | "
+                                f"forced_entry_used_before={_forced_before} | "
+                                f"forced_entry_used_after={strike.forced_entry_used}"
+                            )
                 else:
                     if signal.sell: last_rejection = reason
 
@@ -585,6 +674,8 @@ class StrategyRunner:
                     ema=bar.ema,
                     vwma=bar.vwma,
                     vwap=bar.vwap,
+                    adx=strike.indicators.adx if strike.indicators else 0.0,
+                    adx_threshold=self.config.long.adx_threshold,
                     t_type=t_type,
                     regime=regime_str,
                     lSig=strike.lSig,
@@ -599,9 +690,33 @@ class StrategyRunner:
                     in_session=session_active,
                     can_long_start=long_start_ok,
                     current_time=current_time,
+                    day_enabled=self.config.long.days.is_enabled(current_time.weekday()),
+                    ignore_logic=self.config.long.ignore_logic,
+                    forced_entry_used=strike.forced_entry_used,
                 )
                 if allowed:
-                    await self._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                    # Guard A: Hard validation before trade creation
+                    if not is_trading_session(current_time):
+                        logger.warning(
+                            f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
+                            f"action=SKIP_LONG_ENTRY | strike={label.value} | "
+                            f"target={current_time.isoformat()} | "
+                            f"weekday={current_time.strftime('%A')} | "
+                            f"time={current_time.strftime('%H:%M:%S')} IST"
+                        )
+                    else:
+                        _forced_before = strike.forced_entry_used
+                        if reason == "long_entry_ignore_logic":
+                            strike.forced_entry_used = True
+                        await self._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                        if reason == "long_entry_ignore_logic":
+                            logger.info(
+                                f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
+                                f"strike={label.value} | trade_id={strike.current_trade_id} | "
+                                f"reason={reason} | "
+                                f"forced_entry_used_before={_forced_before} | "
+                                f"forced_entry_used_after={strike.forced_entry_used}"
+                            )
                 else:
                     last_rejection = reason
 
@@ -629,7 +744,7 @@ class StrategyRunner:
                 date_str=date_str
             )
 
-            await save_strike_state(strike.strike_price, strike.to_dict())
+            await save_strike_state(strike.strike_price, strike.to_dict(), date_str)
 
         # Update floating P&L for all active trades and sync to DB
         await update_floating_pnl(self.state, self._index_config.lot_size, date_str)
@@ -726,6 +841,420 @@ class StrategyRunner:
             prev2_vwap=prev2.vwap if prev2 else None,
         )
 
+    # -----------------------------------------------------------------------
+    # Tick layer — 1-second LTP update + tick-authority execution controls
+    # -----------------------------------------------------------------------
+
+    def _start_ws(self) -> None:
+        """
+        Start FyersDataSocket and subscribe to all CE+PE symbols.
+        Called from _startup_routine() after is_ready_for_market=True.
+        WS callbacks fire on a background thread; they bridge to asyncio via
+        loop.call_soon_threadsafe → _tick_queue → _tick_loop.
+        """
+        from app.models.fyers_model import create_ws_socket, _access_token
+        from app.strategy.data_engine import build_fyers_symbol
+
+        if not _access_token:
+            logger.warning("WS_START_SKIPPED | reason=no_access_token")
+            return
+
+        loop = asyncio.get_running_loop()
+
+        def _on_ws_message(msg: dict) -> None:
+            sym = msg.get("symbol")
+            ltp = msg.get("ltp")
+            if sym and ltp is not None:
+                try:
+                    loop.call_soon_threadsafe(
+                        self._safe_enqueue,
+                        {"symbol": sym, "ltp": float(ltp)},
+                    )
+                except Exception:
+                    pass  # loop may be closing; silently discard
+
+        def _on_ws_error(err) -> None:
+            logger.warning(f"WS_ERROR | {err}")
+
+        symbols: list[str] = []
+        for label in STRIKE_ORDER:
+            strike = self.strikes.get(label)
+            strike_cfg = self._get_strike_config(label)
+            if not strike or not strike_cfg or not strike_cfg.enabled:
+                continue
+            if strike.strike_price <= 0:
+                continue
+            ce_sym = build_fyers_symbol(
+                self.config.index.value, strike.strike_price, "CE",
+                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd,
+            )
+            pe_sym = build_fyers_symbol(
+                self.config.index.value, strike.strike_price, "PE",
+                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd,
+            )
+            symbols.extend([ce_sym, pe_sym])
+
+        if not symbols:
+            logger.warning("WS_START_SKIPPED | reason=no_symbols")
+            return
+
+        # Remove stale LTP cache entries when the subscription set changes
+        active_symbols = set(symbols)
+        before_count = len(self._ltp_cache)
+        stale_syms = [s for s in list(self._ltp_cache) if s not in active_symbols]
+        for s in stale_syms:
+            del self._ltp_cache[s]
+        if stale_syms:
+            logger.info(
+                f"LTP_CACHE_CLEANUP | before={before_count} | after={len(self._ltp_cache)}"
+            )
+
+        try:
+            self._ws = create_ws_socket(_access_token, _on_ws_message, _on_ws_error)
+            self._ws.connect()
+            self._ws.subscribe(symbols, data_type="SymbolUpdate")
+            logger.info(f"WS_STARTED | symbols={len(symbols)}")
+        except Exception as e:
+            logger.error(f"WS_START_ERROR | {e}", exc_info=True)
+            self._ws = None
+
+    def _stop_ws(self) -> None:
+        """Close the active WebSocket connection, if any."""
+        from app.models.fyers_model import close_ws_socket
+        if self._ws is not None:
+            close_ws_socket()
+            self._ws = None
+            logger.info("WS_STOPPED")
+
+    def _safe_enqueue(self, msg: dict) -> None:
+        """
+        Called on the event loop thread via loop.call_soon_threadsafe.
+        If the queue is at capacity, drops the oldest tick before inserting
+        the new one — latest market state always wins over stale backlog.
+        """
+        if self._tick_queue.full():
+            try:
+                self._tick_queue.get_nowait()
+                self._dropped_tick_count += 1
+                logger.warning(
+                    f"TICK_QUEUE_DROP | queue_depth={self._tick_queue.qsize()} "
+                    f"| dropped={self._dropped_tick_count}"
+                )
+            except asyncio.QueueEmpty:
+                pass
+        self._tick_queue.put_nowait(msg)
+
+    async def _tick_loop(self) -> None:
+        """
+        WebSocket-driven tick loop. Reads from _tick_queue (populated by the WS
+        callback thread via loop.call_soon_threadsafe). Falls back to a 1-second
+        timeout so clock-driven checks (Time Exit) still fire when WS is quiet.
+
+        Coalescing: after blocking for the first tick, drains all remaining queued
+        ticks immediately (get_nowait loop), keeping only the latest LTP per symbol.
+        _tick_update is called exactly once per loop iteration regardless of how many
+        ticks were coalesced — avoids re-evaluating stale intermediate prices.
+
+        Responsibilities:
+          - Update strike.close / ce_close / pe_close from CE+PE LTP (synthetic tick)
+          - Track intra-bar high/low (tick_high / tick_low)
+          - Evaluate Fixed SL, Fixed TGT, Trailing SL, Smart SL Disable, Time Exit
+            against tick prices — fires exits immediately without waiting for candle close
+          - Fire exact-time forced entry when ignore_logic=True and time condition is met
+
+        NOT allowed from tick path:
+          - update_indicators_incremental()  — candle authority only
+          - seed_recursive_state()           — candle authority only
+          - Signal generation / regime       — candle authority only
+        """
+        logger.info(f"TICK_LOOP: started [{self.config.index.value}]")
+        while not self._stop_event.is_set():
+            try:
+                # Block until a tick arrives or 1s elapses (for clock-driven Time Exit)
+                got_tick = False
+                try:
+                    tick = await asyncio.wait_for(self._tick_queue.get(), timeout=1.0)
+                    self._ltp_cache[tick["symbol"]] = tick["ltp"]
+                    got_tick = True
+                except asyncio.TimeoutError:
+                    pass  # no tick in 1s — existing cache used for clock-driven checks
+
+                # Coalesce: drain all remaining queued ticks, latest LTP per symbol wins
+                if got_tick:
+                    coalesced = 0
+                    while not self._tick_queue.empty():
+                        try:
+                            msg = self._tick_queue.get_nowait()
+                            self._ltp_cache[msg["symbol"]] = msg["ltp"]
+                            coalesced += 1
+                        except asyncio.QueueEmpty:
+                            break
+                    depth = self._tick_queue.qsize()
+                    if coalesced > 0:
+                        logger.debug(
+                            f"TICK_COALESCED | batch={coalesced + 1} | remaining={depth}"
+                        )
+                    if depth > 20:
+                        logger.warning(f"TICK_QUEUE_DEPTH | depth={depth}")
+
+                now = datetime.now(MARKET_TZ)
+                if self._is_market_hours(now):
+                    await self._tick_update(self._ltp_cache)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"TICK_LOOP_ERROR [{self.config.index.value}]: {e}", exc_info=True)
+        logger.info(f"TICK_LOOP: stopped [{self.config.index.value}]")
+
+    async def _tick_update(self, ltp_map: dict[str, float]) -> None:
+        """
+        Single tick evaluation: update strike close/ltp fields, evaluate tick-authority
+        exit and entry controls against the provided ltp_map.
+
+        ltp_map is _ltp_cache from _tick_loop — the latest known LTP per symbol,
+        accumulated from WS ticks. Using the full cache means each strike can form a
+        synthetic straddle price even when CE and PE ticks arrive at different moments.
+
+        Candle indicators (RSI, EMA, VWMA, VWAP, ADX, CHOP), regime classification,
+        signal generation, and Smart Exit remain candle-authority — only updated in
+        _update_strike_data() on 3-min close via _process_bar().
+        """
+        from app.strategy.data_engine import build_fyers_symbol
+        from app.models.market_model import is_trading_session
+
+        if not self.state.is_ready_for_market:
+            return
+
+        # --- 1. Build strike-to-symbol map (no I/O) ---
+        strike_symbols: dict[StrikeLabel, tuple[str, str]] = {}
+
+        for label in STRIKE_ORDER:
+            strike = self.strikes.get(label)
+            strike_cfg = self._get_strike_config(label)
+            if not strike or not strike_cfg or not strike_cfg.enabled:
+                continue
+            if strike.strike_price <= 0:
+                continue
+            ce_sym = build_fyers_symbol(
+                self.config.index.value, strike.strike_price, "CE",
+                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd,
+            )
+            pe_sym = build_fyers_symbol(
+                self.config.index.value, strike.strike_price, "PE",
+                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd,
+            )
+            strike_symbols[label] = (ce_sym, pe_sym)
+
+        if not strike_symbols:
+            return
+
+        now = datetime.now(MARKET_TZ)
+        session_active = is_in_session(now)
+        short_start_ok = can_short_start(now, self.config.short.start_time)
+        long_start_ok = can_long_start(now, self.config.long.start_time)
+
+        # --- 3. Per-strike: update LTP and tick-authority controls ---
+        for label in STRIKE_ORDER:
+            if label not in strike_symbols:
+                continue
+
+            strike = self.strikes[label]
+            strike_cfg = self._get_strike_config(label)
+            ce_sym, pe_sym = strike_symbols[label]
+
+            ce_ltp = ltp_map.get(ce_sym)
+            pe_ltp = ltp_map.get(pe_sym)
+            if ce_ltp is None or pe_ltp is None:
+                if strike.tick_high is None:
+                    logger.info(f"TICK_WAITING_FOR_FIRST_QUOTE | strike={label.value}")
+                continue
+
+            tick_price = ce_ltp + pe_ltp
+
+            # Update LTP (tick authority)
+            strike.ce_close = ce_ltp
+            strike.pe_close = pe_ltp
+            strike.close = tick_price
+
+            # Update intra-bar running high/low (None = no valid quote yet this bar)
+            was_first_quote = strike.tick_high is None
+            if strike.tick_high is None or tick_price > strike.tick_high:
+                strike.tick_high = tick_price
+            if strike.tick_low is None or tick_price < strike.tick_low:
+                strike.tick_low = tick_price
+            if was_first_quote:
+                logger.info(f"TICK_FIRST_QUOTE_RECEIVED | strike={label.value} | ltp={tick_price:.2f}")
+
+            bar = self._build_bar_data(strike, label)
+
+            # --- Tick Exit: Short ---
+            if strike.has_short:
+                exit_result, new_ll, new_sl_safe = check_short_exit(
+                    lSig=strike.lSig,
+                    ep=strike.ep,
+                    ll=strike.ll,
+                    sl_safe=strike.sl_safe,
+                    bar_open=strike.open,
+                    bar_high=strike.tick_high or tick_price,
+                    bar_low=strike.tick_low or tick_price,
+                    bar_close=tick_price,
+                    ema=bar.ema or 0.0,
+                    vwma=bar.vwma or 0.0,
+                    fixed_sl=self.config.short.fixed_sl,
+                    fixed_target=self.config.short.fixed_target,
+                    disable_sl_en=self.config.short.smart_sl_disable,
+                    disable_sl_pts=self.config.short.smart_sl_points,
+                    use_tsl=self.config.short.trailing_sl.enabled,
+                    tsl_trigger=self.config.short.trailing_sl.activation_points,
+                    tsl_dist=self.config.short.trailing_sl.trailing_distance,
+                    use_hard_exit=self.config.short.time_exit_enabled,
+                    hard_exit_hour=self.config.short.time_exit_hour,
+                    hard_exit_min=self.config.short.time_exit_minute,
+                    current_time=now,
+                    buy_cond=False,  # signal-based exit stays candle-only
+                )
+                strike.ll = new_ll
+                strike.sl_safe = new_sl_safe
+                if exit_result.should_exit:
+                    if exit_result.reason == "TIME_EXIT":
+                        target_exit_time = now.replace(
+                            hour=self.config.short.time_exit_hour,
+                            minute=self.config.short.time_exit_minute,
+                            second=0,
+                            microsecond=0,
+                        )
+                        latency_ms = max(0, int((now - target_exit_time).total_seconds() * 1000))
+                        self._time_exit_latencies.append(latency_ms)
+                        logger.info(
+                            f"TIME_EXIT_LATENCY | side=SHORT | strike={label.value} "
+                            f"| target_time={self.config.short.time_exit_hour:02d}:{self.config.short.time_exit_minute:02d} "
+                            f"| latency_ms={latency_ms}"
+                        )
+                    logger.info(
+                        f"TICK_EXIT_SHORT | strike={label.value} | reason={exit_result.reason} "
+                        f"| tick={tick_price:.2f} | ep={strike.ep} | time={now.strftime('%H:%M:%S')}"
+                    )
+                    await self._execute_exit(label, exit_result, TradeSource.LIVE, now)
+                continue  # don't also check entry this tick after exit evaluation
+
+            # --- Tick Exit: Long ---
+            if strike.has_long:
+                exit_result, new_hh = check_long_exit(
+                    lSigLong=strike.lSigLong,
+                    epLong=strike.epLong,
+                    hh=strike.hh,
+                    bar_open=strike.open,
+                    bar_high=strike.tick_high or tick_price,
+                    bar_low=strike.tick_low or tick_price,
+                    bar_close=tick_price,
+                    ema=bar.ema or 0.0,
+                    vwap=bar.vwap or 0.0,
+                    vwma=bar.vwma or 0.0,
+                    long_fixed_sl=self.config.long.fixed_sl,
+                    long_target=self.config.long.fixed_target,
+                    use_long_tsl=self.config.long.trailing_sl.enabled,
+                    tsl_long_trigger=self.config.long.trailing_sl.activation_points,
+                    tsl_long_dist=self.config.long.trailing_sl.trailing_distance,
+                    use_hard_exit=self.config.long.time_exit_enabled,
+                    hard_exit_hour=self.config.long.time_exit_hour,
+                    hard_exit_min=self.config.long.time_exit_minute,
+                    current_time=now,
+                    panic_long=False,  # signal-based, stays candle-only
+                )
+                strike.hh = new_hh
+                if exit_result.should_exit:
+                    if exit_result.reason == "TIME_EXIT":
+                        target_exit_time = now.replace(
+                            hour=self.config.long.time_exit_hour,
+                            minute=self.config.long.time_exit_minute,
+                            second=0,
+                            microsecond=0,
+                        )
+                        latency_ms = max(0, int((now - target_exit_time).total_seconds() * 1000))
+                        self._time_exit_latencies.append(latency_ms)
+                        logger.info(
+                            f"TIME_EXIT_LATENCY | side=LONG | strike={label.value} "
+                            f"| target_time={self.config.long.time_exit_hour:02d}:{self.config.long.time_exit_minute:02d} "
+                            f"| latency_ms={latency_ms}"
+                        )
+                    logger.info(
+                        f"TICK_EXIT_LONG | strike={label.value} | reason={exit_result.reason} "
+                        f"| tick={tick_price:.2f} | epLong={strike.epLong} | time={now.strftime('%H:%M:%S')}"
+                    )
+                    await self._execute_exit(label, exit_result, TradeSource.LIVE, now)
+                continue  # don't also check entry this tick after exit evaluation
+
+            # --- Tick Forced Entry (ignore_logic exact-time path) ---
+            if strike.is_flat and not strike.forced_entry_used and session_active and is_trading_session(now):
+                scope_ok_short = (
+                    self.config.short.scope.is_in_scope(label.value)
+                    if self.config.short.restrict_scope else True
+                )
+                scope_ok_long = (
+                    self.config.long.scope.is_in_scope(label.value)
+                    if self.config.long.restrict_scope else True
+                )
+
+                # Short forced entry: reuses frozen can_enter_short() — bypasses sell_cond
+                allowed_short, reason_short = can_enter_short(
+                    sell_cond=False,
+                    lSig=strike.lSig,
+                    lSigLong=strike.lSigLong,
+                    cnt_short=strike.cnt_short,
+                    short_en=self.config.short.enabled,
+                    strike_en=strike_cfg.enabled,
+                    max_short_trades=self.config.short.max_trades,
+                    restrict_scope=self.config.short.restrict_scope,
+                    scope_allowed=scope_ok_short,
+                    in_session=session_active,
+                    can_short_start=short_start_ok,
+                    day_enabled=self.config.short.days.is_enabled(now.weekday()),
+                    ignore_logic=self.config.short.ignore_logic,
+                    forced_entry_used=strike.forced_entry_used,
+                )
+                if reason_short == "short_entry_ignore_logic":
+                    strike.forced_entry_used = True
+                    dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
+                    logger.info(
+                        f"TICK_FORCED_SHORT | strike={label.value} | tick={tick_price:.2f} | time={now.isoformat()}"
+                    )
+                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar)
+                    continue
+
+                # Long forced entry: reuses frozen can_enter_long()
+                allowed_long, reason_long = can_enter_long(
+                    close=tick_price,
+                    ema=bar.ema or 0.0,
+                    vwma=bar.vwma or 0.0,
+                    vwap=bar.vwap or 0.0,
+                    adx=strike.indicators.adx if strike.indicators else 0.0,
+                    adx_threshold=self.config.long.adx_threshold,
+                    t_type="Buy CE",  # placeholder; bypassed by ignore_logic
+                    regime="WAIT",    # placeholder; bypassed by ignore_logic
+                    lSig=strike.lSig,
+                    lSigLong=strike.lSigLong,
+                    cnt_long=strike.cnt_long,
+                    long_en=self.config.long.enabled,
+                    strike_en=strike_cfg.enabled,
+                    max_long_trades=self.config.long.max_trades,
+                    restrict_scope=self.config.long.restrict_scope,
+                    scope_allowed=scope_ok_long,
+                    use_strict_long=self.config.long.strict_entry,
+                    in_session=session_active,
+                    can_long_start=long_start_ok,
+                    current_time=now,
+                    day_enabled=self.config.long.days.is_enabled(now.weekday()),
+                    ignore_logic=self.config.long.ignore_logic,
+                    forced_entry_used=strike.forced_entry_used,
+                )
+                if reason_long == "long_entry_ignore_logic":
+                    strike.forced_entry_used = True
+                    dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
+                    logger.info(
+                        f"TICK_FORCED_LONG | strike={label.value} | tick={tick_price:.2f} | time={now.isoformat()}"
+                    )
+                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar)
+
     async def _backfill_strikes(self) -> None:
         """
         Backfill per-strike candle data.
@@ -756,7 +1285,28 @@ class StrategyRunner:
             strike = self.strikes[label]
             buf = candle_set.straddle_candles
 
+            # Fix B: filter off-grid candles before bootstrap and replay
+            _tf = self._index_config.timeframe_minutes
+            _filtered = [c for c in buf if _is_on_grid(c["date"], _tf)]
+            _removed = len(buf) - len(_filtered)
+            if _removed > 0:
+                logger.warning(
+                    f"OFFGRID_REPLAY_FILTER strike={label.value} "
+                    f"before_count={len(buf)} after_count={len(_filtered)} removed_count={_removed}"
+                )
+            buf = _filtered
+            candle_set.straddle_candles = _filtered
+
             if not buf:
+                continue
+
+            if len(buf) < INDICATOR_LENGTH:
+                logger.warning(
+                    f"REPLAY_DATA_MISSING | strike={label.value} | bars={len(buf)} | "
+                    f"required={INDICATOR_LENGTH} | action=CLEAN_START_THIS_STRIKE"
+                )
+                strike.indicators = IndicatorSnapshot()
+                strike.day_open = None
                 continue
 
             # Store the full candle buffer
@@ -775,7 +1325,40 @@ class StrategyRunner:
             # Use bootstrap to build the full recursive state up to the current moment
             from app.strategy.incremental_engine import bootstrap_from_series
             strike.indicators = bootstrap_from_series(buf)
-            
+
+            # ── FORENSIC: bootstrap state snapshot ──────────────────────────────────
+            if label.value == "S3":
+                _frs = strike.indicators.recursive_state
+                _froc = _frs.roc_buffer
+                _fchop = _frs.chop_buffer
+                # Within-session gap scan (skips overnight ~18-hour gaps)
+                _tf_s = self._index_config.timeframe_minutes * 60
+                _gaps = []
+                for _fi in range(1, len(buf)):
+                    try:
+                        _gdt_c = datetime.fromisoformat(buf[_fi]["date"])
+                        _gdt_p = datetime.fromisoformat(buf[_fi - 1]["date"])
+                        _gs = (_gdt_c - _gdt_p).total_seconds()
+                        if _gs > _tf_s + 30 and _gs < 16 * 3600:
+                            _gaps.append(f"bar{_fi}:{buf[_fi-1]['date']}→{buf[_fi]['date']}({_gs:.0f}s)")
+                    except Exception:
+                        pass
+                logger.critical(
+                    f"FORENSIC_BOOTSTRAP [S3]: "
+                    f"buf_total={len(buf)} "
+                    f"buf_first={buf[0]['date']} "
+                    f"buf_last={buf[-1]['date']} "
+                    f"within_session_gaps={len(_gaps)} detail={_gaps[:5]} "
+                    f"roc_buf_len={len(_froc)} "
+                    f"roc_buf={[round(v, 2) for v in _froc]} "
+                    f"chop_buf_len={len(_fchop)} "
+                    f"rsi={round(strike.indicators.rsi, 4) if strike.indicators.rsi is not None else None} "
+                    f"roc={round(strike.indicators.roc, 4) if strike.indicators.roc is not None else None} "
+                    f"plus_di={round(strike.indicators.plus_di, 4) if strike.indicators.plus_di is not None else None} "
+                    f"adx={round(strike.indicators.adx, 4) if strike.indicators.adx is not None else None}"
+                )
+            # ── END FORENSIC ─────────────────────────────────────────────────────────
+
             # Restore latest baselines (Already correctly populated by fetch_all_strikes)
             strike.day_open = candle_set.str_day_open
             strike.ce_day_open = candle_set.ce_day_open
@@ -846,6 +1429,18 @@ class StrategyRunner:
                             prev_candle=prev_candle
                         )
 
+                    # ── FORENSIC: replay contamination trace (S3 only, key bars) ───
+                    if label.value == "S3" and bar_idx in (0, 1, 14, 15, 16):
+                        _rrs = strike.indicators.recursive_state
+                        logger.critical(
+                            f"FORENSIC_REPLAY [S3] bar_idx={bar_idx} date={candle['date']}: "
+                            f"roc_buf={[round(v, 2) for v in _rrs.roc_buffer]} "
+                            f"rsi={round(strike.indicators.rsi, 4) if strike.indicators.rsi is not None else None} "
+                            f"roc={round(strike.indicators.roc, 4) if strike.indicators.roc is not None else None} "
+                            f"close={round(candle['close'], 2)}"
+                        )
+                    # ── END FORENSIC ───────────────────────────────────────────────
+
                 # Skip trade execution logic for warmup days
                 if not is_today:
                     continue
@@ -861,6 +1456,7 @@ class StrategyRunner:
                 # Run the per-strike processing for this bar
                 session_active = is_in_session(bar_time)
                 long_start_ok = can_long_start(bar_time, self.config.long.start_time)
+                short_start_ok = can_short_start(bar_time, self.config.short.start_time)
                 use_strict = self.config.logic.calc_mode.value != "Simple"
 
                 for label in STRIKE_ORDER:
@@ -895,6 +1491,11 @@ class StrategyRunner:
                         vwap_scope_me=self.config.logic.vwap_scope.is_in_scope(label.value),
                         bars_since_cross=self._bars_since_cross.get(label),
                     )
+                    logger.debug(
+                        f"SIGNAL_SOURCE=BACKFILL | bar_idx={bar_idx} | "
+                        f"strike={label.value} | buy={signal.buy} | sell={signal.sell} | "
+                        f"trig={signal.trig} | cross={signal.cross_event}"
+                    )
 
                     # Short exit → Short entry → Long exit → Long entry
                     # In Pine, if we are in a position, we check exit. If we exit, we don't enter on the same bar.
@@ -921,13 +1522,19 @@ class StrategyRunner:
 
                     if not exited_short and not strike.has_short and not strike.has_long:
                         scope_ok = self.config.short.scope.is_in_scope(label.value) if self.config.short.restrict_scope else True
-                        allowed, _ = can_enter_short(
+                        _bf_allowed, _bf_reason = can_enter_short(
                             sell_cond=signal.sell, lSig=strike.lSig, lSigLong=strike.lSigLong,
                             cnt_short=strike.cnt_short, short_en=self.config.short.enabled,
-                            strike_en=True, max_short_trades=self.config.short.max_trades,
+                            strike_en=strike_cfg.enabled, max_short_trades=self.config.short.max_trades,
                             restrict_scope=self.config.short.restrict_scope, scope_allowed=scope_ok,
+                            in_session=session_active, can_short_start=short_start_ok,
+                            day_enabled=self.config.short.days.is_enabled(bar_time.weekday()),
+                            ignore_logic=self.config.short.ignore_logic,
+                            forced_entry_used=strike.forced_entry_used,
                         )
-                        if allowed:
+                        if _bf_allowed:
+                            if _bf_reason == "short_entry_ignore_logic":
+                                strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
 
                     exited_long = False
@@ -951,21 +1558,51 @@ class StrategyRunner:
 
                     if not exited_long and not strike.has_long and strike.lSig == 0:
                         scope_ok = self.config.long.scope.is_in_scope(label.value) if self.config.long.restrict_scope else True
-                        allowed, _ = can_enter_long(
+                        _bf_long_allowed, _bf_long_reason = can_enter_long(
                             close=strike.close, ema=bar.ema, vwma=bar.vwma, vwap=bar.vwap,
+                            adx=strike.indicators.adx if strike.indicators else 0.0,
+                            adx_threshold=self.config.long.adx_threshold,
                             t_type=t_type, regime=regime_str,
                             lSig=strike.lSig, lSigLong=strike.lSigLong, cnt_long=strike.cnt_long,
-                            long_en=self.config.long.enabled, strike_en=True,
+                            long_en=self.config.long.enabled, strike_en=strike_cfg.enabled,
                             max_long_trades=self.config.long.max_trades,
                             restrict_scope=self.config.long.restrict_scope, scope_allowed=scope_ok,
                             use_strict_long=self.config.long.strict_entry,
                             in_session=session_active, can_long_start=long_start_ok,
                             current_time=bar_time,
+                            day_enabled=self.config.long.days.is_enabled(bar_time.weekday()),
+                            ignore_logic=self.config.long.ignore_logic,
+                            forced_entry_used=strike.forced_entry_used,
                         )
-                        if allowed:
+                        if _bf_long_allowed:
+                            if _bf_long_reason == "long_entry_ignore_logic":
+                                strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
         
         self.state.is_warming_up = False
+
+        # ── FORENSIC: final state entering live trading ──────────────────────────
+        _s3 = self.strikes.get(StrikeLabel.S3)
+        if _s3 and _s3.indicators:
+            _frs2 = _s3.indicators.recursive_state
+            _buf2 = self._strike_buffers.get(StrikeLabel.S3, [])
+            logger.critical(
+                f"FORENSIC_BACKFILL_FINAL [S3]: "
+                f"total_buf_bars={len(_buf2)} "
+                f"last_buf_date={_buf2[-1]['date'] if _buf2 else 'EMPTY'} "
+                f"roc_buf={[round(v, 2) for v in _frs2.roc_buffer]} "
+                f"chop_buf_len={len(_frs2.chop_buffer)} "
+                f"rsi={round(_s3.indicators.rsi, 4) if _s3.indicators.rsi is not None else None} "
+                f"roc={round(_s3.indicators.roc, 4) if _s3.indicators.roc is not None else None} "
+                f"plus_di={round(_s3.indicators.plus_di, 4) if _s3.indicators.plus_di is not None else None} "
+                f"adx={round(_s3.indicators.adx, 4) if _s3.indicators.adx is not None else None} "
+                f"close={round(_s3.close, 2)}"
+            )
+            # Last 20 closes from buffer (what ROC/CHOP windows see)
+            _last20 = [round(c["close"], 2) for c in _buf2[-20:]]
+            logger.critical(f"FORENSIC_LAST20_CLOSES [S3]: {_last20}")
+        # ── END FORENSIC ─────────────────────────────────────────────────────────
+
         logger.info(
             f"Backfill complete. "
             + " | ".join(
@@ -1020,8 +1657,22 @@ class StrategyRunner:
                         logger.error(f"SYNTHETIC_ALIGNMENT_FAILURE [{label.value}]: Missing leg for {target_iso}. FAIL CLOSED.")
                         continue # Skip will trigger Invalidation trigger below due to missing buffer append
                     
+                    # ── FORENSIC: date format comparison (one-time per session) ──
+                    if not getattr(self, "_forensic_date_fmt_logged", False) and strike_data and strike_data.straddle_candles:
+                        _sample = strike_data.straddle_candles[-1].get("date", "MISSING")
+                        logger.critical(
+                            f"FORENSIC_DATE_FORMAT [{label.value}]: "
+                            f"target_iso='{target_iso}' "
+                            f"fyers_date='{_sample}' "
+                            f"formats_match={target_iso == _sample}"
+                        )
+                        self._forensic_date_fmt_logged = True
+                    # ── END FORENSIC ─────────────────────────────────────────────
+
                     new_candle = next((c for c in reversed(strike_data.straddle_candles) if c["date"] == target_iso), None)
                     if not new_candle:
+                        available = [c["date"] for c in strike_data.straddle_candles[-3:]] if strike_data.straddle_candles else []
+                        logger.warning(f"CANDLE_MISS [{label.value}] target={target_iso} | last_3_available={available}")
                         continue
 
                 # --- CANDLE FINALIZATION POLICY (Drift Detection) ---
@@ -1043,6 +1694,11 @@ class StrategyRunner:
                 strike.ce_close = new_candle["ce_close"]
                 strike.pe_close = new_candle["pe_close"]
                 strike.strike_price = strike_cfg.price
+
+                # Reset intra-bar tick tracking so the tick loop starts fresh for
+                # the NEW bar. None signals "no valid quote yet this bar" to _tick_update().
+                strike.tick_high = None
+                strike.tick_low = None
                 
                 # --- SYNTHETIC ALIGNMENT MONITORING ---
                 if strike.ce_close == 0 or strike.pe_close == 0:
@@ -1080,10 +1736,13 @@ class StrategyRunner:
                 invalidation_trigger = None
                 
                 if prev_candle:
-                    # Check for timestamp discontinuity (Gap detection)
+                    # Check for timestamp discontinuity (Gap detection).
+                    # Threshold = 2 candle periods + 30s buffer — fires only on actual gaps,
+                    # not on normal consecutive bars at the configured timeframe.
                     curr_ts = datetime.fromisoformat(target_iso)
                     prev_ts = datetime.fromisoformat(prev_candle["date"])
-                    if (curr_ts - prev_ts).total_seconds() > 60:
+                    gap_threshold = (self._index_config.timeframe_minutes * 2 * 60) + 30
+                    if (curr_ts - prev_ts).total_seconds() > gap_threshold:
                         invalidation_trigger = "TIMESTAMP_DISCONTINUITY"
 
                 # Check for broker OHLC revision (Parity lockdown requirement)
@@ -1180,6 +1839,16 @@ class StrategyRunner:
         bar: BarData
     ) -> None:
         """Canonical entry execution logic."""
+        # --- Hard Execution Guard ---
+        if not is_trading_session(current_time):
+            logger.error(
+                f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
+                f"action=DROP_TRADE | strike={label.value} | "
+                f"weekday={current_time.strftime('%A')} | "
+                f"time={current_time.strftime('%H:%M:%S')} IST"
+            )
+            return
+
         strike = self.strikes[label]
         is_long = signal.buy
         
@@ -1232,6 +1901,21 @@ class StrategyRunner:
             execution_score=getattr(strike, "current_execution_score", 100.0),
             session_id=getattr(self, "session_id", None)
         )
+        
+        if trade is None:
+            # Guard B fired. Reset strike state to allow future attempts if session becomes valid.
+            if is_long:
+                strike.lSigLong = 0
+                strike.epLong = None
+                strike.is_long = False
+                strike.cnt_long -= 1
+            else:
+                strike.lSig = 0
+                strike.ep = None
+                strike.is_long = False
+                strike.cnt_short -= 1
+            return
+
         trade.source = source
         trade.is_replay = (source != TradeSource.LIVE)
         
@@ -1324,20 +2008,56 @@ class StrategyRunner:
 
             from db.models import load_strike_state_json
             for label, strike in self.strikes.items():
-                # 0. Rehydrate metadata (day_open, recursive primitives)
-                strike_meta = await load_strike_state_json(strike.strike_price)
+                # 0. Rehydrate metadata (day_open, recursive primitives).
+                # Pass today_str: load returns None if the persisted row is from a prior day.
+                strike_meta = await load_strike_state_json(strike.strike_price, today_str)
+                if not strike_meta:
+                    logger.info(
+                        f"CRASH_RECOVERY [{label.value}]: No same-day state in DB — starting clean for {today_str}."
+                    )
                 if strike_meta:
                     rehydrated = StrikeState.from_dict(strike_meta)
+                    # Restore forced_entry_used: prevents second forced entry after crash
+                    if rehydrated.forced_entry_used:
+                        strike.forced_entry_used = True
+                        logger.info(
+                            f"CRASH_RECOVERY [{label.value}]: forced_entry_used=True restored from DB."
+                        )
                     # TIER 3 RECOVERY: Restore session anchors from DB if today
                     if rehydrated.day_open:
                         strike.day_open = rehydrated.day_open
                         strike.ce_day_open = rehydrated.ce_day_open
                         strike.pe_day_open = rehydrated.pe_day_open
                         logger.info(f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: day_open={strike.day_open}")
-                    
+
                     if rehydrated.indicators.recursive_state.rsi_avg_gain:
                         strike.indicators = rehydrated.indicators
                         logger.info(f"RECURSIVE_STATE_RECOVERED [{label.value}]: Indicators rehydrated from DB.")
+                        # Only rebuild roc/chop buffers if they are absent from the persisted state.
+                        # If they are present, use them directly — they are accurate crash-recovery state.
+                        rec = strike.indicators.recursive_state
+                        _roc_missing = not rec.roc_buffer
+                        _chop_missing = not rec.chop_buffer
+                        if _roc_missing or _chop_missing:
+                            label_buf = self._strike_buffers.get(label)
+                            if label_buf:
+                                from app.strategy.incremental_engine import bootstrap_from_series as _bs
+                                _fresh = _bs(label_buf)
+                                if _roc_missing:
+                                    strike.indicators.roc = _fresh.roc
+                                    rec.roc_buffer = _fresh.recursive_state.roc_buffer
+                                if _chop_missing:
+                                    strike.indicators.chop = _fresh.chop
+                                    rec.chop_buffer = _fresh.recursive_state.chop_buffer
+                                logger.info(
+                                    f"BUFFER_FALLBACK_REBUILT [{label.value}]: "
+                                    f"roc_rebuilt={_roc_missing} chop_rebuilt={_chop_missing}"
+                                )
+                        else:
+                            logger.info(
+                                f"BUFFER_PRESERVED [{label.value}]: "
+                                f"roc_buf={len(rec.roc_buffer)} chop_buf={len(rec.chop_buffer)} from DB."
+                            )
                         
                         from db.models import save_operational_event
                         await save_operational_event(
@@ -1356,6 +2076,7 @@ class StrategyRunner:
                 strike.cnt_short = 0
                 strike.cnt_long = 0
                 strike.xt = None
+                strike.forced_entry_used = False
                 
                 # Rehydrate banked, counts and last exit time from today's trades
                 for t_dict in strike_trades:
@@ -1384,6 +2105,22 @@ class StrategyRunner:
                                 pass
                         if exit_t and (not strike.xt or exit_t > strike.xt):
                             strike.xt = exit_t
+
+                # Safety fallback: infer forced_entry_used from trade counts when
+                # the DB JSON row predates this field (first deploy) or is absent.
+                if not strike.forced_entry_used:
+                    if self.config.short.ignore_logic and strike.cnt_short > 0:
+                        strike.forced_entry_used = True
+                        logger.warning(
+                            f"CRASH_RECOVERY [{label.value}]: forced_entry_used=True inferred "
+                            f"from cnt_short={strike.cnt_short} (ignore_logic=True, no JSON field)."
+                        )
+                    elif self.config.long.ignore_logic and strike.cnt_long > 0:
+                        strike.forced_entry_used = True
+                        logger.warning(
+                            f"CRASH_RECOVERY [{label.value}]: forced_entry_used=True inferred "
+                            f"from cnt_long={strike.cnt_long} (ignore_logic=True, no JSON field)."
+                        )
 
                 # Now rehydrate ACTIVE trade state (lSig, ep, etc.)
                 strike_active_trades = db_active_by_strike.get(label, [])
@@ -1476,7 +2213,7 @@ class StrategyRunner:
 
     def _calc_trade_type(self, close: float, day_open: float, ce_gain: float, pe_gain: float, mode: str, chop: float) -> str:
         """Pine's calcTType()."""
-        if chop > 61.8 or mode == "WAIT...":
+        if chop > self.config.logic.chop_threshold or mode == "WAIT...":
             return "NoTrade"
         if mode == "SHORT" and close < day_open:
             return "Sell Str"
@@ -1519,14 +2256,17 @@ class StrategyRunner:
                 logger.info(f"SQUARE-OFF [{label.value}]")
 
     def _is_market_hours(self, now: datetime) -> bool:
+        if now.weekday() >= 5:  # Saturday=5, Sunday=6
+            return False
         market_open = now.replace(hour=MARKET_OPEN_HOUR, minute=MARKET_OPEN_MINUTE, second=0, microsecond=0)
-        market_close = now.replace(hour=MARKET_CLOSE_HOUR, minute=MARKET_CLOSE_MINUTE, second=0, microsecond=0)
+        market_close = now.replace(hour=15, minute=35, second=0, microsecond=0)
         return market_open <= now <= market_close
 
     def get_status(self) -> dict[str, Any]:
         """Get current strategy status for API."""
         summary = get_state_summary(self.state)
         summary["invariant_breach"] = getattr(self, "invariant_breach", False)
+        summary["isReadyForMarket"] = self.state.is_ready_for_market
         # Add per-strike state
         summary["strikes"] = {
             label.value: strike.to_dict()

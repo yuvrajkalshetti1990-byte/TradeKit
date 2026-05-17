@@ -11,6 +11,14 @@ import pandas as pd
 
 from db.database import get_db_connection
 from app.strategy.types import IndexType
+from app.strategy.utils import is_valid_market_session, MARKET_TZ
+from app.strategy.schemas import (
+    ValidationTelemetryResponse, 
+    TelemetrySummary, 
+    TelemetryIntegrity, 
+    TelemetryRegime, 
+    TelemetryBadges
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,30 +26,76 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
     """
     Aggregate validation metrics from existing database tables.
     """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    IST = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+
     async with get_db_connection() as db:
-        # 1. Daily Summary
-        # Get all trades for the index
+        # 7. ADD DETERMINISTIC AUDIT LOGGING (Binary classification breakdown)
+        async with db.execute("SELECT COUNT(*) FROM trades WHERE index_name = ?", (index_name,)) as cursor:
+            raw_count = (await cursor.fetchone())[0]
+            
+        async with db.execute("SELECT origin_type, COUNT(*) FROM trades WHERE index_name = ? AND date = ? GROUP BY origin_type", (index_name, today)) as cursor:
+            origin_counts = {row[0]: row[1] for row in await cursor.fetchall()}
+            
+        async with db.execute("SELECT resolution_type, COUNT(*) FROM trades WHERE index_name = ? AND date = ? GROUP BY resolution_type", (index_name, today)) as cursor:
+            resolution_counts = {row[0] if row[0] else 'OPEN': row[1] for row in await cursor.fetchall()}
+
+        logger.info(f"TELEMETRY AUDIT for {index_name} on {today}:")
+        logger.info(f"  - Total Trades (All Time): {raw_count}")
+        logger.info(f"  - Today's Origins: {origin_counts}")
+        logger.info(f"  - Today's Resolutions: {resolution_counts}")
+
+        # 1. Daily Summary (SIGNAL ORIGIN ONLY)
+        # Get all trades for the index FOR TODAY and ONLY LIVE source and ONLY SIGNAL origin
         async with db.execute(
-            "SELECT * FROM trades WHERE index_name = ? ORDER BY entry_time DESC",
-            (index_name,)
+            """
+            SELECT * FROM trades 
+            WHERE index_name = ? AND date = ? AND source = 'LIVE' 
+            AND origin_type = 'SIGNAL'
+            ORDER BY entry_time DESC
+            """,
+            (index_name, today)
         ) as cursor:
             rows = await cursor.fetchall()
             trades = [dict(row) for row in rows]
 
+        # Get System Events separately
+        async with db.execute(
+            """
+            SELECT resolution_type, COUNT(*) as count 
+            FROM trades 
+            WHERE index_name = ? AND date = ? 
+            AND resolution_type IS NOT NULL AND resolution_type != 'CLOSED'
+            GROUP BY resolution_type
+            """,
+            (index_name, today)
+        ) as cursor:
+            sys_rows = await cursor.fetchall()
+            system_events = {row[0]: row[1] for row in sys_rows}
+
+        # Initialize canonical response container
+        response = ValidationTelemetryResponse(
+            status="Active" if trades else "No data",
+            system_events=system_events
+        )
+
         if not trades:
-            return {
-                "summary": {},
-                "integrity": {},
-                "regime": {},
-                "status": "No data"
-            }
+            logger.warning(f"No trades found for {index_name}, returning safe default telemetry contract.")
+            return response.serialize()
 
         df = pd.DataFrame(trades)
-        df['pnl'] = pd.to_numeric(df['realized_pnl'], errors='coerce').fillna(0)
+        if 'realized_pnl' not in df.columns:
+            logger.error(f"SCHEMA BREACH: 'realized_pnl' column missing in trades table for {index_name}!")
+            df['pnl'] = 0.0
+        else:
+            df['pnl'] = pd.to_numeric(df['realized_pnl'], errors='coerce').fillna(0)
+            
         df['entry_dt'] = pd.to_datetime(df['entry_time'])
         
         wins = df[df['pnl'] > 0]
-        losses = df[df['pnl'] <= 0]
+        losses = df[df['pnl'] < 0]
         total_pnl = df['pnl'].sum()
         win_rate = (len(wins) / len(df)) * 100 if len(df) > 0 else 0
         
@@ -56,27 +110,27 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
             SELECT COUNT(*) FROM (
                 SELECT entry_time, strike_label, direction, COUNT(*) as c 
                 FROM trades 
-                WHERE index_name = ? 
+                WHERE index_name = ? AND date = ? AND source = 'LIVE' AND origin_type = 'SIGNAL'
                 GROUP BY entry_time, strike_label, direction 
                 HAVING c > 1
             )
-            """, (index_name,)
+            """, (index_name, today)
         ) as cursor:
             row = await cursor.fetchone()
             duplicate_count = row[0] if row else 0
 
         # Restart Events: looking for initialization/rehydration logs
         async with db.execute(
-            "SELECT COUNT(*) FROM audit_logs WHERE index_name = ? AND decision LIKE '%Initialization%'",
-            (index_name,)
+            "SELECT COUNT(*) FROM audit_logs WHERE index_name = ? AND date = ? AND decision LIKE '%Initialization%'",
+            (index_name, today)
         ) as cursor:
             row = await cursor.fetchone()
             restart_count = row[0] if row else 0
 
         # Drift Alerts: entries in drift_analysis with non-zero drift
         async with db.execute(
-            "SELECT COUNT(*) FROM drift_analysis d JOIN trades t ON d.trade_id = t.trade_id WHERE t.index_name = ? AND (d.price_drift > 0.01 OR ABS(d.time_drift_sec) > 1)",
-            (index_name,)
+            "SELECT COUNT(*) FROM drift_analysis d JOIN trades t ON d.trade_id = t.trade_id WHERE t.index_name = ? AND t.date = ? AND (d.price_drift > 0.01 OR ABS(d.time_drift_sec) > 1)",
+            (index_name, today)
         ) as cursor:
             row = await cursor.fetchone()
             drift_alerts = row[0] if row else 0
@@ -115,23 +169,50 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
             "data_healthy": True # Placeholder
         }
 
-        return {
-            "summary": {
-                "net_pnl": round(total_pnl, 2),
-                "win_rate": round(win_rate, 1),
-                "profit_factor": round(profit_factor, 2),
-                "total_trades": len(df),
-                "max_drawdown": 0 # Simplified for this view
-            },
-            "integrity": {
-                "duplicates": duplicate_count,
-                "restarts": restart_count,
-                "drift_alerts": drift_alerts,
-                "stale_data": 0
-            },
-            "regime": {
-                "by_type": regime_stats,
-                "by_session": session_stats
-            },
-            "badges": badges
-        }
+        # Calculate max drawdown
+        df_sorted = df.sort_values('entry_dt')
+        df_sorted['cum_pnl'] = df_sorted['pnl'].cumsum()
+        df_sorted['peak'] = df_sorted['cum_pnl'].cummax()
+        df_sorted['dd'] = df_sorted['peak'] - df_sorted['cum_pnl']
+        max_dd = df_sorted['dd'].max()
+
+        # 5. Apply Market Session Filtering to Operator Metrics
+        # Operator metrics should ONLY count trades in valid market sessions
+        market_session_df = df[df['entry_dt'].apply(is_valid_market_session)]
+        
+        active_trades_count = len(market_session_df[market_session_df['status'] == 'ACTIVE'])
+        closed_trades_count = len(market_session_df[market_session_df['status'] == 'CLOSED'])
+        cancelled_trades_count = len(market_session_df[market_session_df['status'] == 'CANCELLED'])
+
+        # Populate canonical response sections
+        response.summary = TelemetrySummary(
+            net_pnl=round(market_session_df['pnl'].sum(), 2) if not market_session_df.empty else 0.0,
+            win_rate=round((len(market_session_df[market_session_df['pnl'] > 0]) / len(market_session_df)) * 100, 1) if not market_session_df.empty else 0.0,
+            profit_factor=round(profit_factor, 2), # PF uses all trades for risk visibility
+            signal_trades_today=len(market_session_df),
+            active_signal_trades=active_trades_count,
+            closed_signal_trades=closed_trades_count,
+            cancelled_signal_trades=cancelled_trades_count,
+            max_drawdown=round(max_dd, 2)
+        )
+        
+        response.integrity = TelemetryIntegrity(
+            duplicates=duplicate_count,
+            restarts=restart_count,
+            drift_alerts=drift_alerts,
+            stale_data=0
+        )
+        
+        response.regime = TelemetryRegime(
+            by_type=regime_stats,
+            by_session=session_stats
+        )
+        
+        response.badges = TelemetryBadges(
+            pine_match=drift_alerts == 0,
+            restart_safe=restart_count < 5,
+            duplicate_free=duplicate_count == 0,
+            data_healthy=True
+        )
+
+        return response.serialize()

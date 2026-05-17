@@ -94,7 +94,7 @@ async def strategy_start(request: StartRequest) -> dict[str, Any]:
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {request.index}")
 
-    config = StrategyConfig(index=idx)
+    config = StrategyConfig.load_from_disk(idx)
     if request.config:
         config = StrategyConfig.from_dict({**request.config, "index": request.index})
 
@@ -473,44 +473,204 @@ async def get_validation_summary(index: str = "NIFTY") -> dict[str, Any]:
         }
 
 
-@router.get("/v1/strategy/table-snapshot")
+@router.get("/table-snapshot")
 async def get_table_snapshot(index: str = "NIFTY"):
+    from app.strategy.regime_engine import classify_price_regime, classify_ind_reg, classify_trade_type, classify_indicator_regime
+    from app.strategy.types import RegimeState
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import asyncio
+    _now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
     runner = get_runner(IndexType[index])
-    if not runner or not runner.is_running:
-        return {"status": "engine_down", "last_snapshot_ts": None, "data": None}
-    
-    from app.strategy.regime_engine import classify_ind_reg
+    if not runner or not runner.state.engine_running:
+        from db.models import load_last_session_snapshot, load_market_data
+        from app.strategy.regime_engine import classify_ind_reg, classify_indicator_regime
+        from app.strategy.types import IndicatorSnapshot, RegimeState
+        last_date, last_rows = await load_last_session_snapshot()
+        _last_spot_str = await load_market_data("last_nifty_spot")
+        _last_spot_date = await load_market_data("last_nifty_spot_date")
+        _last_spot: float | None = float(_last_spot_str) if _last_spot_str else None
+        if last_rows:
+            rows = []
+            for r in last_rows:
+                d = r["data"]
+                ind = d.get("indicators") or {}
+                label = d.get("label", "?")
+                ind_reg_str = "--"
+                tmode_str = "--"
+                ind_regime = RegimeState.WAIT
+                if ind.get("rsi") is not None and ind.get("adx") is not None:
+                    try:
+                        snap = IndicatorSnapshot(
+                            rsi=ind.get("rsi"), roc=ind.get("roc"),
+                            plus_di=ind.get("plusDI"), minus_di=ind.get("minusDI"),
+                            adx=ind.get("adx"), chop=ind.get("chop"),
+                            ema=ind.get("ema"), vwap=ind.get("vwap"), vwma=ind.get("vwma"),
+                        )
+                        ind_reg_str = classify_ind_reg(snap)
+                        ind_regime = classify_indicator_regime(snap)
+                        tmode_str = "WAIT..." if ind_regime == RegimeState.WAIT else ind_regime.value
+                    except Exception:
+                        pass
+                ce_close    = d.get("ceClose") or 0
+                pe_close    = d.get("peClose") or 0
+                ce_day_open = d.get("ceDayOpen") or 0
+                pe_day_open = d.get("peDayOpen") or 0
+                ltp_val     = d.get("close") or 0
+                day_open_val = d.get("dayOpen") or 0
+                ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
+                pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
+                _dom = "CE" if ce_gain >= pe_gain else "PE"
+                _sig = "▲" if _dom == "CE" else "▼"
+                _dir = "↑" if ltp_val > day_open_val else "↓" if ltp_val < day_open_val else ""
+                lead_str = f"{_dom} {_sig} {_dir}".strip()
+                regime_val  = classify_price_regime(ltp_val, day_open_val, ce_gain, pe_gain).value
+                ttype_str   = classify_trade_type(ind_regime, ind.get("chop"), ltp_val, day_open_val, ce_gain, pe_gain, chop_threshold=runner.config.logic.chop_threshold if runner else 61.8)
+                rows.append({
+                    "label":   label,
+                    "strike":  r["strike_price"],
+                    "ltp":     _r(ltp_val),
+                    "ce":      _r(ce_close),
+                    "pe":      _r(pe_close),
+                    "open":    _r(day_open_val),
+                    "change":  round(ltp_val - day_open_val, 2) if ltp_val and day_open_val else 0,
+                    "lead":    lead_str,
+                    "regime":  regime_val,
+                    "indReg":  ind_reg_str,
+                    "tMode":   tmode_str,
+                    "tType":   ttype_str,
+                    "isATM":   label == "S3",
+                    "indicators": {
+                        "rsi":           ind.get("rsi"),
+                        "roc":           ind.get("roc"),
+                        "plusDI":        ind.get("plusDI"),
+                        "minusDI":       ind.get("minusDI"),
+                        "adx":           ind.get("adx"),
+                        "chop":          ind.get("chop"),
+                        "ema":           ind.get("ema"),
+                        "vwap":          ind.get("vwap"),
+                        "vwma":          ind.get("vwma"),
+                        "supertrend":    ind.get("supertrend"),
+                        "supertrendDir": ind.get("supertrendDir"),
+                    },
+                })
+            return {
+                "status":            "last_session",
+                "last_session_date": last_date,
+                "data":              {"strikes": rows, "niftySpot": _last_spot, "lastSpotDate": _last_spot_date},
+            }
+        return {
+            "status": "engine_down",
+            "last_snapshot_ts": None,
+            "shutdownReason": runner.state.shutdown_reason if runner else None,
+            "data": {"niftySpot": _last_spot, "lastSpotDate": _last_spot_date},
+        }
+
     rows = []
     for label, strike in runner.strikes.items():
-        ind_dict = strike.indicators.to_dict()
-        if "recursiveState" in ind_dict and "vwma_buffer" in ind_dict["recursiveState"]:
-            del ind_dict["recursiveState"]["vwma_buffer"]
+        ind = strike.indicators
+        sp = strike.strike_price
+
+        ltp    = strike.close
+        ce_ltp = strike.ce_close
+        pe_ltp = strike.pe_close
+        day_open = strike.day_open or 0.0
+        change = round(ltp - day_open, 2) if day_open else 0.0
+
+        ce_gain = round(ce_ltp - (strike.ce_day_open or 0.0), 2)
+        pe_gain = round(pe_ltp - (strike.pe_day_open or 0.0), 2)
+
+        regime_state  = classify_price_regime(ltp, day_open, ce_gain, pe_gain)
+        ind_reg_str   = classify_ind_reg(ind)
+        ind_regime    = classify_indicator_regime(ind)
+        # T.MODE = Pine getMode() output: "BUY CE", "BUY PE", "LONG STR", "SHORT", "WAIT..."
+        tmode_str     = "WAIT..." if ind_regime == RegimeState.WAIT else ind_regime.value
+        # T.TYPE = Pine calcTType() output: "Buy CE", "Buy PE", "Buy Str", "Sell Str", "NoTrade"
+        ttype_str     = classify_trade_type(ind_regime, ind.chop, ltp, day_open, ce_gain, pe_gain, chop_threshold=runner.config.logic.chop_threshold)
+        _dom = "CE" if ce_gain >= pe_gain else "PE"
+        _sig = "▲" if _dom == "CE" else "▼"
+        _dir = "↑" if ltp > day_open else "↓" if ltp < day_open else ""
+        lead_str = f"{_dom} {_sig} {_dir}".strip()
+        is_atm = (label.value == "S3")
 
         rows.append({
-            "strike":     strike.strike_price,
+            "label":    label.value,
+            "strike":   sp,
+            "ltp":      _r(ltp),
+            "ce":       _r(ce_ltp),
+            "pe":       _r(pe_ltp),
+            "open":     _r(day_open),
+            "change":   change,
+            "lead":     lead_str,
+            "regime":   regime_state.value,
+            "indReg":   ind_reg_str,
+            "tMode":    tmode_str,
+            "tType":    ttype_str,
+            "isATM":    is_atm,
             "indicators": {
-                "rsi":      _r(ind.rsi),
-                "roc":      _r(ind.roc),
-                "plusDI":   _r(ind.plus_di),
-                "minusDI":  _r(ind.minus_di),
-                "adx":      _r(ind.adx),
-                "chop":     _r(ind.chop),
-                "ema":      _r(ind.ema),
-                "vwap":     _r(ind.vwap),
-                "vwma":     _r(ind.vwma),
-                "supertrend": _r(ind.supertrend),
+                "rsi":           _r(ind.rsi),
+                "roc":           _r(ind.roc),
+                "plusDI":        _r(ind.plus_di),
+                "minusDI":       _r(ind.minus_di),
+                "adx":           _r(ind.adx),
+                "chop":          _r(ind.chop),
+                "ema":           _r(ind.ema),
+                "vwap":          _r(ind.vwap),
+                "vwma":          _r(ind.vwma),
+                "supertrend":    _r(ind.supertrend),
                 "supertrendDir": ind.supertrend_direction,
             },
         })
 
+    last_bar_ts = runner.state.current_time
+    last_recv = runner.state.last_data_received_at
+    # dataFreshSec = wall-clock age since the last bar was received, NOT bar open time.
+    # Using current_time (bar open time) makes freshness always read ~tf_minutes*60
+    # even when the engine is processing bars on schedule.
+    data_fresh_sec = round((_now - last_recv).total_seconds()) if last_recv else None
+
+    # Only fetch live price during market hours — no Fyers calls on weekends or after close.
+    _market_open = is_market_open()
+
+    nifty_spot: float | None = None
+    nifty_change_pct: float | None = None
+    if _market_open:
+        try:
+            from app.models import fyers_model as _fm
+            if _fm._access_token:
+                spot = await asyncio.to_thread(_fm.fetch_nifty_price)
+                if spot:
+                    nifty_spot = spot.get("price")
+                    nifty_change_pct = spot.get("changePercent")
+        except Exception:
+            pass
+        if nifty_spot is not None:
+            try:
+                from datetime import date as _mdate
+                from db.models import save_market_data
+                await save_market_data("last_nifty_spot", str(nifty_spot))
+                await save_market_data("last_nifty_spot_date", _mdate.today().isoformat())
+            except Exception:
+                pass
+
     return {
         "status": "success",
         "data": {
-            "engineRunning": runner.state.engine_running,
-            "isWarmingUp":   runner.state.is_warming_up,
-            "barIndex":      runner.state.bar_index,
-            "currentTime":   runner.state.current_time.isoformat() if runner.state.current_time else None,
-            "strikes":       strikes_out,
+            "engineRunning":        runner.state.engine_running,
+            "isWarmingUp":          runner.state.is_warming_up,
+            "isReadyForMarket":     runner.state.is_ready_for_market,
+            "barIndex":             runner.state.bar_index,
+            "currentTime":          last_bar_ts.isoformat() if last_bar_ts else None,
+            "snapshotTs":           _now.isoformat(),
+            "lastBarTs":            last_bar_ts.isoformat() if last_bar_ts else None,
+            "lastDataReceivedAt":   last_recv.isoformat() if last_recv else None,
+            "dataFreshSec":         data_fresh_sec,
+            "shutdownReason":       runner.state.shutdown_reason,
+            "niftySpot":            nifty_spot,
+            "niftyChangePercent":   nifty_change_pct,
+            "marketClosed":         not _market_open,
+            "strikes":              rows,
         },
     }
 
@@ -538,6 +698,183 @@ async def parity_diff(index: str = "NIFTY", bars: int = 10) -> dict[str, Any]:
     except Exception as e:
         logger.exception(f"Parity diff error: {e}")
         return {"status": "error", "message": str(e)}
+
+
+@router.get("/candle-debug")
+async def candle_debug(
+    index: str = "NIFTY",
+    label: str = "S3",
+    bars: int = 20,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+) -> dict[str, Any]:
+    """
+    Dump the raw candle buffer and indicator input windows for a single strike.
+
+    Query params:
+      from_ts  — IST timestamp lower bound, inclusive: "2026-05-15 14:00:00"
+      to_ts    — IST timestamp upper bound, inclusive: "2026-05-15 15:00:00"
+                 When both are provided, `bars` is ignored and the exact range is returned.
+
+    Returns per candle:
+      date, open, high, low, close (synthetic), ce_open, ce_close, pe_open, pe_close,
+      is_live (True if this bar == current engine processing time — may be partial)
+
+    Also returns:
+      gap_flags, duplicate_flags, last_candle_is_live,
+      roc_buffer, chop_buffer, rsi_state, dmi_state
+    """
+    from datetime import datetime
+
+    try:
+        idx = IndexType(index)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
+
+    runner = get_runner(idx)
+    if runner is None:
+        raise HTTPException(status_code=404, detail="Engine not running")
+
+    from app.strategy.types import StrikeLabel
+    try:
+        lbl = StrikeLabel(label)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid label: {label}. Valid: S1-S5")
+
+    buf = runner._strike_buffers.get(lbl, [])
+    strike = runner.strikes.get(lbl)
+    current_iso = runner.state.current_time.isoformat() if runner.state.current_time else None
+
+    # --- timestamp-range filter (exact boundaries) ---
+    if from_ts or to_ts:
+        from zoneinfo import ZoneInfo
+        IST = ZoneInfo("Asia/Kolkata")
+        try:
+            dt_from = datetime.fromisoformat(from_ts).replace(tzinfo=IST) if from_ts else None
+            dt_to   = datetime.fromisoformat(to_ts).replace(tzinfo=IST)   if to_ts   else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid timestamp: {exc}")
+
+        def _in_range(c: dict) -> bool:
+            raw = c.get("date", "")
+            try:
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=IST)
+            except Exception:
+                return False
+            if dt_from and dt < dt_from:
+                return False
+            if dt_to   and dt > dt_to:
+                return False
+            return True
+
+        tail = [c for c in buf if _in_range(c)]
+    else:
+        tail = buf[-bars:] if len(buf) >= bars else buf[:]
+
+    # --- per-candle output — synthetic + CE + PE + closedness ---
+    candles_out = [
+        {
+            "date":     c.get("date"),
+            # synthetic straddle
+            "open":     _r(c.get("open")),
+            "high":     _r(c.get("high")),
+            "low":      _r(c.get("low")),
+            "close":    _r(c.get("close")),
+            # CE leg
+            "ce_open":  _r(c.get("ce_open")),
+            "ce_close": _r(c.get("ce_close")),
+            # PE leg
+            "pe_open":  _r(c.get("pe_open")),
+            "pe_close": _r(c.get("pe_close")),
+            # closedness: True = this bar is the current engine tick (may be partial/live)
+            "is_live":  (c.get("date") == current_iso),
+        }
+        for c in tail
+    ]
+
+    # --- gap / duplicate detection across the FULL buffer ---
+    tf_sec = runner.config.timeframe_minutes * 60
+    gap_flags: list[dict] = []
+    seen_dates: dict[str, int] = {}
+    duplicate_flags: list[str] = []
+
+    for i, c in enumerate(buf):
+        d = c.get("date", "")
+        seen_dates[d] = seen_dates.get(d, 0) + 1
+        if i > 0:
+            prev_d = buf[i - 1].get("date", "")
+            try:
+                dt_curr = datetime.fromisoformat(d)
+                dt_prev = datetime.fromisoformat(prev_d)
+                gap_s = (dt_curr - dt_prev).total_seconds()
+                if abs(gap_s - tf_sec) > 30:
+                    gap_flags.append({
+                        "bar_index": i,
+                        "prev_date": prev_d,
+                        "curr_date": d,
+                        "gap_seconds": gap_s,
+                        "expected_seconds": tf_sec,
+                    })
+            except Exception:
+                pass
+
+    duplicate_flags = [d for d, cnt in seen_dates.items() if cnt > 1]
+
+    # --- last candle vs current_time ---
+    last_candle_is_live: bool | None = None
+    if buf and current_iso:
+        last_candle_is_live = (buf[-1].get("date") == current_iso)
+
+    # --- indicator windows ---
+    roc_buffer: list[float | None] = []
+    chop_buffer: list[dict] = []
+    rsi_state: dict = {}
+    dmi_state: dict = {}
+
+    if strike and strike.indicators:
+        rs = strike.indicators.recursive_state
+        roc_buffer = [_r(v) for v in rs.roc_buffer]
+        chop_buffer = [
+            {"high": _r(h), "low": _r(l), "tr": _r(tr)}
+            for h, l, tr in rs.chop_buffer
+        ]
+        rsi_state = {
+            "avg_gain":   _r(rs.rsi_avg_gain),
+            "avg_loss":   _r(rs.rsi_avg_loss),
+            "current_rsi": _r(strike.indicators.rsi),
+        }
+        dmi_state = {
+            "adx_tr_rma":    _r(rs.adx_tr_rma),
+            "adx_plus_rma":  _r(rs.adx_plus_rma),
+            "adx_minus_rma": _r(rs.adx_minus_rma),
+            "plus_di":       _r(strike.indicators.plus_di),
+            "minus_di":      _r(strike.indicators.minus_di),
+            "adx":           _r(strike.indicators.adx),
+        }
+
+    return {
+        "status": "success",
+        "data": {
+            "index":               index,
+            "label":               label,
+            "total_buffer_bars":   len(buf),
+            "bars_returned":       len(candles_out),
+            "tf_minutes":          runner.config.timeframe_minutes,
+            "current_time":        runner.state.current_time.isoformat() if runner.state.current_time else None,
+            "last_candle_is_live": last_candle_is_live,
+            "gap_count":           len(gap_flags),
+            "duplicate_count":     len(duplicate_flags),
+            "candles":             candles_out,
+            "gap_flags":           gap_flags,
+            "duplicate_flags":     duplicate_flags,
+            "roc_buffer":          roc_buffer,
+            "chop_buffer":         chop_buffer,
+            "rsi_state":           rsi_state,
+            "dmi_state":           dmi_state,
+        },
+    }
 
 
 def _r(v: float | None, digits: int = 4) -> float | None:

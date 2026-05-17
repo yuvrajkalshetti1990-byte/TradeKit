@@ -321,6 +321,18 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
             </button>
           </li>
 
+          {/* AI Analysis (Isolated Module) */}
+          <li>
+            <a
+              href="/ai-analysis"
+              onClick={() => handleMenuClick()}
+              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-purple-700 hover:bg-purple-50 transition-colors"
+            >
+              <span className="text-lg">📈</span>
+              <span>AI Analysis</span>
+            </a>
+          </li>
+
           {/* AI Assistant */}
           <li>
             <button

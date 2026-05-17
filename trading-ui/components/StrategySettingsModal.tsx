@@ -217,17 +217,82 @@ export default function StrategySettingsModal({
     strike?: string;
   }>({ isOpen: false, type: null });
 
+  /* ================= FORM STATE ================= */
+  // Setup: Index & Time
+  const [indexSelection, setIndexSelection] = useState('NIFTY');
+  const [expiryDate, setExpiryDate] = useState({ dd: '13', mm: '01', yy: '26' });
+  const [startDate, setStartDate] = useState({ dd: '30', mm: '12', yy: '2025' });
+  const [endDate, setEndDate] = useState({ dd: '31', mm: '12', yy: '2099' });
+
+  // Strike Selection
+  const [strikes, setStrikes] = useState([
+    { id: 1, enabled: false, chart: false, index: true, price: '25700' },
+    { id: 2, enabled: true, chart: false, index: true, price: '25800' },
+    { id: 3, enabled: true, chart: false, index: true, price: '25850', atm: true },
+    { id: 4, enabled: true, chart: true, index: true, price: '25900' },
+    { id: 5, enabled: false, chart: false, index: true, price: '26100' },
+  ]);
+
+  // Logic Settings
+  const [calcMode, setCalcMode] = useState('Auto');
+  const [filterChop, setFilterChop] = useState(true);
+  const [chopValue, setChopValue] = useState('61.8');
+  const [breakdownWindow, setBreakdownWindow] = useState('0');
+  const [useMomentum, setUseMomentum] = useState(true);
+  const [useTrend, setUseTrend] = useState(false);
+  const [useVwapRev, setUseVwapRev] = useState(false);
+  const [minRevSize, setMinRevSize] = useState('5');
+  const [restrictVwapScope, setRestrictVwapScope] = useState(false);
+  const [vwapScope, setVwapScope] = useState({
+    s1: false, s2: false, s3: false, s4: false, s5: false
+  });
+
+  // Short Strategy
+  const [enableShort, setEnableShort] = useState(true);
+  const [shortLots, setShortLots] = useState('2');
+  const [shortDays, setShortDays] = useState({
+    mon: true, tue: true, wed: true, thu: true, fri: true
+  });
+  const [maxShortTrades, setMaxShortTrades] = useState('0');
+  const [shortStartTime, setShortStartTime] = useState('14:00');
+  const [ignoreLogicShort, setIgnoreLogicShort] = useState(false);
+  const [restrictShortScope, setRestrictShortScope] = useState(true);
+  const [shortScope, setShortScope] = useState({
+    s1: false, s2: true, s3: true, s4: true, s5: false
+  });
+  const [shortTimeExit, setShortTimeExit] = useState(true);
+  const [shortExitTime, setShortExitTime] = useState({ h: '14', m: '30' });
+  const [shortFixedSl, setShortFixedSl] = useState('0');
+  const [shortFixedTgt, setShortFixedTgt] = useState('0');
+  const [smartSlDisable, setSmartSlDisable] = useState(true);
+  const [smartSlPoints, setSmartSlPoints] = useState('10');
+  const [shortTrailingSl, setShortTrailingSl] = useState(false);
+  const [shortTrailingAct, setShortTrailingAct] = useState('20');
+  const [shortTrailingDist, setShortTrailingDist] = useState('10');
+
+  // Long Strategy
+  const [enableLong, setEnableLong] = useState(true);
+  const [longLots, setLongLots] = useState('6');
+  const [longDays, setLongDays] = useState({
+    mon: true, tue: true, wed: true, thu: true, fri: true
+  });
+  const [maxLongTrades, setMaxLongTrades] = useState('1');
+  const [longStartTime, setLongStartTime] = useState('09:15');
+  const [ignoreLogicLong, setIgnoreLogicLong] = useState(true);
+  const [longAdx, setLongAdx] = useState('20');
+  const [longTimeExit, setLongTimeExit] = useState(true);
+
   // Reset tab when modal opens
   useEffect(() => {
     if (isOpen) {
       setActiveTab(defaultTab);
       fetchConfig();
     }
-  }, [isOpen, defaultTab]);
+  }, [isOpen, defaultTab, indexSelection]);
 
   const fetchConfig = async () => {
     try {
-      const response = await fetch(`http://127.0.0.1:8000/api/v1/strategy/config?index=${indexSelection}`);
+      const response = await fetch(`/api/v1/strategy/config?index=${indexSelection}`);
       const result = await response.json();
       if (result.status === 'success' && result.data) {
         const config = result.data;
@@ -334,70 +399,6 @@ export default function StrategySettingsModal({
     }
   };
 
-  /* ================= FORM STATE ================= */
-  // Setup: Index & Time
-  const [indexSelection, setIndexSelection] = useState('NIFTY');
-  const [expiryDate, setExpiryDate] = useState({ dd: '13', mm: '01', yy: '26' });
-  const [startDate, setStartDate] = useState({ dd: '30', mm: '12', yy: '2025' });
-  const [endDate, setEndDate] = useState({ dd: '31', mm: '12', yy: '2099' });
-
-  // Strike Selection
-  const [strikes, setStrikes] = useState([
-    { id: 1, enabled: false, chart: false, index: true, price: '25700' },
-    { id: 2, enabled: true, chart: false, index: true, price: '25800' },
-    { id: 3, enabled: true, chart: false, index: true, price: '25850', atm: true },
-    { id: 4, enabled: true, chart: true, index: true, price: '25900' },
-    { id: 5, enabled: false, chart: false, index: true, price: '26100' },
-  ]);
-
-  // Logic Settings
-  const [calcMode, setCalcMode] = useState('Auto');
-  const [filterChop, setFilterChop] = useState(true);
-  const [chopValue, setChopValue] = useState('61.8');
-  const [breakdownWindow, setBreakdownWindow] = useState('0');
-  const [useMomentum, setUseMomentum] = useState(true);
-  const [useTrend, setUseTrend] = useState(false);
-  const [useVwapRev, setUseVwapRev] = useState(false);
-  const [minRevSize, setMinRevSize] = useState('5');
-  const [restrictVwapScope, setRestrictVwapScope] = useState(false);
-  const [vwapScope, setVwapScope] = useState({
-    s1: false, s2: false, s3: false, s4: false, s5: false
-  });
-
-  // Short Strategy
-  const [enableShort, setEnableShort] = useState(true);
-  const [shortLots, setShortLots] = useState('2');
-  const [shortDays, setShortDays] = useState({
-    mon: true, tue: true, wed: true, thu: true, fri: true
-  });
-  const [maxShortTrades, setMaxShortTrades] = useState('0');
-  const [shortStartTime, setShortStartTime] = useState('14:00');
-  const [ignoreLogicShort, setIgnoreLogicShort] = useState(false);
-  const [restrictShortScope, setRestrictShortScope] = useState(true);
-  const [shortScope, setShortScope] = useState({
-    s1: false, s2: true, s3: true, s4: true, s5: false
-  });
-  const [shortTimeExit, setShortTimeExit] = useState(true);
-  const [shortExitTime, setShortExitTime] = useState({ h: '14', m: '30' });
-  const [shortFixedSl, setShortFixedSl] = useState('0');
-  const [shortFixedTgt, setShortFixedTgt] = useState('0');
-  const [smartSlDisable, setSmartSlDisable] = useState(true);
-  const [smartSlPoints, setSmartSlPoints] = useState('10');
-  const [shortTrailingSl, setShortTrailingSl] = useState(false);
-  const [shortTrailingAct, setShortTrailingAct] = useState('20');
-  const [shortTrailingDist, setShortTrailingDist] = useState('10');
-
-  // Long Strategy
-  const [enableLong, setEnableLong] = useState(true);
-  const [longLots, setLongLots] = useState('6');
-  const [longDays, setLongDays] = useState({
-    mon: true, tue: true, wed: true, thu: true, fri: true
-  });
-  const [maxLongTrades, setMaxLongTrades] = useState('1');
-  const [longStartTime, setLongStartTime] = useState('09:15');
-  const [ignoreLogicLong, setIgnoreLogicLong] = useState(true);
-  const [longAdx, setLongAdx] = useState('20');
-  const [longTimeExit, setLongTimeExit] = useState(true);
   const [longExitTime, setLongExitTime] = useState({ h: '15', m: '10' });
   const [restrictLongScope, setRestrictLongScope] = useState(true);
   const [longScope, setLongScope] = useState({
@@ -411,7 +412,7 @@ export default function StrategySettingsModal({
 
   // Visuals
   const [mainTable, setMainTable] = useState('Hide');
-  const [pnlTable, setPnlTable] = useState('Bottom m');
+  const [pnlTable, setPnlTable] = useState('Bottom');
   const [showRegime, setShowRegime] = useState(true);
   const [showIndReg, setShowIndReg] = useState(true);
   const [showTMode, setShowTMode] = useState(true);
@@ -519,8 +520,25 @@ export default function StrategySettingsModal({
           minute: parseInt(longExitTime.m) || 0
         }
       },
+      visuals: {
+        mainTable: mainTable,
+        pnlTable: pnlTable,
+        showRegime: showRegime,
+        showIndReg: showIndReg,
+        showTMode: showTMode,
+        showTType: showTType,
+        showSupertrend: showSuperTrend,
+        supertrendFactor: parseFloat(superTrendFactor) || 3,
+        supertrendPeriod: parseInt(superTrendPeriod) || 10,
+        showEma20: showEma20,
+        showVwap: showVwap,
+        showVwma: showVwma,
+        vwmaLength: parseInt(vwmaLength) || 35,
+        showMomentumLabels: showMomLabels,
+        showDirectionalLabels: showDirLabels,
+      },
       strategyTag: strategyTag,
-      tradingMode: 'paper',
+      tradingMode: 'live', // Use 'live' to match engine expectation for actual integration
       initialCapital: parseFloat(initialCapital) || 100000,
       maxCapitalPerTrade: parseFloat(maxCapitalPerTrade) || 10000,
       riskPercentage: parseFloat(riskPercentage) || 2

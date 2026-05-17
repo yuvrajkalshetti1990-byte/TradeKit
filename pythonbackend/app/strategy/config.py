@@ -306,6 +306,13 @@ class StrategyConfig:
             "short": {
                 "enabled": self.short.enabled,
                 "lots": self.short.lots,
+                "days": {
+                    "mon": self.short.days.mon,
+                    "tue": self.short.days.tue,
+                    "wed": self.short.days.wed,
+                    "thu": self.short.days.thu,
+                    "fri": self.short.days.fri,
+                },
                 "maxTrades": self.short.max_trades,
                 "startTime": self.short.start_time,
                 "ignoreLogic": self.short.ignore_logic,
@@ -335,6 +342,13 @@ class StrategyConfig:
             "long": {
                 "enabled": self.long.enabled,
                 "lots": self.long.lots,
+                "days": {
+                    "mon": self.long.days.mon,
+                    "tue": self.long.days.tue,
+                    "wed": self.long.days.wed,
+                    "thu": self.long.days.thu,
+                    "fri": self.long.days.fri,
+                },
                 "maxTrades": self.long.max_trades,
                 "startTime": self.long.start_time,
                 "ignoreLogic": self.long.ignore_logic,
@@ -361,6 +375,36 @@ class StrategyConfig:
                     "minute": self.long.time_exit_minute,
                 },
             },
+            "visuals": {
+                "mainTable": self.visuals.main_table,
+                "pnlTable": self.visuals.pnl_table,
+                "showRegime": self.visuals.show_regime,
+                "showIndReg": self.visuals.show_ind_reg,
+                "showTMode": self.visuals.show_t_mode,
+                "showTType": self.visuals.show_t_type,
+                "showSupertrend": self.visuals.show_supertrend,
+                "supertrendFactor": self.visuals.supertrend_factor,
+                "supertrendPeriod": self.visuals.supertrend_period,
+                "showEma20": self.visuals.show_ema20,
+                "showVwap": self.visuals.show_vwap,
+                "showVwma": self.visuals.show_vwma,
+                "vwmaLength": self.visuals.vwma_length,
+                "showMomentumLabels": self.visuals.show_momentum_labels,
+                "showDirectionalLabels": self.visuals.show_directional_labels,
+            },
+            "risk": {
+                "maxDailyLoss": self.risk.max_daily_loss,
+                "maxConsecutiveLosses": self.risk.max_consecutive_losses,
+                "staleDataHaltSec": self.risk.stale_data_halt_sec,
+                "maxRevisionsHalt": self.risk.max_revisions_halt,
+                "apiStabilityHalt": self.risk.api_stability_halt,
+            },
+            "slippage": {
+                "mode": self.slippage.mode.value,
+                "fixedPoints": self.slippage.fixed_points,
+                "percentage": self.slippage.percentage,
+                "volMultiplier": self.slippage.vol_multiplier,
+            }
         }
 
     @classmethod
@@ -437,6 +481,10 @@ class StrategyConfig:
             config.short.max_trades = int(short["maxTrades"])
         if "startTime" in short:
             config.short.start_time = str(short["startTime"])
+        short_days = short.get("days") or {}
+        for _d in ["mon", "tue", "wed", "thu", "fri"]:
+            if _d in short_days:
+                setattr(config.short.days, _d, bool(short_days[_d]))
         if "ignoreLogic" in short:
             config.short.ignore_logic = bool(short["ignoreLogic"])
         if "restrictScope" in short:
@@ -481,6 +529,10 @@ class StrategyConfig:
             config.long.max_trades = int(lng["maxTrades"])
         if "startTime" in lng:
             config.long.start_time = str(lng["startTime"])
+        long_days = lng.get("days") or {}
+        for _d in ["mon", "tue", "wed", "thu", "fri"]:
+            if _d in long_days:
+                setattr(config.long.days, _d, bool(long_days[_d]))
         if "ignoreLogic" in lng:
             config.long.ignore_logic = bool(lng["ignoreLogic"])
         if "adxThreshold" in lng:
@@ -515,6 +567,61 @@ class StrategyConfig:
             config.long.time_exit_hour = int(long_te["hour"])
         if "minute" in long_te:
             config.long.time_exit_minute = int(long_te["minute"])
+
+        visuals = data.get("visuals") or {}
+        if "mainTable" in visuals:
+            config.visuals.main_table = str(visuals["mainTable"])
+        if "pnlTable" in visuals:
+            config.visuals.pnl_table = str(visuals["pnlTable"])
+        if "showRegime" in visuals:
+            config.visuals.show_regime = bool(visuals["showRegime"])
+        if "showIndReg" in visuals:
+            config.visuals.show_ind_reg = bool(visuals["showIndReg"])
+        if "showTMode" in visuals:
+            config.visuals.show_t_mode = bool(visuals["showTMode"])
+        if "showTType" in visuals:
+            config.visuals.show_t_type = bool(visuals["showTType"])
+        if "showSupertrend" in visuals:
+            config.visuals.show_supertrend = bool(visuals["showSupertrend"])
+        if "supertrendFactor" in visuals:
+            config.visuals.supertrend_factor = float(visuals["supertrendFactor"])
+        if "supertrendPeriod" in visuals:
+            config.visuals.supertrend_period = int(visuals["supertrendPeriod"])
+        if "showEma20" in visuals:
+            config.visuals.show_ema20 = bool(visuals["showEma20"])
+        if "showVwap" in visuals:
+            config.visuals.show_vwap = bool(visuals["showVwap"])
+        if "showVwma" in visuals:
+            config.visuals.show_vwma = bool(visuals["showVwma"])
+        if "vwmaLength" in visuals:
+            config.visuals.vwma_length = int(visuals["vwmaLength"])
+        if "showMomentumLabels" in visuals:
+            config.visuals.show_momentum_labels = bool(visuals["showMomentumLabels"])
+        if "showDirectionalLabels" in visuals:
+            config.visuals.show_directional_labels = bool(visuals["showDirectionalLabels"])
+
+        risk = data.get("risk") or {}
+        if "maxDailyLoss" in risk:
+            config.risk.max_daily_loss = float(risk["maxDailyLoss"])
+        if "maxConsecutiveLosses" in risk:
+            config.risk.max_consecutive_losses = int(risk["maxConsecutiveLosses"])
+        if "staleDataHaltSec" in risk:
+            config.risk.stale_data_halt_sec = int(risk["staleDataHaltSec"])
+        if "maxRevisionsHalt" in risk:
+            config.risk.max_revisions_halt = int(risk["maxRevisionsHalt"])
+        if "apiStabilityHalt" in risk:
+            config.risk.api_stability_halt = bool(risk["apiStabilityHalt"])
+
+        slippage = data.get("slippage") or {}
+        if "mode" in slippage:
+            from app.strategy.types import SlippageMode
+            config.slippage.mode = SlippageMode(slippage["mode"])
+        if "fixedPoints" in slippage:
+            config.slippage.fixed_points = float(slippage["fixedPoints"])
+        if "percentage" in slippage:
+            config.slippage.percentage = float(slippage["percentage"])
+        if "volMultiplier" in slippage:
+            config.slippage.vol_multiplier = float(slippage["volMultiplier"])
 
         return config
 

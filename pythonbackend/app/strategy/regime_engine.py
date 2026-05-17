@@ -34,7 +34,9 @@ def classify_price_regime(
             return RegimeState.BULLISH
         return RegimeState.SHORT_COV
     elif combined_ltp < combined_open:
-        if pe_gain >= ce_gain:
+        # Pine: _dom = (_ceG >= _peG) ? "CE" : "PE"
+        # Pine: else if _strDir == "DOWN" and _dom == "PE" -> BEARISH
+        if pe_gain > ce_gain:
             return RegimeState.BEARISH
         return RegimeState.DECAY
     return RegimeState.SIDEWAYS
@@ -84,6 +86,7 @@ def classify_trade_type(
     combined_open: float,
     ce_gain: float,
     pe_gain: float,
+    chop_threshold: float = 61.8,
 ) -> str:
     """
     Final trade type classification.
@@ -95,7 +98,7 @@ def classify_trade_type(
         return "NoTrade"
 
     # Chop filter: if choppy, no trade
-    if chop is not None and chop > 61.8:
+    if chop is not None and chop > chop_threshold:
         return "NoTrade"
 
     if indicator_regime == RegimeState.SHORT:
@@ -103,11 +106,11 @@ def classify_trade_type(
         return "Sell Str" if combined_ltp < combined_open else "NoTrade"
 
     if indicator_regime in {RegimeState.BUY_CE, RegimeState.BUY_PE, RegimeState.LONG_STR}:
+        # Pine: _dom = (_ceG >= _peG ? "CE" : "PE")
+        # CE is dominant when gain is equal or greater (Pine line 257: _ceG >= _peG).
         if ce_gain >= pe_gain:
             return "Buy CE"
-        if pe_gain > ce_gain:
-            return "Buy PE"
-        return "Buy Str"
+        return "Buy PE"
 
     return "NoTrade"
 
