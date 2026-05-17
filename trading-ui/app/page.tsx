@@ -10,6 +10,14 @@ import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 
+function formatLastData(isoString: string | null | undefined): string {
+  if (!isoString) return 'Waiting...';
+  const d = new Date(isoString);
+  const diffMin = Math.floor((Date.now() - d.getTime()) / 60000);
+  const time = d.toLocaleTimeString('en-IN', { hour12: false });
+  return diffMin >= 10 ? `${time} (${diffMin}m ago)` : time;
+}
+
 export default function Home() {
   const [leftWidth, setLeftWidth] = useState(50);
   const [tableHeight, setTableHeight] = useState(500);
@@ -78,8 +86,7 @@ export default function Home() {
   const [niftyChangePercent, setNiftyChangePercent] = useState<number | null>(null);
   const [bankNiftyPrice, setBankNiftyPrice] = useState<number | null>(null);
   const [vixPrice, setVixPrice] = useState<number | null>(null);
-  const [connected, setConnected] = useState<boolean>(() => typeof window !== 'undefined' && localStorage.getItem('hdfc_connected') === 'true');
-  const [lastUpdated, setLastUpdated] = useState('');
+  const [connected, setConnected] = useState(false);
 
   // Handle HDFC Sky OAuth callback: ?requestToken=xxx lands on this page
   useEffect(() => {
@@ -97,8 +104,6 @@ export default function Home() {
         if (data.status === 'success') {
           console.log('HDFC Sky connected successfully');
           setConnected(true);
-          // Store connection flag in localStorage so navbar stays green across refreshes
-          localStorage.setItem('hdfc_connected', 'true');
         } else {
           console.error('Token exchange failed:', data.message);
         }
@@ -106,26 +111,21 @@ export default function Home() {
       .catch((err) => console.error('Token exchange error:', err));
   }, []);
 
-  // Check broker auth connection directly
+  // Check broker auth connection — single source of truth, 5s poll matches Navbar
   useEffect(() => {
     const checkAuthStatus = async () => {
       try {
         const res = await fetch('/auth/status');
         const result = await res.json();
-        const isConn = result.connected ?? false;
-        setConnected(isConn);
-        if (isConn) {
-          localStorage.setItem('hdfc_connected', 'true');
-        } else {
-          localStorage.removeItem('hdfc_connected');
-        }
+        setConnected(result.connected ?? false);
       } catch (error) {
         console.error('Error checking auth status:', error);
         setConnected(false);
-        localStorage.removeItem('hdfc_connected');
       }
     };
     checkAuthStatus();
+    const interval = setInterval(checkAuthStatus, 5000);
+    return () => clearInterval(interval);
   }, []);
 
   // Fetch live market prices (NIFTY, BANKNIFTY, VIX)
@@ -155,7 +155,6 @@ export default function Home() {
           setVixPrice(vixResult.data.price);
         }
 
-        setLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
       } catch (error) {
         console.error('Error fetching market data:', error);
       }
@@ -336,7 +335,7 @@ export default function Home() {
             {/* Status Bar - moved from bottom */}
             <div className="flex items-center gap-4 text-xs text-gray-400">
               <span>📅 {mounted ? new Date().toLocaleDateString('en-GB') : '--'}</span>
-              <span>🕐 Last Updated: {lastUpdated || '--:--:--'}</span>
+              <span>🕐 Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}</span>
               <div className="flex items-center gap-1">
                 <div className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
                 <span className={connected ? 'text-green-400' : 'text-red-400'}>
@@ -345,7 +344,7 @@ export default function Home() {
               </div>
             </div>
             <div className="hidden lg:flex items-center gap-4 text-xs">
-              <span className="text-white">NIFTY:{' '}
+              <span className="text-white">Live NIFTY (SGX):{' '}
                 {niftyPrice ? (
                   <span className={niftyChangePercent !== null && niftyChangePercent >= 0 ? 'text-green-400' : 'text-red-400'}>
                     {niftyPrice.toLocaleString('en-IN')} ({niftyChangePercent !== null && niftyChangePercent >= 0 ? '+' : ''}{niftyChangePercent ?? 0}%)
@@ -357,7 +356,11 @@ export default function Home() {
 
               {/* Status Badge */}
               <div className="flex items-center gap-2">
-                {strategyStatus?.engineRunning ? (
+                {strategyStatus === null ? (
+                  <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Loading engine status">
+                    ◌ LOADING
+                  </span>
+                ) : strategyStatus.engineRunning ? (
                   strategyStatus.isWarmingUp ? (
                     <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse" title="Engine is gathering data bars">
                       ⏳ WARMING UP
@@ -371,9 +374,13 @@ export default function Home() {
                       🌙 MARKET CLOSED
                     </span>
                   )
-                ) : (
-                  <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine is not running">
+                ) : strategyStatus.invariant_breach ? (
+                  <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine halted — invariant breach">
                     ● HALTED
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Engine is stopped">
+                    ■ STOPPED
                   </span>
                 )}
               </div>

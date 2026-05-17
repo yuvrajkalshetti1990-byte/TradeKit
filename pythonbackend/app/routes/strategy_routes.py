@@ -66,6 +66,7 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
             "status": "success",
             "data": {
                 "engineRunning": False,
+                "lastDataReceivedAt": None,
                 "marketOpen": is_market_open(),
                 "index": index,
                 "message": "Engine not started",

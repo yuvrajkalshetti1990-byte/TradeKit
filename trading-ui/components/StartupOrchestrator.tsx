@@ -7,23 +7,10 @@ import {
 } from 'lucide-react';
 
 interface StartupStatus {
-  state: 'IDLE' | 'STARTING' | 'AUTHENTICATING' | 'WARMING_UP' | 'READY' | 'ERROR';
+  state: 'LOADING' | 'IDLE' | 'STARTING' | 'AUTHENTICATING' | 'WARMING_UP' | 'READY' | 'ERROR';
   message: string;
   details?: string;
 }
-
-const isMarketOpen = (): boolean => {
-  const now = new Date();
-  const dayStr = now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' });
-  if (dayStr === 'Sat' || dayStr === 'Sun') return false;
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Kolkata', hour: 'numeric', minute: 'numeric', hour12: false,
-  }).formatToParts(now);
-  const h = parseInt(parts.find(p => p.type === 'hour')?.value ?? '0');
-  const m = parseInt(parts.find(p => p.type === 'minute')?.value ?? '0');
-  const mins = h * 60 + m;
-  return mins >= 9 * 60 && mins <= 15 * 60 + 35;
-};
 
 const StartupOrchestrator = ({
   selectedIndex = 'NIFTY',
@@ -32,9 +19,8 @@ const StartupOrchestrator = ({
   selectedIndex: string;
   onStatusChange?: (running: boolean) => void;
 }) => {
-  const [status, setStatus]           = useState<StartupStatus>({ state: 'IDLE', message: 'Ready to Start' });
+  const [status, setStatus]           = useState<StartupStatus>({ state: 'LOADING', message: 'Checking...' });
   const [isProcessing, setIsProcessing] = useState(false);
-  const [marketOpen, setMarketOpen]   = useState(true);
 
   // Fyers auth UI
   const [waitingForCallback, setWaitingForCallback] = useState(false);
@@ -49,14 +35,7 @@ const StartupOrchestrator = ({
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
   };
 
-  // ── Market hours check — re-evaluates every 60 s ────────────────────
-  useEffect(() => {
-    setMarketOpen(isMarketOpen());
-    const iv = setInterval(() => setMarketOpen(isMarketOpen()), 60_000);
-    return () => clearInterval(iv);
-  }, []);
-
-  // ── on mount: restore engine state + check token ─────────────────────
+  // ── on mount: restore engine state from API (LOADING → actual state) ───
   useEffect(() => {
     const init = async () => {
       try {
@@ -75,13 +54,18 @@ const StartupOrchestrator = ({
             return;
           }
         }
+        // Engine not running — check auth before settling on IDLE
         if (aRes.ok) {
           const a = await aRes.json();
           if (!a.valid) {
             setStatus({ state: 'AUTHENTICATING', message: 'Fyers Login Required', details: 'Token expired — click Login to reconnect' });
+            return;
           }
         }
-      } catch (_) { /* backend not up yet — stay IDLE */ }
+        setStatus({ state: 'IDLE', message: 'Stopped' });
+      } catch (_) {
+        setStatus({ state: 'ERROR', message: 'Backend Offline', details: 'Start backend then refresh' });
+      }
     };
     init();
     return stopPoll;
@@ -211,7 +195,7 @@ const StartupOrchestrator = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ index: selectedIndex }),
       });
-      setStatus({ state: 'IDLE', message: 'Ready to Start' });
+      setStatus({ state: 'IDLE', message: 'Stopped' });
       if (onStatusChange) onStatusChange(false);
     } catch (_) {} finally {
       setIsProcessing(false);
@@ -243,6 +227,7 @@ const StartupOrchestrator = ({
   }, [status.state, selectedIndex, onStatusChange]);
 
   // ── Derived ──────────────────────────────────────────────────────────
+  const isLoading  = status.state === 'LOADING';
   const isAuth     = status.state === 'AUTHENTICATING';
   const isRunning  = status.state === 'WARMING_UP' || status.state === 'READY';
   const isStarting = status.state === 'STARTING';
@@ -258,7 +243,7 @@ const StartupOrchestrator = ({
     status.state === 'READY'      ? 'bg-green-500/20 text-green-400' :
     status.state === 'ERROR'      ? 'bg-red-500/20 text-red-400' :
     isAuth                        ? 'bg-orange-500/20 text-orange-400' :
-    ['WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
+    ['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
     'bg-gray-700 text-gray-400';
 
   return (
@@ -271,7 +256,7 @@ const StartupOrchestrator = ({
             <div className={`p-3 rounded-xl ${iconCls}`}>
               {status.state === 'READY'   && <CheckCircle2 size={24} />}
               {status.state === 'ERROR'   && <AlertCircle size={24} />}
-              {['WARMING_UP', 'STARTING'].includes(status.state) && <Loader2 size={24} className="animate-spin" />}
+              {['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) && <Loader2 size={24} className="animate-spin" />}
               {isAuth                     && <ShieldCheck size={24} />}
               {status.state === 'IDLE'    && <Play size={24} />}
             </div>
@@ -283,7 +268,7 @@ const StartupOrchestrator = ({
 
           <div className="flex gap-2">
             {status.state === 'ERROR' && (
-              <button onClick={() => setStatus({ state: 'IDLE', message: 'Ready to Start' })}
+              <button onClick={() => setStatus({ state: 'IDLE', message: 'Stopped' })}
                 className="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded-xl text-sm font-bold transition-all">
                 Reset
               </button>
@@ -298,10 +283,14 @@ const StartupOrchestrator = ({
             ) : isAuth ? null : (
               <button
                 onClick={startEngine}
-                disabled={isProcessing || isStarting || !marketOpen}
-                title={!marketOpen ? 'Market closed — opens Monday 09:15' : undefined}
+                disabled={isProcessing || isStarting || isLoading}
+                title={
+                  isStarting || isProcessing ? 'Engine starting...' :
+                  isLoading ? undefined :
+                  'Engine can be started before market open'
+                }
                 className={`px-6 py-2.5 rounded-xl font-bold shadow-lg transition-all flex items-center gap-2 ${
-                  isProcessing || isStarting || !marketOpen
+                  isProcessing || isStarting || isLoading
                     ? 'bg-gray-700 text-gray-500 cursor-not-allowed opacity-50'
                     : 'bg-blue-600 hover:bg-blue-500 text-white shadow-blue-900/20'
                 }`}>
@@ -333,7 +322,7 @@ const StartupOrchestrator = ({
                     ? <><Loader2 size={15} className="animate-spin" /> Waiting for Fyers login…</>
                     : <><ExternalLink size={15} /> Login with Fyers</>}
                 </button>
-                <button onClick={() => setStatus({ state: 'IDLE', message: 'Ready to Start' })}
+                <button onClick={() => setStatus({ state: 'IDLE', message: 'Stopped' })}
                   className="px-4 py-2.5 bg-gray-700 hover:bg-gray-600 text-white text-sm font-bold rounded-xl transition-colors">
                   Cancel
                 </button>

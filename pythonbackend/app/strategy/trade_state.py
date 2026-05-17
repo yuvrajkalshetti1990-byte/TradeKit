@@ -200,6 +200,7 @@ def get_state_summary(state: StrategyState) -> dict[str, Any]:
         "regime": state.regime.value,
         "directionalState": state.directional_state.value,
         "engineRunning": state.engine_running,
+        "lastDataReceivedAt": state.last_data_received_at.isoformat() if state.last_data_received_at else None,
         "timeframe": state.timeframe_minutes,
         "dayOpen": state.day_open,
         "activeTrades": len([t for t in state.active_trades if t.is_active]),

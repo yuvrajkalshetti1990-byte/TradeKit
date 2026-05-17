@@ -43,7 +43,6 @@ const Navbar: React.FC<NavbarProps> = ({
   const [connected, setConnected] = useState(false);
   const [broker, setBroker] = useState<string | null>(null);
   const [tradingMode, setTradingMode] = useState<'paper' | 'live'>('paper');
-  const [lastUpdated, setLastUpdated] = useState<string>('');
 
   const isMarketOpen = (): boolean => {
     const now = new Date();
@@ -84,7 +83,6 @@ const Navbar: React.FC<NavbarProps> = ({
           if (snap.status === 'success' && snap.data?.niftySpot != null) {
             setNiftyPrice(snap.data.niftySpot);
             setNiftyChange(snap.data.niftyChangePercent ?? null);
-            setLastUpdated(new Date().toLocaleTimeString('en-IN', { hour12: false }));
           } else {
             setNiftyPrice(null);
             setNiftyChange(null);
@@ -142,8 +140,6 @@ const Navbar: React.FC<NavbarProps> = ({
         {/* Center - Market Status */}
         <div className="hidden md:flex items-center space-x-3 text-xs bg-gray-900 text-gray-300 px-4 py-1.5 rounded-full">
           <span>{new Date().toLocaleDateString('en-GB')}</span>
-          <span className="text-gray-500">|</span>
-          <span>Last Updated: {lastUpdated || '--:--:--'}</span>
           <span className="text-gray-500">|</span>
           <div className="flex items-center space-x-1">
             <div className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
