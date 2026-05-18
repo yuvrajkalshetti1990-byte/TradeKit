@@ -342,7 +342,7 @@ _quotes_cache_expiry = 5 # seconds
 
 _ws_socket = None  # module-level reference; tracks our live FyersDataSocket
 
-def create_ws_socket(access_token: str, on_message, on_error):
+def create_ws_socket(access_token: str, on_message, on_error, litemode: bool = False):
     """
     Return a connected FyersDataSocket, creating a fresh one if necessary.
     Resets the SDK singleton before construction to prevent __init__ re-running
@@ -361,6 +361,7 @@ def create_ws_socket(access_token: str, on_message, on_error):
         log_path=str(DATA_DIR),
         reconnect=True,
         reconnect_retry=5,
+        litemode=litemode,
     )
     return _ws_socket
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-05-17 (Session 13)
+> Last updated: 2026-05-18 (Session 14)
 
 ---
 
@@ -52,6 +52,10 @@ cd pythonbackend && python -m parity.tv_parity_diff --tv tv_export.csv --failure
 
 # Restart parity test (375-bar round-trip)
 cd pythonbackend && python -m parity.test_restart_parity
+
+# Repair corrupted 09:15 forced-entry prices (broker snapshot bug — run with engine stopped)
+cd pythonbackend && python repair_entry_prices.py --dry-run   # preview only
+cd pythonbackend && python repair_entry_prices.py             # apply
 
 # Sync Fyers token to .env after daily login
 bash pythonbackend/sync_fyers_token.sh
@@ -196,6 +200,7 @@ tradingUi-main 2/
 │   │   └── models.py                       ← trade/state/snapshot persistence; save_market_data/load_market_data
 │   ├── docs/
 │   │   └── pinescript_row.pine             ← Pine baseline (1207 lines) — READ ONLY
+│   ├── repair_entry_prices.py              ← standalone SQLite repair for snapshot-corrupted 09:15 entries; archives originals to trades_entry_repair_archive
 │   └── data/
 │       ├── fyers-token.json                ← expires daily
 │       ├── strategy_config_nifty.json      ← S1-S5 strike prices
@@ -219,7 +224,7 @@ tradingUi-main 2/
 - `get_table_snapshot` is the ONLY data source for the strike table.
 - `connected` / `broker` must come from `/auth/status` — never from a broker-specific endpoint.
 - Loose audit scripts at `pythonbackend/` root (`audit_*.py`, `test_*.py`, `verify_*.py`) are not runtime — never import them from app code.
-- **FROZEN (Session 8 — do not modify without explicit user instruction):** execution guard logic (`entry_engine.py`), crash recovery logic (`strategy_runner.py` rehydration block), DB persistence logic (`db/models.py`, `db/database.py`).
+- **FROZEN (Session 8 — do not modify without explicit user instruction):** execution guard logic (`entry_engine.py`), DB persistence logic (`db/models.py`, `db/database.py`). **`strategy_runner.py` rehydration block** — position rehydration (lSig, banked, active_trades) is frozen; P&L seeding block was intentionally restructured in Sessions 13–14 and is NOT frozen.
 - **No frontend market-hours gate.** `StartupOrchestrator` Start Engine button is enabled whenever `!isProcessing && !isStarting && !isLoading`. Do not re-add `!marketOpen` — early startup at 07:00 IST for warmup is intentional. Backend `POST /api/v1/strategy/start` has no market-hours check either.
 - **One timestamp source.** `lastDataReceivedAt` (from `/strategy/status`) is the sole data-activity timestamp displayed in the UI ("Last Data: HH:MM:SS"). Never substitute a wall-clock `new Date()` call as a proxy for real data arrival.
 - **HALTED vs STOPPED badge.** `invariant_breach: true` → `● HALTED` (red badge). `engineRunning: false && invariant_breach: false` → `■ STOPPED` (gray badge). Never show `● HALTED` for an intentional user-initiated stop.
@@ -241,6 +246,8 @@ tradingUi-main 2/
 - **Tick layer — candle/tick authority split** (Session 12): `_tick_loop` starts after warmup (`is_ready_for_market=True`) via `asyncio.create_task`. It is cancelled in `stop()` before the main task. `_tick_update()` fetches CE+PE LTP via `fetch_quotes(symbols, use_cache=False)` — the `use_cache=False` is mandatory; the default 5s cache would reduce a 1Hz loop to effectively 0.2Hz. `tick_high / tick_low` on `StrikeState` are `float | None` (not `float`): `None` means "no valid quote received yet this bar". They are reset to `None` in both `daily_reset()` and `_update_strike_data()` (on each new candle). The exit engine receives `strike.tick_high or tick_price` / `strike.tick_low or tick_price` — the `or tick_price` fallback is unreachable in practice (options always have positive prices) but keeps the type checker clean. Forced entry (ignore_logic exact-time path) is also tick-authority: `can_enter_short()` / `can_enter_long()` are called from `_tick_update()` with `sell_cond=False` and `ignore_logic=True`; when `reason == "short_entry_ignore_logic"` / `"long_entry_ignore_logic"`, `forced_entry_used=True` is set before `_execute_entry()`. Log events: `TICK_WAITING_FOR_FIRST_QUOTE | strike=S?` (fires each second while no quote yet this bar), `TICK_FIRST_QUOTE_RECEIVED | strike=S? | ltp=...` (fires exactly once per bar per strike on first valid LTP), `TICK_EXIT_SHORT/LONG`, `TICK_FORCED_SHORT/LONG`.
 - **save_operational_event() pre-existing bug** (unresolved): `strategy_runner.py` calls `save_operational_event()` with invalid kwargs `severity` and `metadata`. Non-blocking at runtime. Do not attempt to fix without explicit user instruction — the function signature is in a frozen file.
 - **`/api/v1/strategy/status` fields** (Session 13): `lastDataReceivedAt` (ISO string or `null`) — set exclusively in `_process_bar()`, once per 3-min candle; exposed via `get_state_summary()` in `trade_state.py`. `invariant_breach` (bool) — distinguishes unexpected halt from intentional stop; sourced via `getattr(runner, "invariant_breach", False)` in `runner.get_status()`. Both fields are present as `null`/`false` in the hardcoded "no runner" early-return in `strategy_routes.py`.
+- **`_sync_strike_state_from_db()` startup behavior** (Session 14 fix): P&L seeding (`state.daily.realized_pnl`, `state.account.realized_pnl`) now runs on **both** `CLEAN_START` and `CRASH_RECOVERY` — it is at the top of the `try` block before the CLEAN_START guard. The CLEAN_START guard only skips position rehydration (lSig, banked, active_trades restore). Prior behavior: P&L seeding was inside the CRASH_RECOVERY-only path, causing `DAY P&L = ₹0` after every clean stop+restart. Log: `REHYDRATION PNL SEEDED: realized=N | shorts=N | longs=N` fires on every startup; `CLEAN_START: position rehydration skipped.` fires on non-crash restarts.
+- **Broker snapshot corruption guard** (Session 13): Fyers WS initial subscription snapshot stamps `last_traded_time=09:15` (current session) but serves previous-session LTP. Fixed in `_tick_update()` via `vol_traded_today > 0` condition (`_vol_cache` dict keyed by symbol). `vol_traded_today` is index 1 in full-data WS message `data_val`; stays 0 on subscription snapshot, >0 on first real market trade. Repair script: `pythonbackend/repair_entry_prices.py`. Archive table: `trades_entry_repair_archive`.
 - **Off-grid candle sanitization** (Session 10): Fyers returns sub-3-min bars during live session for recently-formed candles; post-session it consolidates to proper 3-min bars. These sub-3-min bars were entering DB and distorting indicators (observed: 175 bars/session vs expected 125). Two-point fix: **Fix A** (`data_engine.fetch_strike_candles()` lines 144–152) rejects off-grid CE/PE before `save_candle_snapshot` — prevents future contamination. **Fix B** (`strategy_runner._backfill_strikes()` lines 859–869) filters `buf` and mutates `candle_set.straddle_candles` before `bootstrap_from_series` and the replay loop — repairs existing contaminated DB rows at bootstrap time without migration. Grid rule: `_is_on_grid(ts_str, tf)` anchors at 09:15 IST, checks `(ist_min_from_open) % tf == 0`. Log events: `OFFGRID_CANDLE_REJECTED` (Fix A, live-session only), `OFFGRID_REPLAY_FILTER strike=S? before_count=175 after_count=125 removed_count=50` (Fix B, fires on every engine restart until DB rows are replaced by clean live data). Impact of contamination: RSI ±3.6, ADX ±5.3, CHOP ±17.8 relative to correct 125-bar state.
 
 ---

@@ -101,6 +101,8 @@ class StrategyRunner:
         # WebSocket transport
         self._ws = None                              # FyersDataSocket instance
         self._ltp_cache: dict[str, float] = {}      # sym → latest LTP from WS
+        self._ltt_cache: dict[str, int] = {}         # sym → last_traded_time (epoch seconds) from WS full-data mode
+        self._vol_cache: dict[str, int] = {}         # sym → vol_traded_today from WS full-data mode; >0 proves a real market trade
         self._tick_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=100)  # WS → asyncio bridge; bounded so latest tick wins
         self._dropped_tick_count: int = 0
         self._time_exit_latencies: list[float] = []
@@ -582,6 +584,21 @@ class StrategyRunner:
                 )
                 strike.ll = new_ll
                 strike.sl_safe = new_sl_safe
+                _tsl_active = (
+                    self.config.short.trailing_sl.enabled
+                    and new_ll is not None
+                    and strike.ep is not None
+                    and (strike.ep - new_ll) >= self.config.short.trailing_sl.activation_points
+                )
+                strike.trailing_sl_active = _tsl_active
+                for _trade in self.state.active_trades:
+                    if _trade.is_active and _trade.strike_label == label and _trade.is_short:
+                        if new_ll is not None:
+                            _trade.lowest_low = new_ll
+                        _trade.sl_safe = new_sl_safe
+                        _trade.trailing_sl_active = _tsl_active
+                        if _tsl_active and new_ll is not None:
+                            _trade.trailing_sl_level = new_ll
 
                 if exit_result.should_exit:
                     await self._execute_exit(label, exit_result, TradeSource.LIVE, current_time)
@@ -660,6 +677,18 @@ class StrategyRunner:
                     panic_long=signal.panic_long,
                 )
                 strike.hh = new_hh
+                _tsl_long_active = (
+                    self.config.long.trailing_sl.enabled
+                    and new_hh is not None
+                    and strike.epLong is not None
+                    and (new_hh - strike.epLong) >= self.config.long.trailing_sl.activation_points
+                )
+                strike.trailing_sl_active = _tsl_long_active
+                for _trade in self.state.active_trades:
+                    if _trade.is_active and _trade.strike_label == label and _trade.is_long:
+                        if new_hh is not None:
+                            _trade.highest_high = new_hh
+                        _trade.trailing_sl_active = _tsl_long_active
 
                 if exit_result.should_exit:
                     await self._execute_exit(label, exit_result, TradeSource.LIVE, current_time)
@@ -866,9 +895,11 @@ class StrategyRunner:
             ltp = msg.get("ltp")
             if sym and ltp is not None:
                 try:
+                    ltt = int(msg.get("last_traded_time") or 0)
+                    vol = int(msg.get("vol_traded_today") or 0)
                     loop.call_soon_threadsafe(
                         self._safe_enqueue,
-                        {"symbol": sym, "ltp": float(ltp)},
+                        {"symbol": sym, "ltp": float(ltp), "ltt": ltt, "vol": vol},
                     )
                 except Exception:
                     pass  # loop may be closing; silently discard
@@ -910,7 +941,7 @@ class StrategyRunner:
             )
 
         try:
-            self._ws = create_ws_socket(_access_token, _on_ws_message, _on_ws_error)
+            self._ws = create_ws_socket(_access_token, _on_ws_message, _on_ws_error, litemode=False)
             self._ws.connect()
             self._ws.subscribe(symbols, data_type="SymbolUpdate")
             logger.info(f"WS_STARTED | symbols={len(symbols)}")
@@ -975,6 +1006,8 @@ class StrategyRunner:
                 try:
                     tick = await asyncio.wait_for(self._tick_queue.get(), timeout=1.0)
                     self._ltp_cache[tick["symbol"]] = tick["ltp"]
+                    self._ltt_cache[tick["symbol"]] = tick.get("ltt", 0)
+                    self._vol_cache[tick["symbol"]] = tick.get("vol", 0)
                     got_tick = True
                 except asyncio.TimeoutError:
                     pass  # no tick in 1s — existing cache used for clock-driven checks
@@ -986,6 +1019,8 @@ class StrategyRunner:
                         try:
                             msg = self._tick_queue.get_nowait()
                             self._ltp_cache[msg["symbol"]] = msg["ltp"]
+                            self._ltt_cache[msg["symbol"]] = msg.get("ltt", 0)
+                            self._vol_cache[msg["symbol"]] = msg.get("vol", 0)
                             coalesced += 1
                         except asyncio.QueueEmpty:
                             break
@@ -1052,6 +1087,10 @@ class StrategyRunner:
         session_active = is_in_session(now)
         short_start_ok = can_short_start(now, self.config.short.start_time)
         long_start_ok = can_long_start(now, self.config.long.start_time)
+        # Session-open epoch: 09:15:00 IST today — used to validate that WS ticks
+        # are from the current session, not the WS subscription snapshot (which carries
+        # yesterday's LTP for options that haven't yet traded in today's session).
+        session_open_ts = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
 
         # --- 3. Per-strike: update LTP and tick-authority controls ---
         for label in STRIKE_ORDER:
@@ -1071,10 +1110,41 @@ class StrategyRunner:
 
             tick_price = ce_ltp + pe_ltp
 
+            # Mark per-leg session validity: a leg must satisfy BOTH:
+            #   (a) last_traded_time >= 09:15 IST today (existing Bug #1 guard)
+            #   (b) vol_traded_today > 0 (Bug #2 guard)
+            # Rationale for (b): Fyers initial subscription snapshot stamps
+            # last_traded_time = 09:15:00 while still serving previous-session LTP.
+            # vol_traded_today stays 0 on that snapshot because no market trade has
+            # occurred yet, so it is the only reliable proof that a real tick arrived.
+            ce_ltt = self._ltt_cache.get(ce_sym, 0)
+            pe_ltt = self._ltt_cache.get(pe_sym, 0)
+            ce_vol = self._vol_cache.get(ce_sym, 0)
+            pe_vol = self._vol_cache.get(pe_sym, 0)
+            if ce_ltt > 0 and ce_ltt >= session_open_ts and ce_vol > 0:
+                if not strike.ce_session_tick_valid:
+                    logger.info(
+                        f"CE_SESSION_TICK_VALID | strike={label.value} "
+                        f"| ltt={ce_ltt} | vol={ce_vol}"
+                    )
+                strike.ce_session_tick_valid = True
+            if pe_ltt > 0 and pe_ltt >= session_open_ts and pe_vol > 0:
+                if not strike.pe_session_tick_valid:
+                    logger.info(
+                        f"PE_SESSION_TICK_VALID | strike={label.value} "
+                        f"| ltt={pe_ltt} | vol={pe_vol}"
+                    )
+                strike.pe_session_tick_valid = True
+
             # Update LTP (tick authority)
             strike.ce_close = ce_ltp
             strike.pe_close = pe_ltp
             strike.close = tick_price
+
+            # Sync current_price for active trades on this strike so MTM P&L is live at tick frequency
+            for _trade in self.state.active_trades:
+                if _trade.is_active and _trade.strike_label == label:
+                    _trade.current_price = strike.close
 
             # Update intra-bar running high/low (None = no valid quote yet this bar)
             was_first_quote = strike.tick_high is None
@@ -1115,6 +1185,21 @@ class StrategyRunner:
                 )
                 strike.ll = new_ll
                 strike.sl_safe = new_sl_safe
+                _tsl_active = (
+                    self.config.short.trailing_sl.enabled
+                    and new_ll is not None
+                    and strike.ep is not None
+                    and (strike.ep - new_ll) >= self.config.short.trailing_sl.activation_points
+                )
+                strike.trailing_sl_active = _tsl_active
+                for _trade in self.state.active_trades:
+                    if _trade.is_active and _trade.strike_label == label and _trade.is_short:
+                        if new_ll is not None:
+                            _trade.lowest_low = new_ll
+                        _trade.sl_safe = new_sl_safe
+                        _trade.trailing_sl_active = _tsl_active
+                        if _tsl_active and new_ll is not None:
+                            _trade.trailing_sl_level = new_ll
                 if exit_result.should_exit:
                     if exit_result.reason == "TIME_EXIT":
                         target_exit_time = now.replace(
@@ -1162,6 +1247,18 @@ class StrategyRunner:
                     panic_long=False,  # signal-based, stays candle-only
                 )
                 strike.hh = new_hh
+                _tsl_long_active = (
+                    self.config.long.trailing_sl.enabled
+                    and new_hh is not None
+                    and strike.epLong is not None
+                    and (new_hh - strike.epLong) >= self.config.long.trailing_sl.activation_points
+                )
+                strike.trailing_sl_active = _tsl_long_active
+                for _trade in self.state.active_trades:
+                    if _trade.is_active and _trade.strike_label == label and _trade.is_long:
+                        if new_hh is not None:
+                            _trade.highest_high = new_hh
+                        _trade.trailing_sl_active = _tsl_long_active
                 if exit_result.should_exit:
                     if exit_result.reason == "TIME_EXIT":
                         target_exit_time = now.replace(
@@ -1186,6 +1283,19 @@ class StrategyRunner:
 
             # --- Tick Forced Entry (ignore_logic exact-time path) ---
             if strike.is_flat and not strike.forced_entry_used and session_active and is_trading_session(now):
+                # Session integrity guard: require both CE and PE to have received a tick
+                # from the current trading session before allowing any forced entry.
+                # Blocks entries that would use a WS subscription snapshot (yesterday's LTP)
+                # for a leg that hasn't yet traded today.
+                if not strike.ce_session_tick_valid or not strike.pe_session_tick_valid:
+                    logger.info(
+                        f"TICK_ENTRY_BLOCKED_STALE_LEG | strike={label.value} "
+                        f"| ce_valid={strike.ce_session_tick_valid} "
+                        f"| pe_valid={strike.pe_session_tick_valid} "
+                        f"| tick={tick_price:.2f} | time={now.strftime('%H:%M:%S')}"
+                    )
+                    continue
+
                 scope_ok_short = (
                     self.config.short.scope.is_in_scope(label.value)
                     if self.config.short.restrict_scope else True
@@ -1254,6 +1364,10 @@ class StrategyRunner:
                         f"TICK_FORCED_LONG | strike={label.value} | tick={tick_price:.2f} | time={now.isoformat()}"
                     )
                     await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar)
+
+        # Persist tick-updated floating P&L for all active trades to DB
+        date_str = now.strftime("%Y-%m-%d")
+        await update_floating_pnl(self.state, self._index_config.lot_size, date_str)
 
     async def _backfill_strikes(self) -> None:
         """
@@ -1970,36 +2084,49 @@ class StrategyRunner:
 
     async def _sync_strike_state_from_db(self) -> None:
         """
-        Rehydrate memory state from the database. Only runs on CRASH_RECOVERY.
-        This ensures strike.has_short / strike.has_long always match DB truth,
-        preventing duplicate entries after a restart.
+        Seeds daily/account P&L from today's closed DB trades on every startup.
+        On CRASH_RECOVERY also restores active positions (lSig, banked, etc.) to
+        ensure strike.has_short / strike.has_long match DB truth.
         """
-        if getattr(self, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
-            logger.info("CLEAN_START: Skipping trade rehydration.")
-            return
-
         try:
             from db.models import load_active_trades, load_trade_history
             from zoneinfo import ZoneInfo
             from datetime import datetime
-            
+
             IST = ZoneInfo("Asia/Kolkata")
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
-            
+
             logger.info(f"SYNCHRONIZING StrikeState from DB for {self.index_name} on {today_str}...")
+
+            # Always: load today's trades and seed daily/account P&L (CLEAN_START + CRASH_RECOVERY).
+            # _process_bar never back-fills historical realized P&L, so this is the only opportunity.
+            all_db_trades = await load_trade_history(limit=500)
+            today_trades = [
+                t for t in all_db_trades
+                if t["index_name"] == self.index_name
+                and str(t["entry_time"]).startswith(today_str)
+                and t["source"] == "LIVE"
+            ]
+            closed_today = [t for t in today_trades if t["status"] == "CLOSED"]
+            total_realized = sum(t.get("realized_pnl") or 0.0 for t in closed_today)
+            self.state.daily.realized_pnl = total_realized
+            self.state.account.realized_pnl = total_realized
+            self.state.daily.date = today_str
+            self.state.daily.short_trades = sum(1 for t in today_trades if t.get("direction") == "SHORT")
+            self.state.daily.long_trades = sum(1 for t in today_trades if t.get("direction") != "SHORT")
+            logger.info(
+                f"REHYDRATION PNL SEEDED: realized={total_realized:.2f} | "
+                f"shorts={self.state.daily.short_trades} | longs={self.state.daily.long_trades}"
+            )
+
+            # CLEAN_START: skip position rehydration — no active positions to restore
+            if getattr(self, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
+                logger.info("CLEAN_START: position rehydration skipped.")
+                return
 
             # 1. Load active trades for rehydration (Strict current-date filtering)
             active_trades = await load_active_trades(self.config.index.value, today_str)
             self.state.active_trades = active_trades
-            
-            # 2. Load today's trade history to reconstruct banked P&L and counters
-            all_db_trades = await load_trade_history(limit=500)
-            today_trades = [
-                t for t in all_db_trades 
-                if t["index_name"] == self.index_name 
-                and str(t["entry_time"]).startswith(today_str)
-                and t["source"] == "LIVE"
-            ]
             
             # Map active trades by strike for easy lookup
             db_active_by_strike: dict[StrikeLabel, list[TradeState]] = {}

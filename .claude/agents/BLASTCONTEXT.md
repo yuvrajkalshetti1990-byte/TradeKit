@@ -129,3 +129,44 @@ Never say:
 "operationally certified"
 
 unless evidence exists.
+
+SYSTEM OWNERSHIP CHAINS
+
+* Database (`trades` table):
+  Source of truth for execution history, realized P&L, and trade recovery.
+
+* Memory (`StrategyState`):
+  Source of truth for runtime decisions and API/UI rendering.
+
+* Ownership chain:
+
+  Tick
+  ↓
+  strike.close
+  ↓
+  trade.entry_price
+  ↓
+  DB
+  ↓
+  API
+  ↓
+  UI
+
+RECOVERY RULES
+
+* `_sync_strike_state_from_db` is the critical recovery path.
+
+* Engine restart must restore:
+
+  1. Active trade ownership/state
+  2. Daily/account realized P&L
+  3. Trade lifecycle state (TSL, SL-safe, high/low tracking)
+  4. Indicator state required for deterministic continuation
+
+ENTRY INTEGRITY RULES
+
+* Broker subscription snapshots may contain stale prices despite current-session timestamps.
+
+* Session timestamp alone does not prove live price validity.
+
+* Forced entries must execute only from validated same-session market prices.

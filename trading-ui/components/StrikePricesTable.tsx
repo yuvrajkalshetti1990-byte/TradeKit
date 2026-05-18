@@ -431,6 +431,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
             renderTs: new Date().toISOString(),
           });
           setEngineRunning(true);
+          setIsLastSession(false);
           setIsWarmingUp(data.data.isWarmingUp ?? false);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({

@@ -273,6 +273,7 @@ async def get_trades(
             "signalType": row.get("signal_type", "TREND"),
             "entryPrice": round(row["entry_price"] or 0, 2),
             "currentPrice": round(row["current_price"] or 0, 2),
+            "exitPrice": round(row["exit_price"], 2) if row["exit_price"] is not None else None,
             "lots": row["lots"],
             "floatingPnl": round(row["floating_pnl"] or 0, 2),
             "realizedPnl": round(row["realized_pnl"] or 0, 2),

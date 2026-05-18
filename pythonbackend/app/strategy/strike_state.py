@@ -57,6 +57,7 @@ class StrikeState:
     ll: float | None = None       # lowest low (TSL tracking for short)
     hh: float | None = None       # highest high (TSL tracking for long)
     sl_safe: bool = False         # smart SL disable flag
+    trailing_sl_active: bool = False  # TSL trigger crossed; used for crash-recovery restoration
     is_long: bool = False         # direction flag for P&L calc
     # Prevents repeated forced entries when ignore_logic=True; set True after first forced entry, reset daily.
     forced_entry_used: bool = False
@@ -84,6 +85,12 @@ class StrikeState:
     # tick_low tracks running intra-bar low (used for Fixed SL, Smart SL Disable, TSL on short).
     tick_high: float | None = None
     tick_low: float | None = None
+
+    # Per-leg session validity: True once the leg has received a WS tick whose
+    # last_traded_time >= 09:15 IST today. Prevents forced entry on WS subscription
+    # snapshots that carry yesterday's LTP for options not yet traded in the new session.
+    ce_session_tick_valid: bool = False
+    pe_session_tick_valid: bool = False
 
     # Day open values
     day_open: float | None = None
@@ -176,6 +183,7 @@ class StrikeState:
         self.hh = None
         self.ll = None
         self.sl_safe = False
+        self.trailing_sl_active = False
         self.is_long = False
         self.forced_entry_used = False
         self.trig = "—"
@@ -190,6 +198,8 @@ class StrikeState:
         self.prev_indicators = None
         self.tick_high = None
         self.tick_low = None
+        self.ce_session_tick_valid = False
+        self.pe_session_tick_valid = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for API responses."""

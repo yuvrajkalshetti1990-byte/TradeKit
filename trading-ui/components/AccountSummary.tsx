@@ -14,6 +14,23 @@ interface Account {
   isActive: boolean;
 }
 
+const TRIG_LABELS: Record<string, string> = {
+  LIVE: 'Running',
+  STRUCTURE_BREAK: 'Trend Broken',
+  SIGNAL_EXIT: 'Signal Reversal',
+  FIXED_SL: 'Stop Loss Hit',
+  FIXED_TARGET: 'Target Hit',
+  TRAILING_SL: 'Trailing Stop Hit',
+  TIME_EXIT: 'Time Exit',
+  MANUAL_EXIT: 'Manual Exit',
+  KILL_SWITCH: 'Emergency Exit',
+};
+
+function formatTrig(raw: string | null | undefined): string {
+  if (!raw) return '-';
+  return TRIG_LABELS[raw] ?? raw;
+}
+
 const AccountSummary = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [mtmTrailing1, setMtmTrailing1] = useState('50');
@@ -133,15 +150,22 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
       if (tradesData.status === 'success') {
         const mapped = (tradesData.data.trades || []).map((t: any) => {
           const pnl = t.active ? (t.floatingPnl || 0) : (t.realizedPnl || 0);
+          const ptsVal = t.active
+            ? (t.direction === 'SHORT'
+                ? (Number(t.entryPrice) - Number(t.currentPrice))
+                : (Number(t.currentPrice) - Number(t.entryPrice)))
+            : (t.direction === 'SHORT'
+                ? (Number(t.entryPrice) - Number(t.exitPrice))
+                : (Number(t.exitPrice) - Number(t.entryPrice)));
           return {
             strike: `${t.strikeLabel || t.strikePrice || '-'} ${t.direction || ''}`.trim(),
-            entry: t.entryTime ? t.entryTime.split('T')[1]?.substring(0, 5) : '-',
-            exit: t.exitTime ? t.exitTime.split('T')[1]?.substring(0, 5) : (t.active ? 'OPEN' : '-'),
+            entry: t.entryTime ? t.entryTime.split('T')[1]?.substring(0, 8) : '-',
+            exit: t.exitTime ? t.exitTime.split('T')[1]?.substring(0, 8) : (t.active ? 'OPEN' : '-'),
             lots: String(t.lots || 1),
             price: t.entryPrice != null ? Number(t.entryPrice).toFixed(2) : '0.00',
-            pts: pnl > 0 ? `+${pnl.toFixed(1)}` : pnl.toFixed(1),
+            pts: ptsVal >= 0 ? `+${ptsVal.toFixed(1)}` : ptsVal.toFixed(1),
             pnl: pnl > 0 ? `+${Math.round(pnl)}` : String(Math.round(pnl)),
-            trigger: t.exitReason || (t.active ? 'LIVE' : '-'),
+            trigger: formatTrig(t.exitReason || (t.active ? 'LIVE' : undefined)),
             s: t.direction === 'SHORT' ? '1' : '0',
             b: t.direction === 'LONG' ? '1' : '0',
             slTrgt: `${t.slSafe ? 'SL✓' : '-'}/${t.trailingSLLevel > 0 ? Number(t.trailingSLLevel).toFixed(0) : '-'}`,
