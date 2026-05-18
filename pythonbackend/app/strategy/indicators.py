@@ -236,16 +236,37 @@ def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_
         chop_buffer=chop_seed,
     )
     state.st_val = state.st_lower if state.st_dir == 1 else state.st_upper
-    
+
     # EMA seed (SMA)
     ema_val = sum(closes[:length]) / length
     state.ema_val = ema_val
-    
+
+    # Compute initial ROC from seeded roc_buffer.
+    # Mirrors update_indicators_incremental() lines exactly — buffer already has ROC_LENGTH+1 closes.
+    roc: float | None = None
+    if len(roc_seed) >= ROC_LENGTH + 1:
+        old_c = roc_seed[0]
+        if old_c != 0 and math.isfinite(old_c):
+            roc = ((roc_seed[-1] - old_c) / old_c) * 100
+
+    # Compute initial CHOP from seeded chop_buffer.
+    # Mirrors update_indicators_incremental() lines exactly — buffer already has `length` tuples.
+    chop: float | None = None
+    if len(chop_seed) >= length:
+        tr_sum = sum(e[2] for e in chop_seed)
+        highest = max(e[0] for e in chop_seed)
+        lowest = min(e[1] for e in chop_seed)
+        price_range = highest - lowest
+        if tr_sum > 0 and price_range > 0:
+            chop = 100 * (math.log10(tr_sum / price_range) / math.log10(length))
+
     return IndicatorSnapshot(
         rsi=100 - (100 / (1 + (gain_rma/loss_rma))) if loss_rma > 0 else 100,
+        roc=roc,
         plus_di=plus_di,
         minus_di=minus_di,
         adx=dx,
+        chop=chop,
         ema=ema_val,
         recursive_state=state
     )
