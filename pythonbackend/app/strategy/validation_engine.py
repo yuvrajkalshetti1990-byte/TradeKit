@@ -92,7 +92,7 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
         else:
             df['pnl'] = pd.to_numeric(df['realized_pnl'], errors='coerce').fillna(0)
             
-        df['entry_dt'] = pd.to_datetime(df['entry_time'])
+        df['entry_dt'] = pd.to_datetime(df['entry_time'], format='ISO8601')
         
         wins = df[df['pnl'] > 0]
         losses = df[df['pnl'] < 0]
