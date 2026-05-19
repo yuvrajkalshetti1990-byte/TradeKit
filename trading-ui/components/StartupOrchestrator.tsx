@@ -263,12 +263,6 @@ const StartupOrchestrator = ({
             <div>
               <div className="text-lg font-bold text-white tracking-tight">{status.message}</div>
               {status.details && <div className="text-xs text-gray-400 uppercase tracking-widest mt-0.5">{status.details}</div>}
-              <div className="mt-1">
-                <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-widest uppercase rounded bg-amber-500/15 text-amber-400 border border-amber-500/20">
-                  PAPER
-                </span>
-                <span className="ml-1.5 text-[10px] text-gray-500 uppercase tracking-widest">· Live Data</span>
-              </div>
             </div>
           </div>
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-05-19 (Session 15)
+> Last updated: 2026-05-18 (Session 14)
 
 ---
 
@@ -189,7 +189,7 @@ tradingUi-main 2/
 │   │       ├── regime_engine.py            ← 10-state regime classifier
 │   │       ├── signal_engine.py            ← procSignal() parity
 │   │       ├── strike_state.py             ← S1..S5 per-strike state; tick_high/tick_low (float|None) track intra-bar running H/L
-│   │       └── data_engine.py              ← CE+PE fetch → synthetic straddle; _is_on_grid() + _reject_off_grid() for candle sanitization (Session 10); Pine-equivalent OHLC formula in align_and_build_straddle() (Session 15)
+│   │       └── data_engine.py              ← CE+PE fetch → synthetic straddle; _is_on_grid() + _reject_off_grid() for candle sanitization (Session 10)
 │   ├── parity/
 │   │   ├── reference_pine.py               ← AUTHORITATIVE Pine ground truth (pure math, DO NOT modify to fit engine)
 │   │   ├── tv_parity_diff.py               ← TradingView export vs Python engine (authoritative external diff)
@@ -248,8 +248,6 @@ tradingUi-main 2/
 - **`/api/v1/strategy/status` fields** (Session 13): `lastDataReceivedAt` (ISO string or `null`) — set exclusively in `_process_bar()`, once per 3-min candle; exposed via `get_state_summary()` in `trade_state.py`. `invariant_breach` (bool) — distinguishes unexpected halt from intentional stop; sourced via `getattr(runner, "invariant_breach", False)` in `runner.get_status()`. Both fields are present as `null`/`false` in the hardcoded "no runner" early-return in `strategy_routes.py`.
 - **`_sync_strike_state_from_db()` startup behavior** (Session 14 fix): P&L seeding (`state.daily.realized_pnl`, `state.account.realized_pnl`) now runs on **both** `CLEAN_START` and `CRASH_RECOVERY` — it is at the top of the `try` block before the CLEAN_START guard. The CLEAN_START guard only skips position rehydration (lSig, banked, active_trades restore). Prior behavior: P&L seeding was inside the CRASH_RECOVERY-only path, causing `DAY P&L = ₹0` after every clean stop+restart. Log: `REHYDRATION PNL SEEDED: realized=N | shorts=N | longs=N` fires on every startup; `CLEAN_START: position rehydration skipped.` fires on non-crash restarts.
 - **Broker snapshot corruption guard** (Session 13): Fyers WS initial subscription snapshot stamps `last_traded_time=09:15` (current session) but serves previous-session LTP. Fixed in `_tick_update()` via `vol_traded_today > 0` condition (`_vol_cache` dict keyed by symbol). `vol_traded_today` is index 1 in full-data WS message `data_val`; stays 0 on subscription snapshot, >0 on first real market trade. Repair script: `pythonbackend/repair_entry_prices.py`. Archive table: `trades_entry_repair_archive`.
-- **Synthetic straddle OHLC formula** (Session 15 fix): `align_and_build_straddle()` in `data_engine.py` uses 4-candidate Pine-equivalent formula: `str_high = max(str_open, str_close, ce_high+pe_low, ce_low+pe_high)`. The two cross-leg sums capture the intra-bar extremes: when underlying rises, CE hits high while PE hits low, and vice versa. Do NOT simplify to `max(open, close)` — that collapses intra-bar range and breaks TR, DMI/ADX, ATR, SuperTrend, and CHOP. Indicators that use only `close` (RSI, EMA, ROC, VWMA) are unaffected by H/L.
-- **EMA seed window + ownership chain** (Session 15 fix): `seed_recursive_state()` in `indicators.py` seeds EMA SMA from `closes[-ema_length:]` (most recent `ema_length=20` bars). RSI/DMI/ADX/CHOP seed from the oldest `INDICATOR_LENGTH=14` bars — do NOT merge these windows. The `ema_length` parameter must flow end-to-end: `config.visuals.ema_period` → `bootstrap_from_series(ema_length=...)` → `seed_recursive_state(ema_length=...)`. All three call sites in `strategy_runner.py` are now wired: line 1441 (backfill), line 1906 (live warmup), line 2186 (crash recovery) — all pass `config.visuals.ema_period`. If any link breaks, EMA seed silently falls back to `EMA_LENGTH=20` — invisible when default EMA is 20, only surfaces with non-default config.
 - **Off-grid candle sanitization** (Session 10): Fyers returns sub-3-min bars during live session for recently-formed candles; post-session it consolidates to proper 3-min bars. These sub-3-min bars were entering DB and distorting indicators (observed: 175 bars/session vs expected 125). Two-point fix: **Fix A** (`data_engine.fetch_strike_candles()` lines 144–152) rejects off-grid CE/PE before `save_candle_snapshot` — prevents future contamination. **Fix B** (`strategy_runner._backfill_strikes()` lines 859–869) filters `buf` and mutates `candle_set.straddle_candles` before `bootstrap_from_series` and the replay loop — repairs existing contaminated DB rows at bootstrap time without migration. Grid rule: `_is_on_grid(ts_str, tf)` anchors at 09:15 IST, checks `(ist_min_from_open) % tf == 0`. Log events: `OFFGRID_CANDLE_REJECTED` (Fix A, live-session only), `OFFGRID_REPLAY_FILTER strike=S? before_count=175 after_count=125 removed_count=50` (Fix B, fires on every engine restart until DB rows are replaced by clean live data). Impact of contamination: RSI ±3.6, ADX ±5.3, CHOP ±17.8 relative to correct 125-bar state.
 
 ---

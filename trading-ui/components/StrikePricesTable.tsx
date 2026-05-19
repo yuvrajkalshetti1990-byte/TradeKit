@@ -299,9 +299,6 @@ interface Indicators {
   plusDI: number | null;
   minusDI: number | null;
   chop: number | null;
-  ema: number | null;
-  vwap: number | null;
-  vwma: number | null;
 }
 
 
@@ -313,9 +310,6 @@ const EMPTY_INDICATORS: Indicators = {
   plusDI: null,
   minusDI: null,
   chop: null,
-  ema: null,
-  vwap: null,
-  vwma: null,
 };
 
 
@@ -421,9 +415,6 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                 plusDI: s.indicators?.plusDI ?? null,
                 minusDI: s.indicators?.minusDI ?? null,
                 chop: s.indicators?.chop ?? null,
-                ema: s.indicators?.ema ?? null,
-                vwap: s.indicators?.vwap ?? null,
-                vwma: s.indicators?.vwma ?? null,
               },
             }));
             setEngineStrikes(mapped);
@@ -463,9 +454,6 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                 plusDI: s.indicators?.plusDI ?? null,
                 minusDI: s.indicators?.minusDI ?? null,
                 chop: s.indicators?.chop ?? null,
-                ema: s.indicators?.ema ?? null,
-                vwap: s.indicators?.vwap ?? null,
-                vwma: s.indicators?.vwma ?? null,
               },
             }));
             setEngineStrikes(mapped);
@@ -641,31 +629,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
             ) : null}
 
           </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5 xl:grid-cols-10">
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">LTP</div>
-              <div className="text-sm font-bold text-white">
-                {Number.isFinite(selectedStrikeRow?.ltp) ? selectedStrikeRow!.ltp.toFixed(2) : '--'}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">EMA</div>
-              <div className="text-sm font-bold text-purple-400">
-                {formatIndicatorValue(displayedIndicators.ema, 2)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">VWAP</div>
-              <div className="text-sm font-bold text-yellow-400">
-                {formatIndicatorValue(displayedIndicators.vwap, 2)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">VWMA</div>
-              <div className="text-sm font-bold text-sky-400">
-                {formatIndicatorValue(displayedIndicators.vwma, 2)}
-              </div>
-            </div>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
             <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
               <div className="text-[9px] font-semibold tracking-wide text-slate-500">ROC</div>
               <div className={`text-sm font-bold ${(displayedIndicators.roc ?? 0) < 0 ? 'text-red-400' : 'text-green-400'}`}>
@@ -703,6 +667,16 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               </div>
             </div>
           </div>
+          {selectedStrikeRow ? (
+            <div className="mt-2 grid grid-cols-1">
+              <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
+                <div className="text-[9px] font-semibold tracking-wide text-slate-500">COMB PREMIUM</div>
+                <div className="text-sm font-bold text-white">
+                  {Number.isFinite(selectedStrikeRow.ltp) ? selectedStrikeRow.ltp.toFixed(2) : '--'}
+                </div>
+              </div>
+            </div>
+          ) : null}
 
           {/* DEBUG: live data health strip */}
           <div className="mt-2 flex flex-wrap gap-x-4 gap-y-0.5 text-[9px] text-slate-500 font-mono border-t border-slate-800 pt-1">

@@ -72,7 +72,6 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
                 "message": "Engine not started",
                 "config": config.to_dict(),
                 "strikes": {},
-                "executionMode": "PAPER",
                 "account": {
                     "initialCapital": config.initial_capital,
                     "currentCapital": config.initial_capital,
@@ -561,13 +560,13 @@ async def get_table_snapshot(index: str = "NIFTY"):
             return {
                 "status":            "last_session",
                 "last_session_date": last_date,
-                "data":              {"strikes": rows, "niftySpot": _last_spot, "lastSpotDate": _last_spot_date, "executionMode": "PAPER"},
+                "data":              {"strikes": rows, "niftySpot": _last_spot, "lastSpotDate": _last_spot_date},
             }
         return {
             "status": "engine_down",
             "last_snapshot_ts": None,
             "shutdownReason": runner.state.shutdown_reason if runner else None,
-            "data": {"niftySpot": _last_spot, "lastSpotDate": _last_spot_date, "executionMode": "PAPER"},
+            "data": {"niftySpot": _last_spot, "lastSpotDate": _last_spot_date},
         }
 
     rows = []
@@ -674,7 +673,6 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "niftyChangePercent":   nifty_change_pct,
             "marketClosed":         not _market_open,
             "strikes":              rows,
-            "executionMode":        "PAPER",
         },
     }
 

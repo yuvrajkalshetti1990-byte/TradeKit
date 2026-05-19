@@ -1123,26 +1123,16 @@ class StrategyRunner:
             pe_vol = self._vol_cache.get(pe_sym, 0)
             if ce_ltt > 0 and ce_ltt >= session_open_ts and ce_vol > 0:
                 if not strike.ce_session_tick_valid:
-                    if ce_ltp > 0 and math.isfinite(ce_ltp):
-                        strike.ce_first_session_ltp = ce_ltp
-                        strike.ce_first_session_ltt = ce_ltt
-                        strike.ce_first_session_vol = ce_vol
-                        strike.ce_first_session_seen_at = now.isoformat()
                     logger.info(
                         f"CE_SESSION_TICK_VALID | strike={label.value} "
-                        f"| ltp={ce_ltp:.2f} | ltt={ce_ltt} | vol={ce_vol}"
+                        f"| ltt={ce_ltt} | vol={ce_vol}"
                     )
                 strike.ce_session_tick_valid = True
             if pe_ltt > 0 and pe_ltt >= session_open_ts and pe_vol > 0:
                 if not strike.pe_session_tick_valid:
-                    if pe_ltp > 0 and math.isfinite(pe_ltp):
-                        strike.pe_first_session_ltp = pe_ltp
-                        strike.pe_first_session_ltt = pe_ltt
-                        strike.pe_first_session_vol = pe_vol
-                        strike.pe_first_session_seen_at = now.isoformat()
                     logger.info(
                         f"PE_SESSION_TICK_VALID | strike={label.value} "
-                        f"| ltp={pe_ltp:.2f} | ltt={pe_ltt} | vol={pe_vol}"
+                        f"| ltt={pe_ltt} | vol={pe_vol}"
                     )
                 strike.pe_session_tick_valid = True
 
@@ -1335,23 +1325,10 @@ class StrategyRunner:
                 if reason_short == "short_entry_ignore_logic":
                     strike.forced_entry_used = True
                     dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
                     logger.info(
-                        f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        f"TICK_FORCED_SHORT | strike={label.value} | tick={tick_price:.2f} | time={now.isoformat()}"
                     )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar)
                     continue
 
                 # Long forced entry: reuses frozen can_enter_long()
@@ -1383,23 +1360,10 @@ class StrategyRunner:
                 if reason_long == "long_entry_ignore_logic":
                     strike.forced_entry_used = True
                     dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
                     logger.info(
-                        f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        f"TICK_FORCED_LONG | strike={label.value} | tick={tick_price:.2f} | time={now.isoformat()}"
                     )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar)
 
         # Persist tick-updated floating P&L for all active trades to DB
         date_str = now.strftime("%Y-%m-%d")
@@ -1474,11 +1438,7 @@ class StrategyRunner:
             
             # Use bootstrap to build the full recursive state up to the current moment
             from app.strategy.incremental_engine import bootstrap_from_series
-            strike.indicators = bootstrap_from_series(
-                buf,
-                ema_length=self.config.visuals.ema_period,
-                vwma_length=self.config.visuals.vwma_length,
-            )
+            strike.indicators = bootstrap_from_series(buf)
 
             # ── FORENSIC: bootstrap state snapshot ──────────────────────────────────
             if label.value == "S3":
@@ -1532,11 +1492,7 @@ class StrategyRunner:
             # Compute full indicator series for all strikes once
             full_indicators = {}
             for label, candle_set in strike_data.items():
-                full_indicators[label] = compute_all_indicators(
-                    candle_set.straddle_candles,
-                    ema_length=self.config.visuals.ema_period,
-                    vwma_length=self.config.visuals.vwma_length,
-                )
+                full_indicators[label] = compute_all_indicators(candle_set.straddle_candles)
 
             prev_date = None
             for bar_idx in range(num_bars):
@@ -1584,9 +1540,7 @@ class StrategyRunner:
                         strike.indicators = update_indicators_incremental(
                             prev=strike.indicators,
                             current_candle=candle,
-                            prev_candle=prev_candle,
-                            ema_length=self.config.visuals.ema_period,
-                            vwma_length=self.config.visuals.vwma_length,
+                            prev_candle=prev_candle
                         )
 
                     # ── FORENSIC: replay contamination trace (S3 only, key bars) ───
@@ -1939,25 +1893,19 @@ class StrategyRunner:
                 if not strike.indicators.recursive_state.rsi_avg_gain:
                     # Warmup / Seed
                     if len(self._strike_buffers[label]) >= INDICATOR_LENGTH + 1:
-                        strike.indicators = seed_recursive_state(
-                            self._strike_buffers[label],
-                            ema_length=self.config.visuals.ema_period,
-                            vwma_length=self.config.visuals.vwma_length,
-                        )
+                        strike.indicators = seed_recursive_state(self._strike_buffers[label])
                         strike.prev_indicators = strike.indicators
                         strike.prev2_indicators = strike.indicators
                 else:
                     # Save history BEFORE update
                     strike.prev2_indicators = strike.prev_indicators
                     strike.prev_indicators = strike.indicators
-
+                    
                     # Incremental update
                     strike.indicators = update_indicators_incremental(
                         prev=strike.indicators,
                         current_candle=new_candle,
-                        prev_candle=prev_candle,
-                        ema_length=self.config.visuals.ema_period,
-                        vwma_length=self.config.visuals.vwma_length,
+                        prev_candle=prev_candle
                     )
                 
                 # Update persisted OHLC for next bar continuity
@@ -1997,13 +1945,12 @@ class StrategyRunner:
         logger.debug(f"Telemetry: fetch_ms={self._telemetry['fetch_ms']}")
 
     async def _execute_entry(
-        self,
-        label: StrikeLabel,
-        signal: SignalResult,
-        source: TradeSource,
+        self, 
+        label: StrikeLabel, 
+        signal: SignalResult, 
+        source: TradeSource, 
         current_time: datetime,
-        bar: BarData,
-        override_entry_price: float | None = None,
+        bar: BarData
     ) -> None:
         """Canonical entry execution logic."""
         # --- Hard Execution Guard ---
@@ -2018,19 +1965,18 @@ class StrategyRunner:
 
         strike = self.strikes[label]
         is_long = signal.buy
-        effective_price = override_entry_price if override_entry_price is not None else strike.close
-
+        
         if is_long:
             strike.lSigLong = 2
-            strike.epLong = effective_price
+            strike.epLong = strike.close
             strike.et = current_time
             strike.trig = "BUY-V"
-            strike.hh = effective_price
+            strike.hh = strike.close
             strike.is_long = True
             strike.cnt_long += 1
         else:
             strike.lSig = -1
-            strike.ep = effective_price
+            strike.ep = strike.close
             strike.et = current_time
             strike.trig = signal.trig
             strike.is_long = False
@@ -2062,7 +2008,7 @@ class StrategyRunner:
             option_type=OptionType.STR,
             direction=TradeDirection.LONG if is_long else TradeDirection.SHORT,
             signal_type=stype,
-            entry_price=effective_price,
+            entry_price=strike.close,
             entry_time=current_time,
             lots=self.config.long.lots if is_long else self.config.short.lots,
             prev_regime=regime_str,
@@ -2092,7 +2038,7 @@ class StrategyRunner:
         
         # PARITY EVIDENCE COLLECTION
         logger.info(
-            f"[{source.value}] ENTRY_EVIDENCE: {trade.trade_id} | Strike: {label.value} | Price: {effective_price} | "
+            f"[{source.value}] ENTRY_EVIDENCE: {trade.trade_id} | Strike: {label.value} | Price: {strike.close} | "
             f"Time: {current_time.strftime('%H:%M:%S')} | Trigger: {signal.trig} | "
             f"Indicators: EMA={bar.ema:.2f} VWMA={bar.vwma:.2f} ADX={bar.adx if hasattr(bar, 'adx') else '—'}"
         )
@@ -2223,11 +2169,7 @@ class StrategyRunner:
                             label_buf = self._strike_buffers.get(label)
                             if label_buf:
                                 from app.strategy.incremental_engine import bootstrap_from_series as _bs
-                                _fresh = _bs(
-                                    label_buf,
-                                    ema_length=self.config.visuals.ema_period,
-                                    vwma_length=self.config.visuals.vwma_length,
-                                )
+                                _fresh = _bs(label_buf)
                                 if _roc_missing:
                                     strike.indicators.roc = _fresh.roc
                                     rec.roc_buffer = _fresh.recursive_state.roc_buffer
@@ -2452,11 +2394,6 @@ class StrategyRunner:
         summary = get_state_summary(self.state)
         summary["invariant_breach"] = getattr(self, "invariant_breach", False)
         summary["isReadyForMarket"] = self.state.is_ready_for_market
-        # TODO(live-execution): replace literal "PAPER" with config.execution_mode once
-        # BaseBrokerAdapter.place_order() / get_order_status() / cancel_order() are wired,
-        # TradeState gains CE/PE leg fields, and DB schema migration is approved.
-        # Allowed values: "PAPER" | "LIVE". Never hardcode "LIVE" before fill ownership is complete.
-        summary["executionMode"] = "PAPER"
         # Add per-strike state
         summary["strikes"] = {
             label.value: strike.to_dict()

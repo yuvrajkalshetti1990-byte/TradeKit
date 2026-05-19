@@ -18,7 +18,6 @@ def update_indicators_incremental(
     prev_candle: dict[str, Any] | None,
     length: int = INDICATOR_LENGTH,
     ema_length: int = EMA_LENGTH,
-    vwma_length: int = VWMA_LENGTH,
 ) -> IndicatorSnapshot:
     """
     Compute the next indicator state based on the previous state and the new candle.
@@ -144,8 +143,8 @@ def update_indicators_incremental(
 
     # 8. VWMA Step — DIV-002: true rolling window, not EMA approximation.
     buf = prev_rec.vwma_buffer + [(c, vol)]
-    if len(buf) > vwma_length:
-        buf = buf[-vwma_length:]
+    if len(buf) > VWMA_LENGTH:
+        buf = buf[-VWMA_LENGTH:]
     next_rec.vwma_buffer = buf
     pv_sum = sum(p * v for p, v in buf if v > 0)
     v_sum  = sum(v for _, v in buf if v > 0)
@@ -194,26 +193,25 @@ def update_indicators_incremental(
         recursive_state=next_rec
     )
 
-def bootstrap_from_series(
-    candles: list[dict[str, Any]],
-    ema_length: int = EMA_LENGTH,
-    vwma_length: int = VWMA_LENGTH,
-) -> IndicatorSnapshot:
+def bootstrap_from_series(candles: list[dict[str, Any]]) -> IndicatorSnapshot:
     """
     Build the full recursive state by replaying a series of candles.
     Ensures that the engine starts with a state identical to a continuous run.
     """
-    if len(candles) < 2:
+    from app.strategy.indicators import seed_recursive_state
+    
+    if len(candles) < INDICATOR_LENGTH + 1:
         return IndicatorSnapshot()
-
-    snap = IndicatorSnapshot()
-    for i in range(1, len(candles)):
+        
+    # Start with initial seed
+    snap = seed_recursive_state(candles)
+    
+    # Replay remaining bars incrementally
+    for i in range(INDICATOR_LENGTH + 1, len(candles)):
         snap = update_indicators_incremental(
             prev=snap,
             current_candle=candles[i],
-            prev_candle=candles[i - 1],
-            ema_length=ema_length,
-            vwma_length=vwma_length,
+            prev_candle=candles[i-1]
         )
-
+        
     return snap
