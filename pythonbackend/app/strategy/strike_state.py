@@ -92,6 +92,19 @@ class StrikeState:
     ce_session_tick_valid: bool = False
     pe_session_tick_valid: bool = False
 
+    # First valid session tick per leg — frozen at the exact moment session validity
+    # first clears (ltt >= 09:15, vol > 0, ltp > 0). Used by forced 09:15 entry to
+    # compute entry_price from the opening straddle tick rather than the drifted
+    # latest LTP at the moment both legs' guards clear.
+    ce_first_session_ltp: float | None = None
+    ce_first_session_ltt: int = 0
+    ce_first_session_vol: int = 0
+    ce_first_session_seen_at: str | None = None
+    pe_first_session_ltp: float | None = None
+    pe_first_session_ltt: int = 0
+    pe_first_session_vol: int = 0
+    pe_first_session_seen_at: str | None = None
+
     # Day open values
     day_open: float | None = None
     ce_day_open: float | None = None
@@ -200,6 +213,14 @@ class StrikeState:
         self.tick_low = None
         self.ce_session_tick_valid = False
         self.pe_session_tick_valid = False
+        self.ce_first_session_ltp = None
+        self.ce_first_session_ltt = 0
+        self.ce_first_session_vol = 0
+        self.ce_first_session_seen_at = None
+        self.pe_first_session_ltp = None
+        self.pe_first_session_ltt = 0
+        self.pe_first_session_vol = 0
+        self.pe_first_session_seen_at = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for API responses."""

@@ -393,6 +393,15 @@ export default function StrategySettingsModal({
             });
           }
         }
+
+        // Visuals
+        if (config.visuals) {
+          setShowEma20(config.visuals.showEma20 ?? true);
+          setEmaPeriod(String(config.visuals.emaPeriod ?? 20));
+          setShowVwap(config.visuals.showVwap ?? true);
+          setShowVwma(config.visuals.showVwma ?? true);
+          setVwmaLength(String(config.visuals.vwmaLength ?? 35));
+        }
       }
     } catch (err) {
       console.error('Error fetching config:', err);
@@ -421,6 +430,7 @@ export default function StrategySettingsModal({
   const [superTrendFactor, setSuperTrendFactor] = useState('3');
   const [superTrendPeriod, setSuperTrendPeriod] = useState('10');
   const [showEma20, setShowEma20] = useState(true);
+  const [emaPeriod, setEmaPeriod] = useState('20');
   const [showVwap, setShowVwap] = useState(true);
   const [showVwma, setShowVwma] = useState(true);
   const [vwmaLength, setVwmaLength] = useState('35');
@@ -531,6 +541,7 @@ export default function StrategySettingsModal({
         supertrendFactor: parseFloat(superTrendFactor) || 3,
         supertrendPeriod: parseInt(superTrendPeriod) || 10,
         showEma20: showEma20,
+        emaPeriod: parseInt(emaPeriod) || 20,
         showVwap: showVwap,
         showVwma: showVwma,
         vwmaLength: parseInt(vwmaLength) || 35,
@@ -768,76 +779,29 @@ export default function StrategySettingsModal({
 
                   {/* Expiry Date */}
                   <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[120px]">Ex.Date (DD</label>
-                    <input 
-                      type="text" 
+                    <label className="text-[#d1d4dc] min-w-[120px]">Expiry Date</label>
+                    <input
+                      type="text"
                       value={expiryDate.dd}
                       onChange={(e) => setExpiryDate({...expiryDate, dd: e.target.value})}
                       className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      placeholder="DD"
                     />
-                    <span className="text-[#d1d4dc]">- MM</span>
-                    <input 
-                      type="text" 
+                    <span className="text-[#787b86]">-</span>
+                    <input
+                      type="text"
                       value={expiryDate.mm}
                       onChange={(e) => setExpiryDate({...expiryDate, mm: e.target.value})}
                       className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      placeholder="MM"
                     />
-                    <span className="text-[#d1d4dc]">- YY)</span>
-                    <input 
-                      type="text" 
+                    <span className="text-[#787b86]">-</span>
+                    <input
+                      type="text"
                       value={expiryDate.yy}
                       onChange={(e) => setExpiryDate({...expiryDate, yy: e.target.value})}
                       className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                  </div>
-
-                  {/* Start Date */}
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[120px]">Start Date (DD</label>
-                    <input 
-                      type="text" 
-                      value={startDate.dd}
-                      onChange={(e) => setStartDate({...startDate, dd: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                    <span className="text-[#d1d4dc]">- MM</span>
-                    <input 
-                      type="text" 
-                      value={startDate.mm}
-                      onChange={(e) => setStartDate({...startDate, mm: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                    <span className="text-[#d1d4dc]">- YY</span>
-                    <input 
-                      type="text" 
-                      value={startDate.yy}
-                      onChange={(e) => setStartDate({...startDate, yy: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                  </div>
-
-                  {/* End Date */}
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[120px]">End Date (DD</label>
-                    <input 
-                      type="text" 
-                      value={endDate.dd}
-                      onChange={(e) => setEndDate({...endDate, dd: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                    <span className="text-[#d1d4dc]">- MM</span>
-                    <input 
-                      type="text" 
-                      value={endDate.mm}
-                      onChange={(e) => setEndDate({...endDate, mm: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
-                    />
-                    <span className="text-[#d1d4dc]">- YY)</span>
-                    <input 
-                      type="text" 
-                      value={endDate.yy}
-                      onChange={(e) => setEndDate({...endDate, yy: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      placeholder="YY"
                     />
                   </div>
                 </div>
@@ -1476,13 +1440,20 @@ export default function StrategySettingsModal({
                   {/* Indicators */}
                   <div className="flex items-center gap-6">
                     <div className="flex items-center gap-2">
-                      <input 
-                        type="checkbox" 
+                      <input
+                        type="checkbox"
                         checked={showEma20}
                         onChange={(e) => setShowEma20(e.target.checked)}
                         className="w-4 h-4"
                       />
-                      <label className="text-[#d1d4dc]">EMA(20)</label>
+                      <label className="text-[#d1d4dc]">EMA Length</label>
+                      <input
+                        type="number"
+                        min="1"
+                        value={emaPeriod}
+                        onChange={(e) => setEmaPeriod(e.target.value)}
+                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      />
                     </div>
                     
                     <div className="flex items-center gap-2">
@@ -1538,77 +1509,10 @@ export default function StrategySettingsModal({
                 </div>
               </div>
 
-              {/* ========== 7. STRATEGY TAG ========== */}
+              {/* ========== 7. CAPITAL ========== */}
               <div>
                 <div className="text-xs text-[#787b86] font-semibold uppercase mb-4">
-                  ========== 7. STRATEGY TAG ==========
-                </div>
-                
-                <div className="space-y-4">
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[100px]">Strategy Tag</label>
-                    <input 
-                      type="text" 
-                      value={strategyTag}
-                      onChange={(e) => setStrategyTag(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-64"
-                      placeholder="Enter strategy tag name"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[100px]">Tag Color</label>
-                    <input 
-                      type="color" 
-                      value={strategyTagColor}
-                      onChange={(e) => setStrategyTagColor(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded w-10 h-8 cursor-pointer"
-                    />
-                    <div 
-                      className="px-3 py-1 rounded text-white text-xs font-medium"
-                      style={{ backgroundColor: strategyTagColor }}
-                    >
-                      {strategyTag || 'Preview'}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* ========== 8. STRATEGY LAG ========== */}
-              <div>
-                <div className="text-xs text-[#787b86] font-semibold uppercase mb-4">
-                  ========== 8. STRATEGY LAG ==========
-                </div>
-                
-                <div className="space-y-4">
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[100px]">Lag Value</label>
-                    <input 
-                      type="text" 
-                      value={strategyLagValue}
-                      onChange={(e) => setStrategyLagValue(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-20"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[100px]">Lag Mode</label>
-                    <select 
-                      value={lagMode} 
-                      onChange={(e) => setLagMode(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc]"
-                    >
-                      <option>Auto</option>
-                      <option>Manual</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* ========== 9. CAPITAL ========== */}
-              <div>
-                <div className="text-xs text-[#787b86] font-semibold uppercase mb-4">
-                  ========== 9. CAPITAL ==========
+                  ========== 7. CAPITAL ==========
                 </div>
                 
                 <div className="space-y-4">

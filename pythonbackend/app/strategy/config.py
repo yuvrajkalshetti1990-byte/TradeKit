@@ -156,6 +156,7 @@ class VisualConfig:
     supertrend_factor: float = 3.0
     supertrend_period: int = 10
     show_ema20: bool = True
+    ema_period: int = 20
     show_vwap: bool = True
     show_vwma: bool = True
     vwma_length: int = 35
@@ -386,6 +387,7 @@ class StrategyConfig:
                 "supertrendFactor": self.visuals.supertrend_factor,
                 "supertrendPeriod": self.visuals.supertrend_period,
                 "showEma20": self.visuals.show_ema20,
+                "emaPeriod": self.visuals.ema_period,
                 "showVwap": self.visuals.show_vwap,
                 "showVwma": self.visuals.show_vwma,
                 "vwmaLength": self.visuals.vwma_length,
@@ -589,6 +591,8 @@ class StrategyConfig:
             config.visuals.supertrend_period = int(visuals["supertrendPeriod"])
         if "showEma20" in visuals:
             config.visuals.show_ema20 = bool(visuals["showEma20"])
+        if "emaPeriod" in visuals:
+            config.visuals.ema_period = max(1, int(visuals["emaPeriod"]))
         if "showVwap" in visuals:
             config.visuals.show_vwap = bool(visuals["showVwap"])
         if "showVwma" in visuals:

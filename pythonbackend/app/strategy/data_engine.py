@@ -30,7 +30,12 @@ def _is_on_grid(ts_str: str, timeframe_minutes: int) -> bool:
         dt = datetime.fromisoformat(ts_str)
         ist = dt.astimezone(_MARKET_TZ) if dt.tzinfo else dt
         minutes_since_open = (ist.hour * 60 + ist.minute) - (MARKET_OPEN_HOUR * 60 + MARKET_OPEN_MINUTE)
-        return minutes_since_open >= 0 and minutes_since_open % timeframe_minutes == 0
+        MARKET_CLOSE_MINUTES = 375  # 15:30 - 09:15 IST
+        return (
+            0 <= ist.weekday() <= 4
+            and 0 <= minutes_since_open <= MARKET_CLOSE_MINUTES
+            and minutes_since_open % timeframe_minutes == 0
+        )
     except Exception:
         return True  # never drop on parse error
 
@@ -217,8 +222,13 @@ def align_and_build_straddle(
 
         str_open = ce["open"] + pe["open"]
         str_close = ce["close"] + pe["close"]
-        str_high = max(str_open, str_close)
-        str_low = min(str_open, str_close)
+        # Pine-equivalent synthetic OHLC: opposite-leg extremes capture intra-bar
+        # straddle range. When underlying moves up, CE hits high while PE hits low,
+        # and vice versa — both combinations are straddle-high candidates.
+        high_at_underlying_high = ce["high"] + pe["low"]
+        high_at_underlying_low  = ce["low"] + pe["high"]
+        str_high = max(str_open, str_close, high_at_underlying_high, high_at_underlying_low)
+        str_low  = min(str_open, str_close, high_at_underlying_high, high_at_underlying_low)
         str_vol = ce.get("volume", 0) + pe.get("volume", 0)
 
         straddle.append({

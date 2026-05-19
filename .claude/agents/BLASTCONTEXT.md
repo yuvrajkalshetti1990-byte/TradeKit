@@ -170,3 +170,25 @@ ENTRY INTEGRITY RULES
 * Session timestamp alone does not prove live price validity.
 
 * Forced entries must execute only from validated same-session market prices.
+
+INDICATOR OWNERSHIP RULES
+
+* Indicator validation must trace:
+  tick → candle → recursive state → snapshot → API → UI
+
+* Runtime candle construction must preserve Pine-equivalent H/L ownership.
+
+* Bootstrap and live paths are separate ownership chains and must both consume config values.
+
+* Startup validation (09:15–09:35) is mandatory for:
+  EMA
+  VWAP
+  VWMA
+  RSI
+  ROC
+  DMI
+  ADX
+  CHOP
+
+* Never validate only final signal/trade output.
+  Validate ownership chain first.
