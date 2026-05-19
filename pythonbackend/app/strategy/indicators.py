@@ -140,7 +140,7 @@ def compute_supertrend_series(
     return supertrend, direction
 
 
-def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_LENGTH) -> IndicatorSnapshot:
+def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_LENGTH, ema_length: int = EMA_LENGTH, vwma_length: int = VWMA_LENGTH) -> IndicatorSnapshot:
     """
     Initialize recursive state variables from a warmup buffer.
     Matches Pine Script's initial SMA seeding logic.
@@ -230,15 +230,16 @@ def seed_recursive_state(candles: list[dict[str, Any]], length: int = INDICATOR_
         st_dir=1 if closes[length] > ((highs[length] + lows[length]) / 2) else -1,
         vwap_pv_sum=pv_sum,
         vwap_v_sum=v_sum,
-        vwma_buffer=list(zip(closes[-VWMA_LENGTH:], [c.get("total_volume", c.get("volume", 0)) for c in candles[-VWMA_LENGTH:]])),
+        vwma_buffer=list(zip(closes[-vwma_length:], [c.get("total_volume", c.get("volume", 0)) for c in candles[-vwma_length:]])),
         vwap_session_date=candles[-1].get("date", "")[:10],
         roc_buffer=roc_seed,
         chop_buffer=chop_seed,
     )
     state.st_val = state.st_lower if state.st_dir == 1 else state.st_upper
 
-    # EMA seed (SMA)
-    ema_val = sum(closes[:length]) / length
+    # EMA seed (SMA of most-recent ema_length bars — not oldest RSI-length bars)
+    seed_closes = closes[-ema_length:]
+    ema_val = sum(seed_closes) / len(seed_closes)
     state.ema_val = ema_val
 
     # Compute initial ROC from seeded roc_buffer.
