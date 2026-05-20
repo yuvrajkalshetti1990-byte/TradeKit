@@ -148,7 +148,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
   
   const menuItems = [
     { name: "Dashboard", icon: BarChart3, href: "/", action: undefined },
-    { name: "Trades", icon: TrendingUp, href: undefined, action: onTradingClick },
+    { name: "Trade Settings", icon: TrendingUp, href: undefined, action: onTradingClick },
   ];
 
   const handleMenuClick = (callback?: () => void) => {
@@ -236,38 +236,16 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
 
         {/* Kill Switch */}
         <div className="mb-6">
-          {!killSwitchActive ? (
-            // Show Kill Switch when trading is active
-            <button
-              onClick={handleKillSwitch}
-              className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border-2 border-red-500 bg-red-500 text-white hover:bg-red-600 transition-colors"
-            >
-              <ShieldX className="w-5 h-5 text-white" />
-              <span className="font-semibold">KILL SWITCH</span>
-            </button>
-          ) : (
-            // Show both disabled status and enable button when trading is disabled
-            <div className="space-y-2">
-              <div className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border-2 border-red-500 bg-red-50 text-red-700">
-                <ShieldX className="w-5 h-5 text-red-500" />
-                <span className="font-semibold">TRADING DISABLED</span>
-              </div>
-              <button
-                onClick={() => {
-                  setKillSwitchActive(false);
-                  console.log('Trading enabled');
-                }}
-                className="w-full p-2 rounded-lg bg-green-500 text-white hover:bg-green-600 transition-colors text-sm font-medium"
-              >
-                Enable Trading
-              </button>
-            </div>
-          )}
-          <p className="text-xs text-gray-500 mt-2 text-center">
-            {killSwitchActive 
-              ? 'Trading disabled until next day' 
-              : 'Click to disable trading immediately'
-            }
+          <button
+            disabled
+            title="Future control: blocks new entries for the trading day. Does not square off active trades."
+            className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border-2 border-red-300 bg-red-50 text-red-400 cursor-not-allowed opacity-60"
+          >
+            <ShieldX className="w-5 h-5" />
+            <span className="font-semibold">KILL SWITCH</span>
+          </button>
+          <p className="text-xs text-gray-400 mt-2 text-center">
+            Future: blocks new entries for the day
           </p>
         </div>
 
@@ -337,11 +315,12 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
           <li>
             <button
               onClick={() => setShowAIChat(!showAIChat)}
+              title="Future assistant will use backend strategy and market snapshots. Currently uses mock/random responses."
               className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-white bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 transition-colors"
             >
               <span className="text-lg">🤖</span>
               <span>AI Assistant</span>
-              <span className="text-xs bg-green-500 px-2 py-0.5 rounded-full ml-auto">LIVE</span>
+              <span className="text-xs bg-amber-500/70 text-amber-100 px-2 py-0.5 rounded-full ml-auto">Preview</span>
             </button>
           </li>
 
@@ -349,6 +328,12 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
           {showAIChat && (
             <li className="mt-2">
               <div className="bg-gray-900 rounded-lg border border-gray-700 mx-2">
+                {/* Preview disclaimer */}
+                <div className="px-3 pt-2 pb-1 border-b border-gray-700/60">
+                  <p className="text-[10px] text-amber-400/80 leading-tight">
+                    ⚠ Preview — responses are mock/random and do not reflect real market data or backend strategy state.
+                  </p>
+                </div>
                 {/* Chat Messages */}
                 <div className="h-64 overflow-y-auto p-3 space-y-2">
                   {messages.map((msg) => (

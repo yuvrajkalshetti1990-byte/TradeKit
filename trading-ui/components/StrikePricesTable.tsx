@@ -7,6 +7,8 @@ interface ManualTradePopupProps {
   isOpen: boolean;
   onClose: () => void;
   strike: string;
+  label: string;       // "S1".."S5" — passed to POST /api/v1/manual-trades
+  index: string;       // "NIFTY" etc.
   ceLTP: string;
   peLTP: string;
   spotPrice: string;
@@ -27,17 +29,20 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
   isOpen,
   onClose,
   strike,
+  label,
+  index,
   ceLTP,
   peLTP,
   spotPrice
 }) => {
-  const [selectedTypes, setSelectedTypes] = useState({ call: true, put: false });
   const [quantity, setQuantity] = useState('1');
   const [price, setPrice] = useState('');
   const [marketPrice, setMarketPrice] = useState(true);
   const [marketProtection, setMarketProtection] = useState(false);
   const [triggerEnabled, setTriggerEnabled] = useState(false);
   const [triggerPrice, setTriggerPrice] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [lastResult, setLastResult] = useState<string | null>(null);
 
   // Draggable state
   const [position, setPosition] = useState(getPopupStartPosition);
@@ -45,23 +50,81 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const popupRef = useRef<HTMLDivElement>(null);
 
-  const handleTypeToggle = (type: 'call' | 'put') => {
-    setSelectedTypes(prev => ({ ...prev, [type]: !prev[type] }));
+  const executeEntry = async (direction: 'LONG' | 'SHORT') => {
+    if (submitting) return;
+    if (triggerEnabled) {
+      setLastResult('❌ Trigger price PAPER simulation not implemented yet.');
+      return;
+    }
+    const lotsVal = parseInt(quantity);
+    if (!lotsVal || lotsVal <= 0) {
+      setLastResult('❌ Lots must be a positive integer.');
+      return;
+    }
+    setSubmitting(true);
+    setLastResult(null);
+    try {
+      const body: Record<string, unknown> = {
+        index, label, direction, source: 'ROW',
+        price_mode: marketPrice ? 'MARKET' : 'LIMIT',
+        market_protection: marketProtection,
+        lots: lotsVal,
+      };
+      if (!marketPrice && price) body.price = parseFloat(price);
+      const res = await fetch('/api/v1/manual-trades/entry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        setLastResult(`✅ PAPER ${direction} created for ${label} @ ₹${data.data.entry_price}`);
+        setTimeout(onClose, 1200);
+      } else {
+        setLastResult(`❌ ${data.detail || data.message || 'Error creating trade'}`);
+      }
+    } catch {
+      setLastResult('❌ Network error — backend unreachable');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const executeAction = (action: 'LE' | 'LX' | 'SE' | 'SX') => {
-    const actionNames: Record<string, string> = {
-      'LE': 'Long Entry',
-      'LX': 'Long Exit',
-      'SE': 'Short Entry',
-      'SX': 'Short Exit'
-    };
-    const types = [];
-    if (selectedTypes.call) types.push('CE');
-    if (selectedTypes.put) types.push('PE');
-
-    alert(`✅ ${actionNames[action]} executed!\nStrike: ${strike}\nType(s): ${types.join(', ')}\nQuantity: ${quantity} lots`);
-    onClose();
+  const executeExit = async (direction: 'LONG' | 'SHORT') => {
+    if (submitting) return;
+    if (triggerEnabled) {
+      setLastResult('❌ Trigger price PAPER simulation not implemented yet.');
+      return;
+    }
+    setSubmitting(true);
+    setLastResult(null);
+    try {
+      const body: Record<string, unknown> = {
+        index, label, direction, source: 'ROW',
+        price_mode: marketPrice ? 'MARKET' : 'LIMIT',
+        market_protection: marketProtection,
+      };
+      if (!marketPrice && price) body.price = parseFloat(price);
+      const res = await fetch('/api/v1/manual-trades/exit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const ct = data.data.closed_trades;
+        const ep = ct[0]?.exit_price ?? '--';
+        const pnl = ct[0]?.realized_pnl ?? '--';
+        setLastResult(`✅ PAPER ${direction === 'LONG' ? 'LX' : 'SX'} — ${label} @ ₹${ep} · P&L ₹${pnl}`);
+        setTimeout(onClose, 1500);
+      } else {
+        setLastResult(`❌ ${data.detail || data.message || 'Error exiting trade'}`);
+      }
+    } catch {
+      setLastResult('❌ Network error — backend unreachable');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // Draggable handlers
@@ -131,51 +194,48 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
 
         {/* Content */}
         <div className="p-4 space-y-3">
-          {/* CALL/PUT Selection */}
-          <div className="flex items-center gap-4">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={selectedTypes.call}
-                onChange={() => handleTypeToggle('call')}
-                className="w-4 h-4 accent-blue-500"
-              />
-              <span className="text-sm font-semibold text-blue-300">CALL</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={selectedTypes.put}
-                onChange={() => handleTypeToggle('put')}
-                className="w-4 h-4 accent-red-500"
-              />
-              <span className="text-sm font-semibold text-red-300">PUT</span>
-            </label>
+          {/* Strike label info */}
+          <div className="text-xs text-gray-400">
+            Straddle: <span className="text-white font-bold">{label}</span> · Strike <span className="text-yellow-300">{strike}</span>
           </div>
 
           {/* Action Buttons Grid */}
+          <p className="text-[10px] text-amber-400/80">
+            PAPER entry — no broker order placed.
+          </p>
+          {lastResult && (
+            <p className="text-[11px] font-semibold text-center py-1">{lastResult}</p>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <button
-              onClick={() => executeAction('LE')}
-              className="px-3 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-bold rounded transition-colors"
+              onClick={() => executeEntry('LONG')}
+              disabled={submitting}
+              title="Creates a PAPER manual long entry. No broker order is placed."
+              className="px-3 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
               🟢 LE (Long Entry)
             </button>
             <button
-              onClick={() => executeAction('LX')}
-              className="px-3 py-2 bg-green-700 hover:bg-green-800 text-white text-sm font-bold rounded transition-colors"
+              onClick={() => executeExit('LONG')}
+              disabled={submitting}
+              title="Closes active PAPER long trade at current backend LTP. No broker order is placed."
+              className="px-3 py-2 bg-green-700/60 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
               🟢 LX (Long Exit)
             </button>
             <button
-              onClick={() => executeAction('SE')}
-              className="px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-bold rounded transition-colors"
+              onClick={() => executeEntry('SHORT')}
+              disabled={submitting}
+              title="Creates a PAPER manual short entry. No broker order is placed."
+              className="px-3 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
               🔴 SE (Short Entry)
             </button>
             <button
-              onClick={() => executeAction('SX')}
-              className="px-3 py-2 bg-red-700 hover:bg-red-800 text-white text-sm font-bold rounded transition-colors"
+              onClick={() => executeExit('SHORT')}
+              disabled={submitting}
+              title="Closes active PAPER short trade at current backend LTP. No broker order is placed."
+              className="px-3 py-2 bg-red-700/60 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
               🔴 SX (Short Exit)
             </button>
@@ -184,14 +244,14 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
           {/* Qty and Price Fields */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-gray-300 mb-1 font-bold">Qty</label>
+              <label className="block text-xs text-gray-300 mb-1 font-bold">Lots</label>
               <input
                 type="number"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
                 min="1"
                 className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-400"
-                placeholder="Quantity"
+                placeholder="Lots"
               />
             </div>
             <div>
@@ -218,7 +278,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
               />
               <span className="text-sm text-gray-300">Market Price</span>
             </label>
-            <label className="flex items-center space-x-2 cursor-pointer">
+            <label className="flex items-center space-x-2 cursor-pointer" title="Paper-only flag. Broker market protection applies only in future LIVE mode.">
               <input
                 type="checkbox"
                 checked={marketProtection}
@@ -277,6 +337,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
 };
 
 interface StrikeRow {
+  label: string;   // "S1".."S5"
   strike: number;
   open: number;
   ltp: number;
@@ -366,7 +427,7 @@ function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
-  const [manualPopupData, setManualPopupData] = useState<{ strike: string; ce: string; pe: string; spot: string } | null>(null);
+  const [manualPopupData, setManualPopupData] = useState<{ label: string; index: string; strike: string; ce: string; pe: string; spot: string } | null>(null);
 
   const [engineRunning, setEngineRunning] = useState<boolean | null>(null);
   const [isWarmingUp, setIsWarmingUp] = useState<boolean>(false);
@@ -402,6 +463,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           setLastSessionDate(data.last_session_date ?? null);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
+              label: s.label ?? '',
               strike: s.strike,
               open: s.open,
               ltp: s.ltp,
@@ -444,6 +506,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           setIsWarmingUp(data.data.isWarmingUp ?? false);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
+              label: s.label ?? '',
               strike: s.strike,
               open: s.open,
               ltp: s.ltp,
@@ -596,6 +659,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                       onClick={(event) => {
                         event.stopPropagation();
                         setManualPopupData({
+                          label: row.label,
+                          index: 'NIFTY',
                           strike: String(row.strike),
                           ce: String(row.ce),
                           pe: String(row.pe),
@@ -618,9 +683,9 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
         {showManualPopup && (
           <ManualTradePopup
             isOpen={showManualPopup}
-            onClose={() => {
-              setShowManualPopup(false);
-            }}
+            onClose={() => setShowManualPopup(false)}
+            label={manualPopupData?.label || ''}
+            index={manualPopupData?.index || 'NIFTY'}
             strike={manualPopupData?.strike || '--'}
             ceLTP={manualPopupData?.ce || '--'}
             peLTP={manualPopupData?.pe || '--'}

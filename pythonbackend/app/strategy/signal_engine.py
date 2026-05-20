@@ -49,6 +49,7 @@ class BarData:
     di_minus: float | None = None
     roc: float | None = None
     chop: float | None = None
+    volume: float | None = None
 
     # Previous bar values (needed for crossover detection, VWAP reversal)
     prev_o: float = 0.0
@@ -161,7 +162,8 @@ def proc_signal(
             scope_allowed = vwap_scope_me if vwap_scope_en else True
             if scope_allowed and t_type == "Buy PE" and regime != "SHORT COV":
                 prev_green = bar.prev_c > bar.prev_o
-                prev_above_vwap = bar.prev_c > bar.prev_vwap
+                prev_vwap_safe = _nz(bar.prev_vwap)   # Pine: nz(_safeVWAP[1])
+                prev_above_vwap = bar.prev_c > prev_vwap_safe
                 curr_red = c < bar.o
                 prev_body = abs(bar.prev_c - bar.prev_o)
                 curr_body = abs(c - bar.o)
@@ -179,8 +181,9 @@ def proc_signal(
                     rev_part = True
                 else:
                     # Secondary check: 2 bars ago above VWAP
+                    prev2_vwap_safe = _nz(bar.prev2_vwap)   # Pine: nz(_safeVWAP[2])
                     if (
-                        bar.prev2_c > bar.prev2_vwap
+                        bar.prev2_c > prev2_vwap_safe
                         and c < bar.o
                         and curr_body >= rev_min_size
                     ):

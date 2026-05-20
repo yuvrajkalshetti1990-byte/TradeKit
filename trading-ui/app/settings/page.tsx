@@ -301,7 +301,8 @@ export default function Settings() {
                       className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
                     >
                       <option value="Auto">Auto</option>
-                      <option value="Manual">Manual</option>
+                      <option value="Strict">Strict</option>
+                      <option value="Simple">Simple</option>
                     </select>
                   </div>
                   

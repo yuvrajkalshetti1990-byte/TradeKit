@@ -342,15 +342,17 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
               <Shield size={12} />
               Live Execution Pending
             </button>
-            <button 
-              onClick={() => setShowAddAccount(true)}
-              className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 shadow-md"
+            <button
+              disabled
+              title="Future account management. Broker authentication is not implemented yet."
+              className="bg-green-600/40 text-green-300/50 px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1 cursor-not-allowed opacity-50"
             >
               <span className="text-lg">+</span> Add Account
             </button>
-            <button 
-              onClick={() => removeAccount(activeAccountId)}
-              className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-md text-xs font-bold transition-all shadow-md"
+            <button
+              disabled
+              title="Future account management. Broker authentication is not implemented yet."
+              className="bg-red-600/40 text-red-300/50 px-3 py-1.5 rounded-md text-xs font-bold cursor-not-allowed opacity-50"
             >
               Remove
             </button>
@@ -552,16 +554,13 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
           }}
         >
           {/* Header with Trade button - Draggable */}
-          <div 
+          <div
             className="flex items-center justify-between px-3 py-2 border-b border-gray-400 cursor-grab active:cursor-grabbing"
             onMouseDown={handleMouseDown}
           >
-            <button
-              onClick={() => alert('Trade executed!')}
-              className="px-4 py-1 bg-green-600 hover:bg-green-700 text-white text-sm font-bold rounded transition-colors"
-            >
+            <span className="px-4 py-1 bg-gray-400/50 text-gray-600 text-sm font-bold rounded">
               {triggerPopup?.strike}
-            </button>
+            </span>
             <button
               onClick={() => setTriggerPopup(null)}
               className="text-gray-600 hover:text-black text-lg font-bold leading-none ml-2"
@@ -572,28 +571,33 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
 
           {/* Action Buttons */}
           <div className="p-3 space-y-2">
+            <p className="text-[10px] text-amber-600/80 mb-1">⚠ Future PAPER manual entry. Uses same ownership path as QTP.</p>
             <div className="grid grid-cols-2 gap-2">
               <button
-                onClick={() => executeTriggerAction('LE')}
-                className="px-4 py-2 bg-white hover:bg-blue-50 text-blue-700 font-bold text-sm border border-gray-300 rounded transition-colors"
+                disabled
+                title="Future PAPER manual entry. Uses same ownership path as QTP."
+                className="px-4 py-2 bg-gray-200 text-blue-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
               >
                 LE
               </button>
               <button
-                onClick={() => executeTriggerAction('LX')}
-                className="px-4 py-2 bg-white hover:bg-blue-50 text-blue-700 font-bold text-sm border border-gray-300 rounded transition-colors"
+                disabled
+                title="Future PAPER manual entry. Uses same ownership path as QTP."
+                className="px-4 py-2 bg-gray-200 text-blue-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
               >
                 LX
               </button>
               <button
-                onClick={() => executeTriggerAction('SX')}
-                className="px-4 py-2 bg-white hover:bg-red-50 text-red-700 font-bold text-sm border border-gray-300 rounded transition-colors"
+                disabled
+                title="Future PAPER manual entry. Uses same ownership path as QTP."
+                className="px-4 py-2 bg-gray-200 text-red-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
               >
                 SX
               </button>
               <button
-                onClick={() => executeTriggerAction('SE')}
-                className="px-4 py-2 bg-white hover:bg-red-50 text-red-700 font-bold text-sm border border-gray-300 rounded transition-colors"
+                disabled
+                title="Future PAPER manual entry. Uses same ownership path as QTP."
+                className="px-4 py-2 bg-gray-200 text-red-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
               >
                 SE
               </button>
@@ -601,10 +605,6 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
 
             {/* Price Info */}
             <div className="bg-white rounded p-2 mt-2 space-y-1 text-xs border border-gray-300">
-              <div className="flex justify-between">
-                <span className="text-gray-600">Price</span>
-                <span className="text-black font-semibold">25213.45</span>
-              </div>
               <div className="flex justify-between">
                 <span className="text-gray-600">Strike(CE)</span>
                 <span className="text-black font-semibold">{triggerPopup?.ceStrike}</span>
@@ -625,8 +625,9 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
 
             {/* Exit All Button */}
             <button
-              onClick={() => alert('Trade list opened')}
-              className="w-full px-3 py-2 bg-[#4a6fa5] hover:bg-[#3d5d8a] text-white text-sm font-bold rounded transition-colors mt-2"
+              disabled
+              title="Future PAPER manual entry. Uses same ownership path as QTP."
+              className="w-full px-3 py-2 bg-[#4a6fa5]/40 text-white/50 text-sm font-bold rounded cursor-not-allowed opacity-50 mt-2"
             >
               Exit All
             </button>

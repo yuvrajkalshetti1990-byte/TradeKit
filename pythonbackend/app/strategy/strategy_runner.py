@@ -128,6 +128,10 @@ class StrategyRunner:
             self.strikes[label] = StrikeState(label=label)
             self._strike_buffers[label] = []
             self._bars_since_cross[label] = 0
+            # Seed strike_price from config so _start_ws() subscribes even if backfill has < INDICATOR_LENGTH bars
+            _cfg = self._get_strike_config(label)
+            if _cfg and _cfg.enabled and _cfg.price > 0:
+                self.strikes[label].strike_price = float(_cfg.price)
 
         # Telemetry trackers
         self._telemetry = {
@@ -140,15 +144,23 @@ class StrategyRunner:
 
     def reset_state(self) -> None:
         """Reset all strike states and buffers for a clean replay."""
+        seeded: list[str] = []
         for label, strike in self.strikes.items():
             strike.__init__(label=label)
             self._strike_buffers[label] = []
             self._bars_since_cross[label] = None
-        
+            # Re-seed strike_price from config: __init__ reset wiped it, and _start_ws()
+            # skips any strike with strike_price <= 0 (no WS subscription, no LTP).
+            _cfg = self._get_strike_config(label)
+            if _cfg and _cfg.enabled and _cfg.price > 0:
+                strike.strike_price = float(_cfg.price)
+                seeded.append(f"{label.value}={int(_cfg.price)}")
+
         self.state.bar_index = 0
         self.state.account.initial_capital = self.config.initial_capital
         self.state.account.current_capital = self.config.initial_capital
         logger.info(f"Runner state reset for {self.config.index.value}")
+        logger.info(f"STRIKE_CONFIG_SEEDED | {' '.join(seeded) if seeded else 'none'}")
 
     async def start(self) -> None:
         """Start the live strategy runner as a background task."""
@@ -492,9 +504,6 @@ class StrategyRunner:
         long_start_ok = can_long_start(target_candle_time, self.config.long.start_time)
         short_start_ok = can_short_start(target_candle_time, self.config.short.start_time)
 
-        # Determine strict mode
-        use_strict = self.config.logic.calc_mode.value != "Simple"
-
         # Process each strike sequentially
         for label in STRIKE_ORDER:
             strike = self.strikes[label]
@@ -504,8 +513,24 @@ class StrategyRunner:
 
             # Get bar data for this strike
             bar = self._build_bar_data(strike, label)
-            if not strike.is_ready:
+
+            # Signal-specific readiness: Pine _dataReady = _ready and not na(_ema) and not na(_rsi).
+            # Intentionally does NOT require VWMA — strike.is_ready is stricter (requires VWMA)
+            # and is reserved for the tick/exit layer.
+            signal_ready = (
+                strike.close > 0
+                and strike.day_open is not None
+                and strike.ce_day_open is not None
+                and strike.pe_day_open is not None
+                and strike.indicators.has_values()
+                and strike.indicators.ema is not None
+                and strike.indicators.rsi is not None
+            )
+            if not signal_ready:
                 continue
+
+            # Pine parity: useStrict resolved per-strike from straddle volume
+            use_strict = self._resolve_use_strict(bar.volume)
 
             # Compute regime and trade type for this strike
             ce_gain = strike.ce_close - (strike.ce_day_open or 0)
@@ -523,7 +548,7 @@ class StrategyRunner:
             # Generate signal
             signal = proc_signal(
                 bar=bar,
-                ready=strike.is_ready,
+                ready=signal_ready,
                 enabled=strike_cfg.enabled,
                 in_session=session_active,
                 use_strict=use_strict,
@@ -861,6 +886,7 @@ class StrategyRunner:
             di_minus=ind.minus_di,
             roc=ind.roc,
             chop=ind.chop,
+            volume=buf[-1].get("volume") if buf else None,
             prev_o=prev_o,
             prev_c=prev_c,
             prev_ema=prev.ema if prev else None,
@@ -1617,8 +1643,6 @@ class StrategyRunner:
                 session_active = is_in_session(bar_time)
                 long_start_ok = can_long_start(bar_time, self.config.long.start_time)
                 short_start_ok = can_short_start(bar_time, self.config.short.start_time)
-                use_strict = self.config.logic.calc_mode.value != "Simple"
-
                 for label in STRIKE_ORDER:
                     if label not in strike_data:
                         continue
@@ -1626,10 +1650,24 @@ class StrategyRunner:
                     strike_cfg = self._get_strike_config(label)
                     if not strike_cfg or not strike_cfg.enabled:
                         continue
-                    if not strike.is_ready:
+                    bar = self._build_bar_data(strike, label)
+
+                    # Signal-specific readiness: Pine _dataReady = _ready and not na(_ema) and not na(_rsi).
+                    # Intentionally does NOT require VWMA.
+                    signal_ready = (
+                        strike.close > 0
+                        and strike.day_open is not None
+                        and strike.ce_day_open is not None
+                        and strike.pe_day_open is not None
+                        and strike.indicators.has_values()
+                        and strike.indicators.ema is not None
+                        and strike.indicators.rsi is not None
+                    )
+                    if not signal_ready:
                         continue
 
-                    bar = self._build_bar_data(strike, label)
+                    # Pine parity: useStrict resolved per-strike from straddle volume
+                    use_strict = self._resolve_use_strict(bar.volume)
                     ce_gain = strike.ce_close - (strike.ce_day_open or 0)
                     pe_gain = strike.pe_close - (strike.pe_day_open or 0)
                     regime_str = self._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
@@ -1637,7 +1675,7 @@ class StrategyRunner:
                     t_type = self._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
 
                     signal = proc_signal(
-                        bar=bar, ready=strike.is_ready, enabled=True,
+                        bar=bar, ready=signal_ready, enabled=True,
                         in_session=session_active, use_strict=use_strict,
                         filter_chop=self.config.logic.filter_chop,
                         chop_limit=self.config.logic.chop_threshold,
@@ -2109,12 +2147,12 @@ class StrategyRunner:
         trade_id = strike.current_trade_id
         
         # Update strike state
+        # lSig/lSigLong mark flat state. ep/epLong are preserved so the P&L table
+        # can display the original entry price for the closed row.
         if strike.has_short:
             strike.lSig = 0
-            strike.ep = 0.0
         else:
             strike.lSigLong = 0
-            strike.epLong = 0.0
         strike.xt = current_time
         strike.sl_safe = False
         
@@ -2379,6 +2417,23 @@ class StrategyRunner:
             # This means if ce_gain >= pe_gain, it's NOT BEARISH, it's DECAY
             return "BEARISH" if pe_gain > ce_gain else "DECAY"
         return "SIDEWAYS"
+
+    def _resolve_use_strict(self, volume: float | None) -> bool:
+        """
+        Pine parity: useStrict = calcMode == "Strict" ? true
+                                : (calcMode == "Simple" ? false
+                                : (not na(volume) and volume > 0))
+        """
+        mode = self.config.logic.calc_mode.value.lower()
+        if mode == "strict":
+            return True
+        if mode == "simple":
+            return False
+        # Auto (or legacy Manual) → volume-dependent, matching Pine's na(volume) check
+        try:
+            return volume is not None and math.isfinite(float(volume)) and float(volume) > 0
+        except Exception:
+            return False
 
     def _calc_mode_str(self, ind: IndicatorSnapshot) -> str:
         """Pine's getMode()."""

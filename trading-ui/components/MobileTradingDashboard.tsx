@@ -63,7 +63,11 @@ const MobileTradingDashboard = () => {
           >
             {isFullscreen ? '🗗 Normal' : '🗖 Expand'}
           </button>
-          <button className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded transition-colors">
+          <button
+            disabled
+            title="Future action: requests fresh backend market-data snapshot. Does not restart engine or change trades."
+            className="px-3 py-1 bg-blue-600/40 text-blue-300/50 text-xs rounded cursor-not-allowed opacity-50"
+          >
             🔄 Refresh
           </button>
         </div>
@@ -103,29 +107,26 @@ const MobileTradingDashboard = () => {
 
       {/* Mobile Quick Actions */}
       <div className="mt-3 grid grid-cols-2 gap-2">
-        <button className="px-3 py-2 bg-green-600 hover:bg-green-700 text-white text-sm rounded transition-colors flex items-center justify-center gap-1">
+        <button
+          disabled
+          title="Future: Auto Buy — PAPER manual entry not yet implemented."
+          className="px-3 py-2 bg-green-600/30 text-white/40 text-sm rounded cursor-not-allowed opacity-50 flex items-center justify-center gap-1"
+        >
           🤖 Auto Buy
         </button>
-        <button className="px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-sm rounded transition-colors flex items-center justify-center gap-1">
+        <button
+          disabled
+          title="Future: Auto Sell — PAPER manual entry not yet implemented."
+          className="px-3 py-2 bg-red-600/30 text-white/40 text-sm rounded cursor-not-allowed opacity-50 flex items-center justify-center gap-1"
+        >
           🤖 Auto Sell
         </button>
       </div>
 
-      {/* Mobile Trading Stats */}
-      <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
-        <div className="bg-gray-800 rounded p-2">
-          <div className="text-gray-400">Today's Trades</div>
-          <div className="text-white font-bold">12 trades</div>
-        </div>
-        <div className="bg-gray-800 rounded p-2">
-          <div className="text-gray-400">Success Rate</div>
-          <div className="text-green-400 font-bold">75%</div>
-        </div>
-      </div>
-
       {/* Mobile Status */}
       <div className="mt-3 text-xs text-gray-400 text-center">
-        Last Update: {mounted ? new Date().toLocaleTimeString() : '--:--:--'} • 🟢 Live
+        <span className="inline-block px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/20 font-bold text-[10px] uppercase tracking-widest">PAPER</span>
+        <span className="ml-1.5 text-gray-500">· Live Data</span>
       </div>
     </div>
   );

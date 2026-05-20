@@ -7,10 +7,12 @@ Replicates Pine Script's data pipeline exactly.
 from __future__ import annotations
 
 import asyncio
+import calendar
 import logging
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import date as _date
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -80,6 +82,31 @@ class StrikeCandleSet:
     str_day_open: float = 0.0
 
 
+def _is_monthly_expiry(year: int, month: int, day: int) -> bool:
+    """Return True if `day` is the last occurrence of its weekday in `month/year`.
+
+    Fyers uses the month-name format (e.g. NSE:NIFTY26MAY23450CE) for the monthly
+    contract (last expiry of that weekday in the month) and the compact numeric format
+    (e.g. NSE:NIFTY2660923450CE) for all earlier weekly expiries.
+    """
+    weekday = _date(year, month, day).weekday()
+    last_day = calendar.monthrange(year, month)[1]
+    for d in range(day + 1, last_day + 1):
+        if _date(year, month, d).weekday() == weekday:
+            return False
+    return True
+
+
+_MONTH_COMPACT = {
+    1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
+    7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D",
+}
+_MONTH_NAME = {
+    1: "JAN", 2: "FEB", 3: "MAR", 4: "APR", 5: "MAY", 6: "JUN",
+    7: "JUL", 8: "AUG", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DEC",
+}
+
+
 def build_fyers_symbol(
     index_name: str,
     strike_price: float,
@@ -88,7 +115,14 @@ def build_fyers_symbol(
     expiry_mm: int,
     expiry_dd: int,
 ) -> str:
-    """Build Fyers option symbol matching Pine Script's buildSym()."""
+    """Build Fyers option symbol for monthly and weekly expiries.
+
+    Monthly expiry (last occurrence of that weekday in the month):
+        NSE:NIFTY26MAY23450CE  / NSE:BANKNIFTY26MAY50000CE / BSE:SENSEX26MAY65000CE
+
+    Weekly expiry (any earlier occurrence of that weekday):
+        NSE:NIFTY2660923450CE  / BSE:SENSEX2652175500CE
+    """
     if index_name == "SENSEX":
         prefix = "BSE"
         sym_root = "SENSEX"
@@ -100,14 +134,14 @@ def build_fyers_symbol(
         sym_root = "NIFTY"
 
     yy = str(expiry_yy).zfill(2)[-2:]
-    month_map = {
-        1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
-        7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
-    }
-    m = month_map.get(int(expiry_mm), str(expiry_mm))
-    dd = str(expiry_dd).zfill(2)
     strike_int = int(strike_price)
+    full_year = expiry_yy if expiry_yy >= 2000 else 2000 + expiry_yy
 
+    if _is_monthly_expiry(full_year, expiry_mm, expiry_dd):
+        return f"{prefix}:{sym_root}{yy}{_MONTH_NAME[expiry_mm]}{strike_int}{opt_type}"
+
+    m = _MONTH_COMPACT.get(expiry_mm, str(expiry_mm))
+    dd = str(expiry_dd).zfill(2)
     return f"{prefix}:{sym_root}{yy}{m}{dd}{strike_int}{opt_type}"
 
 

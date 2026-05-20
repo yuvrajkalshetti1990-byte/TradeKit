@@ -149,9 +149,11 @@ class ExitReason(str, enum.Enum):
 
 
 class CalcMode(str, enum.Enum):
-    """Calculation mode from Pine Script input."""
+    """Calculation mode from Pine Script input (matches Pine options=["Auto","Strict","Simple"])."""
     AUTO = "Auto"
-    MANUAL = "Manual"
+    STRICT = "Strict"
+    SIMPLE = "Simple"
+    MANUAL = "Manual"  # legacy value — treated as Auto
 
 
 class TradeAction(str, enum.Enum):

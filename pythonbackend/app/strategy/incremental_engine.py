@@ -194,6 +194,34 @@ def update_indicators_incremental(
         recursive_state=next_rec
     )
 
+def replay_indicator_series(
+    candles: list[dict[str, Any]],
+    ema_length: int = EMA_LENGTH,
+    vwma_length: int = VWMA_LENGTH,
+) -> list[IndicatorSnapshot]:
+    """
+    Replay indicator computation bar-by-bar, returning one snapshot per input candle.
+    Index-aligned: result[i] is the indicator state AFTER processing candles[i].
+    Uses the same incremental formulas as the live engine — no recomputation divergence.
+    """
+    if not candles:
+        return []
+    snaps: list[IndicatorSnapshot] = []
+    prev_snap = IndicatorSnapshot()
+    for i, candle in enumerate(candles):
+        prev_candle = candles[i - 1] if i > 0 else None
+        snap = update_indicators_incremental(
+            prev=prev_snap,
+            current_candle=candle,
+            prev_candle=prev_candle,
+            ema_length=ema_length,
+            vwma_length=vwma_length,
+        )
+        snaps.append(snap)
+        prev_snap = snap
+    return snaps
+
+
 def bootstrap_from_series(
     candles: list[dict[str, Any]],
     ema_length: int = EMA_LENGTH,

@@ -1,75 +1,157 @@
 'use client'
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 
-interface Trade {
-  tradeId: string;
-  strikeLabel: string;
-  strikePrice: number;
+interface ManualTrade {
+  manual_trade_id: string;
+  index: string;
+  label: string;
+  strike_price: number;
   direction: string;
-  optionType: string;
-  entryPrice: number;
-  currentPrice: number;
-  lots: number;
-  floatingPnl: number;
-  entryTime: string;
-  status: string;
   source: string;
-  isReplay: boolean;
+  lots: number;
+  lot_size: number;
+  qty: number;
+  entry_price: number;
+  current_price: number;
+  unrealized_pnl: number;
+  entry_time: string;
+  status: string;
+  execution_mode: string;
+  // exit fields (CLOSED trades only)
+  exit_price?: number;
+  exit_time?: string;
+  exit_reason?: string;
+  realized_pnl?: number;
 }
 
-const OngoingTradesTable = ({ 
-  className = "", 
-  trades = [], 
+const OngoingTradesTable = ({
+  className = "",
   engineRunning = false,
   index = "NIFTY"
-}: { 
+}: {
   className?: string;
-  trades?: Trade[];
+  trades?: unknown[];   // kept for interface compat — ignored; component self-polls
   engineRunning?: boolean;
   index?: string;
 }) => {
   const [mounted, setMounted] = useState(false);
+  const [trades, setTrades] = useState<ManualTrade[]>([]);
+  const [closedTrades, setClosedTrades] = useState<ManualTrade[]>([]);
+  const [bookingId, setBookingId] = useState<string | null>(null);
+  const [bookResult, setBookResult] = useState<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
+  useEffect(() => {
+    const fetchManualTrades = async () => {
+      try {
+        const res = await fetch(`/api/v1/manual-trades?index=${index}`);
+        const data = await res.json();
+        if (data.status === 'success') {
+          setTrades(data.data.trades ?? []);
+          setClosedTrades(data.data.closed_trades ?? []);
+        }
+      } catch {
+        // preserve last known state on transient errors
+      }
+    };
+    fetchManualTrades();
+    const interval = setInterval(fetchManualTrades, 2000);
+    return () => clearInterval(interval);
+  }, [index]);
+
+  const handleBook = useCallback(async (trade: ManualTrade) => {
+    if (bookingId) return;
+    setBookingId(trade.manual_trade_id);
+    setBookResult(null);
+    try {
+      const res = await fetch('/api/v1/manual-trades/exit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          index: trade.index,
+          label: trade.label,
+          direction: trade.direction,
+          source: 'ROW',
+          price_mode: 'MARKET',
+        }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const ct = data.data.closed_trades;
+        setBookResult(`✅ ${trade.label} ${trade.direction === 'LONG' ? 'LX' : 'SX'} @ ₹${ct[0]?.exit_price} · P&L ₹${ct[0]?.realized_pnl}`);
+      } else {
+        setBookResult(`❌ ${data.detail || data.message || 'Exit failed'}`);
+      }
+    } catch {
+      setBookResult('❌ Network error — backend unreachable');
+    } finally {
+      setBookingId(null);
+    }
+  }, [bookingId]);
+
   if (!mounted) return <div className="h-40 bg-gray-900 animate-pulse rounded-md" />;
 
-  const totalMTM = trades.reduce((sum, trade) => sum + trade.floatingPnl, 0);
+  const totalMTM = trades.reduce((sum, t) => sum + t.unrealized_pnl, 0);
+  const totalRealizedPnl = closedTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
 
   return (
     <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className}`}>
-      {/* Header with Control Buttons */}
+      {/* Header */}
       <div className="bg-[#1f2937] p-3 border-b border-gray-700">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
-            📊 Active Trades ({index})
+            📊 Manual PAPER Trades
+            <span className="text-[10px] font-normal text-gray-400">(QTP / row-level entries)</span>
           </h3>
-          <div className="text-sm text-gray-300">
-            Total MTM: <span className={totalMTM >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
-              ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+          <div className="flex items-center gap-4 text-sm text-gray-300">
+            <span>
+              Live MTM:{' '}
+              <span className={totalMTM >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+                ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+              </span>
             </span>
+            {closedTrades.length > 0 && (
+              <span>
+                Session P&L:{' '}
+                <span className={totalRealizedPnl >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+                  {totalRealizedPnl >= 0 ? '+' : ''}₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                </span>
+              </span>
+            )}
           </div>
         </div>
 
-        {/* Control Buttons */}
         <div className="flex items-center gap-3 flex-wrap">
           <span className={`text-xs px-2 py-1 rounded font-bold ${
             engineRunning ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300'
           }`}>
             {engineRunning ? '🟢 RUNNING' : '🔴 STOPPED'}
           </span>
+          <span className="text-xs px-2 py-1 rounded font-bold bg-purple-900/40 text-purple-300">
+            PAPER
+          </span>
         </div>
       </div>
 
-      {/* Trades Table */}
+      {/* Book result banner */}
+      {bookResult && (
+        <div className={`px-3 py-2 text-[11px] font-semibold border-b border-gray-700 ${
+          bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'
+        }`}>
+          {bookResult}
+        </div>
+      )}
+
+      {/* Active Trades Table */}
       <div className="overflow-x-auto">
-        <table className="w-full text-[11px] border-collapse min-w-[1000px]">
+        <table className="w-full text-[11px] border-collapse min-w-[900px]">
           <thead className="bg-[#1d4ed8]">
             <tr>
-              {["TYPE", "SYMBOL", "SOURCE", "QTY", "ENTRY", "CURRENT", "MTM", "ENTRY TIME", "STATUS", "BOOK"].map(h => (
+              {["TIME", "INDEX", "STRIKE", "DIR", "LOTS", "ENTRY", "CURRENT", "PTS", "P&L", "SOURCE", "MODE", "BOOK"].map(h => (
                 <th key={h} className="px-2 py-1 text-left font-bold text-white border-r border-blue-900 whitespace-nowrap">
                   {h}
                 </th>
@@ -80,70 +162,158 @@ const OngoingTradesTable = ({
           <tbody>
             {trades.length === 0 ? (
               <tr>
-                <td colSpan={10} className="px-4 py-8 text-center text-gray-500 italic">
-                  No active trades for {index}
+                <td colSpan={12} className="px-4 py-8 text-center">
+                  <p className="text-gray-500 italic">No active manual PAPER trades.</p>
+                  <p className="text-gray-600 text-[10px] mt-1">
+                    Use QTP LE / SE or the row-level Trade button to create PAPER entries.
+                  </p>
                 </td>
               </tr>
             ) : (
-              trades.map((trade) => (
-                <tr key={trade.tradeId} className="border-t border-gray-800 hover:bg-gray-800/50 transition-colors">
-                  <td className={`px-2 py-1 font-bold text-xs ${
-                    trade.direction === 'LONG' ? 'text-green-400' : 'text-red-400'
-                  }`}>
-                    {trade.direction === 'LONG' ? 'BUY' : 'SELL'}
-                  </td>
-                  <td className="px-2 py-1 text-white font-mono font-semibold">
-                    {trade.strikeLabel} {trade.optionType}
-                  </td>
-                  <td className="px-2 py-1">
-                    <div className="flex items-center gap-1">
-                      <span className={`px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold ${
-                        trade.source === 'LIVE' ? 'bg-blue-600/20 text-blue-400' : 'bg-purple-600/20 text-purple-400'
-                      }`}>
+              trades.map((trade) => {
+                const pts = trade.direction === 'LONG'
+                  ? trade.current_price - trade.entry_price
+                  : trade.entry_price - trade.current_price;
+                const isBooking = bookingId === trade.manual_trade_id;
+                return (
+                  <tr key={trade.manual_trade_id} className="border-t border-gray-800 hover:bg-gray-800/50 transition-colors">
+                    <td className="px-2 py-1 text-gray-400 text-[10px]">
+                      {new Date(trade.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </td>
+                    <td className="px-2 py-1 text-gray-300 font-mono">{trade.index}</td>
+                    <td className="px-2 py-1 text-white font-mono font-semibold">
+                      {trade.label}
+                      {trade.strike_price > 0 && (
+                        <span className="text-gray-400 ml-1 text-[9px]">{trade.strike_price}</span>
+                      )}
+                    </td>
+                    <td className={`px-2 py-1 font-bold text-xs ${
+                      trade.direction === 'LONG' ? 'text-green-400' : 'text-red-400'
+                    }`}>
+                      {trade.direction === 'LONG' ? 'LONG' : 'SHORT'}
+                    </td>
+                    <td className="px-2 py-1 text-gray-300 font-semibold">{trade.lots}</td>
+                    <td className="px-2 py-1 text-blue-300">₹{trade.entry_price.toFixed(2)}</td>
+                    <td className="px-2 py-1 text-yellow-300 font-semibold">₹{trade.current_price.toFixed(2)}</td>
+                    <td className={`px-2 py-1 font-semibold ${pts >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                      {pts >= 0 ? '+' : ''}{pts.toFixed(2)}
+                    </td>
+                    <td className={`px-2 py-1 font-bold ${
+                      trade.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'
+                    }`}>
+                      {trade.unrealized_pnl >= 0 ? '+' : ''}₹{trade.unrealized_pnl.toFixed(2)}
+                    </td>
+                    <td className="px-2 py-1">
+                      <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-purple-600/20 text-purple-400">
                         {trade.source}
                       </span>
-                      {trade.isReplay && (
-                        <span className="bg-yellow-600/20 text-yellow-400 px-1 py-0.5 rounded-[2px] text-[9px] font-bold">
-                          REPLAY
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="px-2 py-1 text-gray-300 font-semibold">{trade.lots}</td>
-                  <td className="px-2 py-1 text-blue-300">₹{trade.entryPrice.toFixed(2)}</td>
-                  <td className="px-2 py-1 text-yellow-300 font-semibold">₹{trade.currentPrice.toFixed(2)}</td>
-                  <td className={`px-2 py-1 font-bold ${
-                    trade.floatingPnl >= 0 ? 'text-green-400' : 'text-red-400'
-                  }`}>
-                    {trade.floatingPnl >= 0 ? '+' : ''}{trade.floatingPnl.toFixed(2)}
-                  </td>
-                  <td className="px-2 py-1 text-gray-400 text-[10px]">
-                    {new Date(trade.entryTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </td>
-                  <td className="px-2 py-1">
-                    <span className="px-2 py-0.5 bg-green-900 text-green-300 rounded text-[10px] font-bold">
-                      ACTIVE
-                    </span>
-                  </td>
-                  <td className="px-2 py-1 text-center">
-                    <button className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-white text-[10px] font-bold rounded transition-colors opacity-50 cursor-not-allowed">
-                      BOOK
-                    </button>
-                  </td>
-                </tr>
-              ))
+                    </td>
+                    <td className="px-2 py-1">
+                      <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-amber-600/20 text-amber-400">
+                        {trade.execution_mode}
+                      </span>
+                    </td>
+                    <td className="px-2 py-1 text-center">
+                      <button
+                        onClick={() => handleBook(trade)}
+                        disabled={!!bookingId}
+                        title={`Exit this PAPER ${trade.direction} trade at current backend LTP. No broker order.`}
+                        className={`px-2 py-0.5 text-white text-[10px] font-bold rounded transition-colors ${
+                          isBooking
+                            ? 'bg-gray-600 opacity-60 cursor-wait'
+                            : 'bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed'
+                        }`}
+                      >
+                        {isBooking ? '...' : 'BOOK'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
       </div>
 
-      {/* Footer Info */}
+      {/* Closed Trades Section */}
+      {closedTrades.length > 0 && (
+        <div className="border-t border-gray-700">
+          <div className="bg-[#111827] px-3 py-1.5 text-[10px] font-bold text-gray-400 uppercase tracking-wide">
+            Closed Trades (session)
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-[10px] border-collapse min-w-[900px]">
+              <thead className="bg-gray-800">
+                <tr>
+                  {["ENTRY", "EXIT", "STRIKE", "DIR", "LOTS", "ENTRY PX", "EXIT PX", "PTS", "REALIZED P&L", "REASON", "SOURCE"].map(h => (
+                    <th key={h} className="px-2 py-1 text-left font-bold text-gray-400 border-r border-gray-700 whitespace-nowrap">
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {closedTrades.map((trade) => {
+                  const pts = trade.direction === 'LONG'
+                    ? (trade.exit_price ?? 0) - trade.entry_price
+                    : trade.entry_price - (trade.exit_price ?? 0);
+                  const pnl = trade.realized_pnl ?? 0;
+                  return (
+                    <tr key={trade.manual_trade_id} className="border-t border-gray-800/60 opacity-75">
+                      <td className="px-2 py-1 text-gray-500 text-[9px]">
+                        {new Date(trade.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </td>
+                      <td className="px-2 py-1 text-gray-500 text-[9px]">
+                        {trade.exit_time
+                          ? new Date(trade.exit_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                          : '--'}
+                      </td>
+                      <td className="px-2 py-1 text-gray-400 font-mono">
+                        {trade.label}
+                        {trade.strike_price > 0 && (
+                          <span className="text-gray-600 ml-1">{trade.strike_price}</span>
+                        )}
+                      </td>
+                      <td className={`px-2 py-1 font-bold ${trade.direction === 'LONG' ? 'text-green-600' : 'text-red-600'}`}>
+                        {trade.direction}
+                      </td>
+                      <td className="px-2 py-1 text-gray-500">{trade.lots}</td>
+                      <td className="px-2 py-1 text-gray-500">₹{trade.entry_price.toFixed(2)}</td>
+                      <td className="px-2 py-1 text-gray-400">₹{(trade.exit_price ?? 0).toFixed(2)}</td>
+                      <td className={`px-2 py-1 font-semibold ${pts >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                        {pts >= 0 ? '+' : ''}{pts.toFixed(2)}
+                      </td>
+                      <td className={`px-2 py-1 font-bold ${pnl >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                        {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
+                      </td>
+                      <td className="px-2 py-1">
+                        <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-gray-700 text-gray-400">
+                          {trade.exit_reason ?? '--'}
+                        </span>
+                      </td>
+                      <td className="px-2 py-1 text-gray-500">{trade.source}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Footer */}
       <div className="border-t border-gray-700 bg-[#020617] text-[11px] px-3 py-2">
         <div className="flex flex-wrap gap-4 items-center">
-          <span className="text-white font-bold">Active Trades: {trades.length}</span>
+          <span className="text-white font-bold">Active: {trades.length}</span>
           <span className={`font-bold ${totalMTM >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-            Session MTM: ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            Live MTM: ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
           </span>
+          {closedTrades.length > 0 && (
+            <span className={`font-bold ${totalRealizedPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+              Closed: {closedTrades.length} · P&L ₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            </span>
+          )}
+          <span className="text-gray-500 text-[10px]">Auto strategy trades are in the P&amp;L table above.</span>
         </div>
       </div>
     </div>

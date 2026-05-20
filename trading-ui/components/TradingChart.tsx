@@ -1,395 +1,514 @@
 'use client'
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+
+interface ChartCandle {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface ChartIndicator {
+  timestamp: string;
+  ema: number | null;
+  vwap: number | null;
+  vwma: number | null;
+  supertrend: number | null;
+  supertrendDir: number | null;
+  rsi: number | null;
+  roc: number | null;
+  plusDI: number | null;
+  minusDI: number | null;
+  adx: number | null;
+  chop: number | null;
+}
+
+interface VisualsConfig {
+  showEma20: boolean;
+  showVwap: boolean;
+  showVwma: boolean;
+  showSupertrend: boolean;
+  showMomentumLabels: boolean;
+  showDirectionalLabels: boolean;
+  emaLength?: number;
+  vwmaLength?: number;
+}
+
+interface ChartLabel {
+  time: string;
+  type: 'momentum' | 'directional';
+  text: string;
+  position: 'aboveBar' | 'belowBar';
+  color: string;
+  shape: 'arrowUp' | 'arrowDown' | 'circle';
+}
+
+interface ChartData {
+  index: string;
+  label: string;
+  strikePrice?: number;
+  timeframeMins: number;
+  totalBars: number;
+  candles: ChartCandle[];
+  indicators: ChartIndicator[];
+  labels?: ChartLabel[];
+  visuals: VisualsConfig;
+}
+
+const toUnixSec = (iso: string): number => Math.floor(new Date(iso).getTime() / 1000);
 
 const TradingChart = ({ className = "", style = {} }: { className?: string; style?: React.CSSProperties }) => {
   const [activeIndex, setActiveIndex] = useState<'NIFTY' | 'SENSEX' | 'BANKNIFTY'>('NIFTY');
-  const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '1d'>('5m');
-  const [chartType, setChartType] = useState<'candlestick' | 'line'>('candlestick');
-  const [countdown, setCountdown] = useState(0);
+  const [activeLabel, setActiveLabel] = useState<'S1' | 'S2' | 'S3' | 'S4' | 'S5'>('S3');
+  const [chartData, setChartData] = useState<ChartData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
+  const [countdown, setCountdown] = useState(0);
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const chartContainerRef = useRef<HTMLDivElement>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const chartRef = useRef<any>(null);
 
-  // Countdown timer for candle completion
+  useEffect(() => { setMounted(true); }, []);
+
+  // Countdown to next 3-min candle close
   useEffect(() => {
     if (!mounted) return;
-    
-    const getTimeframeSeconds = () => {
-      switch(timeframe) {
-        case '1m': return 60;
-        case '5m': return 300;
-        case '15m': return 900;
-        case '1h': return 3600;
-        case '1d': return 86400;
-        default: return 300;
-      }
-    };
-
-    const updateCountdown = () => {
+    const update = () => {
       const now = new Date();
-      const timeframeSeconds = getTimeframeSeconds();
-      let secondsElapsed = 0;
-      
-      if (timeframe === '1d') {
-        const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 15, 0);
-        secondsElapsed = Math.floor((now.getTime() - startOfDay.getTime()) / 1000);
-      } else if (timeframe === '1h') {
-        secondsElapsed = now.getMinutes() * 60 + now.getSeconds();
-      } else {
-        const minutes = timeframe === '1m' ? 1 : timeframe === '5m' ? 5 : 15;
-        secondsElapsed = (now.getMinutes() % minutes) * 60 + now.getSeconds();
+      const elapsed = (now.getMinutes() % 3) * 60 + now.getSeconds();
+      setCountdown(180 - (elapsed % 180));
+    };
+    update();
+    const interval = setInterval(update, 1000);
+    return () => clearInterval(interval);
+  }, [mounted]);
+
+  const fetchChartData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/strategy/chart-data?index=${activeIndex}&label=${activeLabel}&bars=125`
+      );
+      if (res.status === 404) {
+        setError('Engine not running');
+        setChartData(null);
+        return;
       }
-      
-      const remaining = timeframeSeconds - (secondsElapsed % timeframeSeconds);
-      setCountdown(remaining);
+      const json = await res.json();
+      if (json.status === 'success') {
+        setChartData(json.data);
+      } else {
+        setError(json.detail || 'Failed to fetch chart data');
+      }
+    } catch {
+      setError('Cannot reach backend');
+    } finally {
+      setLoading(false);
+    }
+  }, [activeIndex, activeLabel]);
+
+  useEffect(() => {
+    if (mounted) fetchChartData();
+  }, [mounted, fetchChartData]);
+
+  // Build/rebuild chart when data changes
+  useEffect(() => {
+    if (!mounted || !chartContainerRef.current || !chartData || chartData.candles.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const init = async () => {
+      const { createChart, ColorType, CrosshairMode, LineStyle } = await import('lightweight-charts');
+      if (cancelled) return;
+
+      // Tear down previous instance
+      if (chartRef.current) {
+        chartRef.current.remove();
+        chartRef.current = null;
+      }
+
+      const container = chartContainerRef.current!;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const istFormatter = (time: any): string => {
+        const date = new Date((time as number) * 1000);
+        return date.toLocaleTimeString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+      };
+
+      const chart = createChart(container, {
+        layout: {
+          background: { type: ColorType.Solid, color: '#0f172a' },
+          textColor: '#94a3b8',
+        },
+        grid: {
+          vertLines: { color: '#1e293b' },
+          horzLines: { color: '#1e293b' },
+        },
+        crosshair: { mode: CrosshairMode.Normal },
+        rightPriceScale: { borderColor: '#374151' },
+        timeScale: {
+          borderColor: '#374151',
+          timeVisible: true,
+          secondsVisible: false,
+          tickMarkFormatter: istFormatter,
+        },
+        localization: {
+          timeFormatter: istFormatter,
+        },
+        width: container.clientWidth,
+        height: 320,
+      });
+
+      chartRef.current = chart;
+
+      // Candlestick series
+      const candleSeries = chart.addCandlestickSeries({
+        upColor: '#22c55e',
+        downColor: '#ef4444',
+        borderUpColor: '#22c55e',
+        borderDownColor: '#ef4444',
+        wickUpColor: '#22c55e',
+        wickDownColor: '#ef4444',
+      });
+      candleSeries.setData(
+        chartData.candles.map(c => ({
+          // lightweight-charts requires UTCTimestamp (number)
+          time: toUnixSec(c.timestamp) as unknown as import('lightweight-charts').UTCTimestamp,
+          open: c.open ?? 0,
+          high: c.high ?? 0,
+          low: c.low ?? 0,
+          close: c.close ?? 0,
+        }))
+      );
+
+      // Render backend-owned chart annotation markers (Mom. / Dir. labels)
+      if (chartData.labels && chartData.labels.length > 0) {
+        // lightweight-charts requires markers sorted ascending by time
+        const sorted = [...chartData.labels].sort(
+          (a, b) => toUnixSec(a.time) - toUnixSec(b.time)
+        );
+        candleSeries.setMarkers(
+          sorted.map(l => ({
+            time: toUnixSec(l.time) as unknown as import('lightweight-charts').UTCTimestamp,
+            position: l.position as import('lightweight-charts').SeriesMarkerPosition,
+            shape: l.shape as import('lightweight-charts').SeriesMarkerShape,
+            color: l.color,
+            text: l.text,
+          }))
+        );
+      }
+
+      const v = chartData.visuals;
+      const indMap = new Map(chartData.indicators.map(ind => [ind.timestamp, ind]));
+      const aligned = chartData.candles.map(c => indMap.get(c.timestamp) ?? null);
+
+      // EMA overlay
+      if (v.showEma20) {
+        const emaSeries = chart.addLineSeries({ color: '#3b82f6', lineWidth: 1, title: 'EMA' });
+        emaSeries.setData(
+          aligned
+            .filter((ind): ind is ChartIndicator => ind !== null && ind.ema !== null)
+            .map(ind => ({
+              time: toUnixSec(ind.timestamp) as unknown as import('lightweight-charts').UTCTimestamp,
+              value: ind.ema!,
+            }))
+        );
+      }
+
+      // VWAP overlay
+      if (v.showVwap) {
+        const vwapSeries = chart.addLineSeries({ color: '#a855f7', lineWidth: 1, title: 'VWAP' });
+        vwapSeries.setData(
+          aligned
+            .filter((ind): ind is ChartIndicator => ind !== null && ind.vwap !== null)
+            .map(ind => ({
+              time: toUnixSec(ind.timestamp) as unknown as import('lightweight-charts').UTCTimestamp,
+              value: ind.vwap!,
+            }))
+        );
+      }
+
+      // VWMA overlay
+      if (v.showVwma) {
+        const vwmaSeries = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1, title: 'VWMA' });
+        vwmaSeries.setData(
+          aligned
+            .filter((ind): ind is ChartIndicator => ind !== null && ind.vwma !== null)
+            .map(ind => ({
+              time: toUnixSec(ind.timestamp) as unknown as import('lightweight-charts').UTCTimestamp,
+              value: ind.vwma!,
+            }))
+        );
+      }
+
+      // SuperTrend overlay
+      if (v.showSupertrend) {
+        const stSeries = chart.addLineSeries({
+          color: '#ec4899',
+          lineWidth: 2,
+          lineStyle: LineStyle.Dashed,
+          title: 'ST',
+        });
+        stSeries.setData(
+          aligned
+            .filter((ind): ind is ChartIndicator => ind !== null && ind.supertrend !== null)
+            .map(ind => ({
+              time: toUnixSec(ind.timestamp) as unknown as import('lightweight-charts').UTCTimestamp,
+              value: ind.supertrend!,
+            }))
+        );
+      }
+
+      // Responsive resize
+      const ro = new ResizeObserver(entries => {
+        if (!cancelled && entries.length > 0) {
+          chart.applyOptions({ width: entries[0].contentRect.width });
+        }
+      });
+      ro.observe(container);
+
+      // Store cleanup handle on the chart object so the outer cleanup can call it
+      (chart as unknown as { _ro: ResizeObserver })._ro = ro;
     };
 
-    updateCountdown();
-    const interval = setInterval(updateCountdown, 1000);
-    return () => clearInterval(interval);
-  }, [timeframe, mounted]);
+    init();
 
-  const formatCountdown = (seconds: number) => {
-    if (seconds >= 3600) {
-      const hours = Math.floor(seconds / 3600);
-      const mins = Math.floor((seconds % 3600) / 60);
-      const secs = seconds % 60;
-      return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-    } else {
-      const mins = Math.floor(seconds / 60);
-      const secs = seconds % 60;
-      return `${mins}:${secs.toString().padStart(2, '0')}`;
-    }
+    return () => {
+      cancelled = true;
+      if (chartRef.current) {
+        const ro = (chartRef.current as unknown as { _ro?: ResizeObserver })._ro;
+        ro?.disconnect();
+        chartRef.current.remove();
+        chartRef.current = null;
+      }
+    };
+  }, [mounted, chartData]);
+
+  const formatCountdown = (s: number) => {
+    const m = Math.floor(s / 60);
+    return `${m}:${(s % 60).toString().padStart(2, '0')}`;
   };
+
+  const latest = chartData?.indicators[chartData.indicators.length - 1] ?? null;
+  const latestClose = chartData?.candles[chartData.candles.length - 1]?.close ?? null;
 
   if (!mounted) {
-    return <div className={`${className} bg-[#0f172a] border border-gray-700 rounded-lg`} style={style}>
-      <div className="p-4 text-center text-gray-400">Loading chart...</div>
-    </div>;
+    return (
+      <div className={`${className} bg-[#0f172a] border border-gray-700 rounded-lg`} style={style}>
+        <div className="p-4 text-center text-gray-400">Loading chart...</div>
+      </div>
+    );
   }
-
-  // Mock chart data - in real app, this would come from API
-  const chartData = {
-    NIFTY: { price: 25850, change: +0.8, color: 'text-green-400' },
-    SENSEX: { price: 84420, change: +1.2, color: 'text-green-400' },
-    BANKNIFTY: { price: 53420, change: -0.3, color: 'text-red-400' }
-  };
-
-  // Mock candlestick data points for visualization
-  const generateCandlesticks = () => {
-    const basePrice = chartData[activeIndex].price;
-    const candles = [];
-    
-    for (let i = 0; i < 50; i++) {
-      const open = basePrice + (Math.random() - 0.5) * 200;
-      const close = open + (Math.random() - 0.5) * 100;
-      const high = Math.max(open, close) + Math.random() * 50;
-      const low = Math.min(open, close) - Math.random() * 50;
-      
-      candles.push({ open, high, low, close, volume: Math.random() * 1000000 });
-    }
-    return candles;
-  };
-
-  const candlesticks = generateCandlesticks();
 
   return (
     <div className={`bg-[#0f172a] border border-gray-700 rounded-lg overflow-hidden ${className}`} style={style}>
-      {/* Chart Header */}
+      {/* Header */}
       <div className="bg-[#1e293b] p-3 border-b border-gray-700">
+        {/* Chart title */}
+        <div className="flex items-baseline gap-2 mb-2">
+          <span className="text-sm font-semibold text-white">
+            {activeIndex} {activeLabel}{activeLabel === 'S3' ? ' ATM' : ''} Straddle
+          </span>
+          {chartData?.strikePrice && (
+            <span className="text-xs text-gray-400">₹{chartData.strikePrice.toLocaleString()}</span>
+          )}
+        </div>
+
         <div className="flex items-center justify-between flex-wrap gap-3">
-          {/* Index Selector */}
+
+          {/* Index selector */}
           <div className="flex gap-1">
-            {(['NIFTY', 'SENSEX', 'BANKNIFTY'] as const).map((index) => (
+            {(['NIFTY', 'SENSEX', 'BANKNIFTY'] as const).map(idx => (
               <button
-                key={index}
-                onClick={() => setActiveIndex(index)}
+                key={idx}
+                onClick={() => setActiveIndex(idx)}
                 className={`px-3 py-1 text-xs font-semibold rounded transition-colors ${
-                  activeIndex === index
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                  activeIndex === idx ? 'bg-blue-600 text-white' : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
                 }`}
               >
-                {index}
+                {idx}
               </button>
             ))}
           </div>
 
-          {/* Price Display with Countdown */}
-          <div className="flex items-center gap-4">
-            <div className="text-center">
-              <div className="text-sm font-bold text-white">{chartData[activeIndex].price.toLocaleString()}</div>
-              <div className={`text-xs font-semibold ${chartData[activeIndex].color}`}>
-                {chartData[activeIndex].change > 0 ? '+' : ''}{chartData[activeIndex].change}%
-              </div>
-            </div>
-            
-            {/* Countdown Timer */}
-            <div className="text-center border-l border-gray-600 pl-4">
-              <div className="text-xs text-gray-400">Next Candle</div>
-              <div className="text-sm font-bold text-cyan-400">
-                {formatCountdown(countdown)}
-              </div>
-            </div>
-          </div>
-
-          {/* Timeframe Selector */}
+          {/* Strike selector */}
           <div className="flex gap-1">
-            {(['1m', '5m', '15m', '1h', '1d'] as const).map((tf) => (
+            {(['S1', 'S2', 'S3', 'S4', 'S5'] as const).map(lbl => (
               <button
-                key={tf}
-                onClick={() => setTimeframe(tf)}
+                key={lbl}
+                onClick={() => setActiveLabel(lbl)}
                 className={`px-2 py-1 text-xs rounded transition-colors ${
-                  timeframe === tf
-                    ? 'bg-green-600 text-white'
+                  activeLabel === lbl
+                    ? lbl === 'S3' ? 'bg-orange-600 text-white' : 'bg-green-700 text-white'
                     : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
                 }`}
               >
-                {tf}
+                {lbl}{lbl === 'S3' ? ' ATM' : ''}
               </button>
             ))}
           </div>
 
-          {/* Chart Type Toggle */}
-          <div className="flex gap-1">
-            <button
-              onClick={() => setChartType('candlestick')}
-              className={`px-2 py-1 text-xs rounded transition-colors ${
-                chartType === 'candlestick'
-                  ? 'bg-orange-600 text-white'
-                  : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-              }`}
-            >
-              📊 Candles
-            </button>
-            <button
-              onClick={() => setChartType('line')}
-              className={`px-2 py-1 text-xs rounded transition-colors ${
-                chartType === 'line'
-                  ? 'bg-orange-600 text-white'
-                  : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-              }`}
-            >
-              📈 Line
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Chart Area */}
-      <div className="relative h-80 bg-[#0f172a] p-4">
-        {/* Chart Canvas Placeholder */}
-        <div className="w-full h-full relative border border-gray-800 rounded bg-gradient-to-b from-gray-900 to-black">
-          
-          {/* Grid Lines */}
-          <div className="absolute inset-0">
-            {/* Horizontal grid lines */}
-            {[0, 25, 50, 75, 100].map((percent) => (
-              <div
-                key={`h-${percent}`}
-                className="absolute w-full border-t border-gray-800 opacity-30"
-                style={{ top: `${percent}%` }}
-              />
-            ))}
-            {/* Vertical grid lines */}
-            {[0, 20, 40, 60, 80, 100].map((percent) => (
-              <div
-                key={`v-${percent}`}
-                className="absolute h-full border-l border-gray-800 opacity-30"
-                style={{ left: `${percent}%` }}
-              />
-            ))}
-          </div>
-
-          {/* Mock Chart Visualization */}
-          <div className="absolute inset-4">
-            {chartType === 'candlestick' ? (
-              /* Candlestick Chart Simulation */
-              <div className="flex items-end justify-between h-full">
-                {candlesticks.slice(0, 30).map((candle, i) => {
-                  const isGreen = candle.close > candle.open;
-                  const bodyHeight = Math.abs(candle.close - candle.open) / 400 * 100;
-                  const wickTop = (candle.high - Math.max(candle.open, candle.close)) / 400 * 100;
-                  const wickBottom = (Math.min(candle.open, candle.close) - candle.low) / 400 * 100;
-                  
-                  return (
-                    <div key={i} className="flex flex-col items-center justify-end h-full" style={{ width: '3%' }}>
-                      {/* Upper wick */}
-                      <div 
-                        className={`w-0.5 ${isGreen ? 'bg-green-400' : 'bg-red-400'}`}
-                        style={{ height: `${wickTop}%` }}
-                      />
-                      {/* Candle body */}
-                      <div 
-                        className={`w-full ${isGreen ? 'bg-green-500' : 'bg-red-500'} border ${isGreen ? 'border-green-400' : 'border-red-400'}`}
-                        style={{ height: `${Math.max(bodyHeight, 1)}%` }}
-                      />
-                      {/* Lower wick */}
-                      <div 
-                        className={`w-0.5 ${isGreen ? 'bg-green-400' : 'bg-red-400'}`}
-                        style={{ height: `${wickBottom}%` }}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              /* Line Chart Simulation */
-              <div className="relative h-full">
-                <svg className="w-full h-full">
-                  <path
-                    d={`M 0,${Math.random() * 80 + 10} ${candlesticks.slice(0, 30).map((_, i) => 
-                      `L ${(i + 1) * (100 / 30)},${Math.random() * 80 + 10}`
-                    ).join(' ')}`}
-                    fill="none"
-                    stroke={chartData[activeIndex].change > 0 ? '#22c55e' : '#ef4444'}
-                    strokeWidth="2"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                </svg>
-              </div>
+          {/* Status + countdown */}
+          <div className="flex items-center gap-3">
+            {loading && <span className="text-xs text-yellow-400 animate-pulse">Loading…</span>}
+            {!loading && error && <span className="text-xs text-red-400">{error}</span>}
+            {!loading && !error && chartData && (
+              <span className="text-xs text-gray-400">{chartData.totalBars} bars · {chartData.timeframeMins}m</span>
             )}
+            {!loading && !error && latestClose !== null && (
+              <span className="text-sm font-bold text-white">{latestClose.toLocaleString()}</span>
+            )}
+            <div className="text-center border-l border-gray-600 pl-3">
+              <div className="text-xs text-gray-400">Next 3m</div>
+              <div className="text-sm font-bold text-cyan-400">{formatCountdown(countdown)}</div>
+            </div>
+            <button
+              onClick={fetchChartData}
+              disabled={loading}
+              className="px-2 py-1 text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white rounded transition-colors"
+            >
+              Refresh
+            </button>
           </div>
-
-          {/* Y-axis Price Labels */}
-          <div className="absolute right-0 top-0 h-full flex flex-col justify-between text-xs text-gray-400 pr-2">
-            {[0, 25, 50, 75, 100].map((percent) => {
-              const price = chartData[activeIndex].price + (50 - percent) * 10;
-              return (
-                <span key={percent} className="bg-gray-900 px-1 rounded">
-                  {price.toLocaleString()}
-                </span>
-              );
-            })}
-          </div>
-
-          {/* X-axis Time Labels */}
-          <div className="absolute bottom-0 left-0 w-full flex justify-between text-xs text-gray-400 pt-2">
-            {['09:15', '10:30', '12:00', '13:30', '15:30'].map((time) => (
-              <span key={time} className="bg-gray-900 px-1 rounded">{time}</span>
-            ))}
-          </div>
-        </div>
-
-        {/* Chart Indicators */}
-        <div className="absolute top-2 left-2 bg-black/70 rounded p-2 text-xs">
-          <div className="flex gap-4 text-white flex-wrap">
-            <span>📈 RSI: <span className="text-yellow-400 font-bold">46</span></span>
-            <span>📊 MACD: <span className="text-green-400 font-bold">+2.1</span></span>
-            <span>📉 EMA: <span className="text-blue-400 font-bold">25,820</span></span>
-            <span>📍 ADX: <span className="text-cyan-400 font-bold">29</span></span>
-            <span>⬆️ +DI: <span className="text-green-400 font-bold">25</span></span>
-            <span>⬇️ -DI: <span className="text-red-400 font-bold">20</span></span>
-            <span>↗️ ROC: <span className="text-orange-400 font-bold">-4.1</span></span>
-          </div>
-        </div>
-
-        {/* Volume Bar at Bottom */}
-        <div className="absolute bottom-12 left-4 right-16 h-8 flex items-end justify-between">
-          {candlesticks.slice(0, 30).map((candle, i) => (
-            <div
-              key={i}
-              className="bg-gray-600 opacity-60 hover:opacity-100 transition-opacity"
-              style={{ 
-                width: '3%', 
-                height: `${(candle.volume / 1000000) * 100}%`,
-                minHeight: '2px'
-              }}
-              title={`Volume: ${candle.volume.toLocaleString()}`}
-            />
-          ))}
         </div>
       </div>
 
-      {/* Chart Controls & Enhanced Indicators */}
-      <div className="bg-[#1e293b] border-t border-gray-700">
-        {/* Technical Indicators Section */}
-        <div className="p-3 border-b border-gray-700">
+      {/* Chart area */}
+      {error ? (
+        <div className="h-80 flex flex-col items-center justify-center text-gray-400 gap-2">
+          <span className="text-sm">
+            {error === 'Engine not running'
+              ? 'Start the engine to view straddle chart data.'
+              : error}
+          </span>
+          <button
+            onClick={fetchChartData}
+            className="px-3 py-1 text-xs bg-gray-700 hover:bg-gray-600 text-white rounded"
+          >
+            Retry
+          </button>
+        </div>
+      ) : (
+        <div ref={chartContainerRef} className="w-full" />
+      )}
+
+      {/* Indicator summary panel */}
+      {latest && !error && (
+        <div className="bg-[#1e293b] border-t border-gray-700 p-3">
+          {/* Overlay legend with current values */}
+          {chartData?.visuals && (
+            <div className="flex gap-4 text-xs mb-2 flex-wrap">
+              {chartData.visuals.showEma20 && (
+                <span className="flex items-center gap-1">
+                  <span className="inline-block w-3 h-0.5 bg-blue-500" />
+                  <span className="text-gray-400">EMA{chartData.visuals.emaLength ? `(${chartData.visuals.emaLength})` : ''}</span>
+                  <span className="text-blue-400 font-semibold">{latest?.ema?.toFixed(1) ?? '--'}</span>
+                </span>
+              )}
+              {chartData.visuals.showVwap && (
+                <span className="flex items-center gap-1">
+                  <span className="inline-block w-3 h-0.5 bg-purple-500" />
+                  <span className="text-gray-400">VWAP</span>
+                  <span className="text-purple-400 font-semibold">{latest?.vwap?.toFixed(1) ?? '--'}</span>
+                </span>
+              )}
+              {chartData.visuals.showVwma && (
+                <span className="flex items-center gap-1">
+                  <span className="inline-block w-3 h-0.5 bg-yellow-500" />
+                  <span className="text-gray-400">VWMA{chartData.visuals.vwmaLength ? `(${chartData.visuals.vwmaLength})` : ''}</span>
+                  <span className="text-yellow-400 font-semibold">{latest?.vwma?.toFixed(1) ?? '--'}</span>
+                </span>
+              )}
+              {chartData.visuals.showSupertrend && (
+                <span className="flex items-center gap-1">
+                  <span className="inline-block w-3 h-0.5 bg-pink-500" />
+                  <span className="text-gray-400">ST</span>
+                  <span className="text-pink-400 font-semibold">{latest?.supertrend?.toFixed(1) ?? '--'}</span>
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-            {/* Basic Indicators */}
             <div className="space-y-1">
               <div className="flex justify-between">
-                <span className="text-gray-400">EMA(20):</span>
-                <span className="text-blue-400 font-semibold">25,842</span>
+                <span className="text-gray-400">EMA:</span>
+                <span className="text-blue-400 font-semibold">{latest.ema?.toFixed(1) ?? '--'}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-400">RSI:</span>
-                <span className="text-yellow-400 font-semibold">46.2</span>
+                <span className={`font-semibold ${
+                  latest.rsi === null ? 'text-gray-500'
+                  : latest.rsi > 70 ? 'text-red-400'
+                  : latest.rsi < 30 ? 'text-green-400'
+                  : 'text-yellow-400'
+                }`}>
+                  {latest.rsi?.toFixed(1) ?? '--'}
+                </span>
               </div>
             </div>
-            
-            {/* ADX Indicators */}
+
             <div className="space-y-1">
               <div className="flex justify-between">
                 <span className="text-gray-400">ADX:</span>
-                <span className="text-cyan-400 font-semibold">29.5</span>
+                <span className="text-cyan-400 font-semibold">{latest.adx?.toFixed(1) ?? '--'}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-400">+DI:</span>
-                <span className="text-green-400 font-semibold">25.8</span>
+                <span className="text-green-400 font-semibold">{latest.plusDI?.toFixed(1) ?? '--'}</span>
               </div>
             </div>
-            
-            {/* More Indicators */}
+
             <div className="space-y-1">
               <div className="flex justify-between">
                 <span className="text-gray-400">-DI:</span>
-                <span className="text-red-400 font-semibold">33.2</span>
+                <span className="text-red-400 font-semibold">{latest.minusDI?.toFixed(1) ?? '--'}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-400">ROC:</span>
-                <span className="text-orange-400 font-semibold">-4.1</span>
+                <span className={`font-semibold ${
+                  latest.roc === null ? 'text-gray-500' : latest.roc >= 0 ? 'text-green-400' : 'text-red-400'
+                }`}>
+                  {latest.roc?.toFixed(2) ?? '--'}
+                </span>
               </div>
             </div>
-            
-            {/* Volume & VWAP */}
+
             <div className="space-y-1">
               <div className="flex justify-between">
-                <span className="text-gray-400">Volume:</span>
-                <span className="text-purple-400 font-semibold">2.4M</span>
+                <span className="text-gray-400">VWAP:</span>
+                <span className="text-purple-400 font-semibold">{latest.vwap?.toFixed(1) ?? '--'}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-gray-400">VWAP:</span>
-                <span className="text-indigo-400 font-semibold">25,835</span>
+                <span className="text-gray-400">VWMA:</span>
+                <span className="text-yellow-400 font-semibold">{latest.vwma?.toFixed(1) ?? '--'}</span>
               </div>
-            </div>
-          </div>
-          
-          {/* Trend Analysis */}
-          <div className="mt-3 pt-3 border-t border-gray-600">
-            <div className="flex justify-between items-center text-xs">
-              <div className="flex gap-4">
-                <span className="text-gray-400">Trend: <span className="text-green-400 font-semibold">BULLISH</span></span>
-                <span className="text-gray-400">Support: <span className="text-blue-400 font-semibold">25,750</span></span>
-                <span className="text-gray-400">Resistance: <span className="text-red-400 font-semibold">26,100</span></span>
-              </div>
-              <div className="text-gray-400">
-                Volatility: <span className="text-orange-400 font-semibold">MEDIUM</span>
+              <div className="flex justify-between">
+                <span className="text-gray-400">CHOP:</span>
+                <span className={`font-semibold ${
+                  latest.chop === null ? 'text-gray-500'
+                  : latest.chop > 61.8 ? 'text-gray-400'
+                  : 'text-orange-400'
+                }`}>
+                  {latest.chop?.toFixed(1) ?? '--'}
+                </span>
               </div>
             </div>
           </div>
         </div>
-        
-        {/* Controls Section */}
-        <div className="p-2 flex items-center justify-between text-xs">
-          <div className="flex gap-4 text-gray-400">
-            <span>🕒 Last Update: {mounted ? new Date().toLocaleTimeString() : '--:--:--'}</span>
-            <span>📊 Total Volume: 2.4M</span>
-          </div>
-          
-          <div className="flex gap-2">
-            <button className="px-2 py-1 bg-gray-700 hover:bg-gray-600 text-white rounded transition-colors">
-              📸 Screenshot
-            </button>
-            <button className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors">
-              🔄 Auto Refresh
-            </button>
-          </div>
-        </div>
-      </div>
+      )}
     </div>
   );
 };

@@ -396,6 +396,7 @@ export default function StrategySettingsModal({
 
         // Visuals
         if (config.visuals) {
+          setShowSuperTrend(config.visuals.showSupertrend ?? false);
           setShowEma20(config.visuals.showEma20 ?? true);
           setEmaPeriod(String(config.visuals.emaPeriod ?? 20));
           setShowVwap(config.visuals.showVwap ?? true);
@@ -887,7 +888,8 @@ export default function StrategySettingsModal({
                       className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc]"
                     >
                       <option>Auto</option>
-                      <option>Manual</option>
+                      <option>Strict</option>
+                      <option>Simple</option>
                     </select>
                     
                     <input 

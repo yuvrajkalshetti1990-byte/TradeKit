@@ -88,6 +88,52 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
     return {"status": "success", "data": status}
 
 
+async def _preflight_symbols(config: StrategyConfig) -> tuple[bool, list[str]]:
+    """Validate CE+PE symbols via Fyers REST before engine start.
+
+    Returns (True, []) when all symbols are valid or Fyers is offline (can't check).
+    Returns (False, [<rejected>]) when Fyers is connected and rejects symbols (-300).
+    Never blocks startup when the token is missing or the quote call fails for
+    a non-symbol reason (rate-limit, auth error, network).
+    """
+    import asyncio
+    from app.models import fyers_model as _fm
+    from app.strategy.data_engine import build_fyers_symbol
+
+    if not _fm._access_token:
+        return True, []
+
+    symbols: list[str] = []
+    for sc in config.strikes:
+        if not sc.enabled or sc.price <= 0:
+            continue
+        for opt in ("CE", "PE"):
+            sym = build_fyers_symbol(
+                config.index.value, sc.price, opt,
+                config.expiry_yy, config.expiry_mm, config.expiry_dd,
+            )
+            symbols.append(sym)
+
+    if not symbols:
+        return True, []
+
+    try:
+        resp = await asyncio.to_thread(_fm.fetch_quotes, symbols, False)
+    except Exception as exc:
+        logger.warning(f"PREFLIGHT_SYMBOL_SKIP | error={exc}")
+        return True, []
+
+    if not resp:
+        return True, []
+
+    if resp.get("s") == "error" and resp.get("code") == -300:
+        rejected: list[str] = resp.get("invalid_symbols") or symbols
+        logger.warning(f"PREFLIGHT_SYMBOL_FAIL | rejected={rejected}")
+        return False, rejected
+
+    return True, []
+
+
 @router.post("/start")
 async def strategy_start(request: StartRequest) -> dict[str, Any]:
     """Start the strategy engine for a given index."""
@@ -99,6 +145,12 @@ async def strategy_start(request: StartRequest) -> dict[str, Any]:
     config = StrategyConfig.load_from_disk(idx)
     if request.config:
         config = StrategyConfig.from_dict({**request.config, "index": request.index})
+
+    ok, rejected = await _preflight_symbols(config)
+    if not ok:
+        msg = f"Invalid expiry/strike. Fyers rejected: {rejected}"
+        logger.error(f"ENGINE_START_BLOCKED | {msg}")
+        return {"status": "error", "message": msg}
 
     try:
         runner = await start_runner(config)
@@ -193,7 +245,13 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
                     detail="Cannot change timeframe while trades are active. Please square off positions first."
                 )
         
-        # If no active trades (or same timeframe), proceed with restart
+        # If no active trades (or same timeframe), run preflight then restart
+        ok, rejected = await _preflight_symbols(config)
+        if not ok:
+            msg = f"Config saved but engine restart blocked: Fyers rejected symbols: {rejected}"
+            logger.error(f"CONFIG_RESTART_BLOCKED | {msg}")
+            return {"status": "error", "message": msg}
+
         await stop_runner(idx, square_off=False)
         await start_runner(config)
         logger.info(f"Strategy engine restarted with new config for {index_str}")
@@ -879,6 +937,251 @@ async def candle_debug(
             "dmi_state":           dmi_state,
         },
     }
+
+
+@router.get("/chart-data")
+async def chart_data(
+    index: str = "NIFTY",
+    label: str = "S3",
+    bars: int = 125,
+) -> dict[str, Any]:
+    """
+    Per-bar straddle candle + indicator series for chart rendering.
+
+    Read-only — does not mutate live strategy state, write DB, or alter runner buffers.
+    Returns the last `bars` candles with a per-candle indicator snapshot computed by
+    replaying the full buffer through the same incremental engine used by the live runner.
+    """
+    try:
+        idx = IndexType(index)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
+
+    runner = get_runner(idx)
+    if runner is None:
+        raise HTTPException(status_code=404, detail="Engine not running")
+
+    from app.strategy.types import StrikeLabel
+    try:
+        lbl = StrikeLabel(label)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid label: {label}. Valid: S1-S5")
+
+    buf = runner._strike_buffers.get(lbl, [])
+    visuals = _visuals_from_config(runner.config)
+    strike_cfg = next((s for s in runner.config.strikes if s.label == lbl.value), None)
+    strike_price = strike_cfg.price if strike_cfg and strike_cfg.price > 0 else None
+
+    if not buf:
+        return {
+            "status": "success",
+            "data": {
+                "index": index,
+                "label": label,
+                "strikePrice": strike_price,
+                "timeframeMins": runner.config.timeframe_minutes,
+                "totalBars": 0,
+                "candles": [],
+                "indicators": [],
+                "labels": [],
+                "visuals": visuals,
+            },
+        }
+
+    from app.strategy.incremental_engine import replay_indicator_series
+    ema_length = runner.config.visuals.ema_period
+    vwma_length = runner.config.visuals.vwma_length
+    all_snaps = replay_indicator_series(buf, ema_length=ema_length, vwma_length=vwma_length)
+
+    tail_start_idx = max(0, len(all_snaps) - bars)
+    tail_candles = buf[-bars:] if len(buf) > bars else buf[:]
+    tail_snaps = all_snaps[-bars:] if len(all_snaps) > bars else all_snaps[:]
+
+    labels_out = _build_chart_labels(
+        all_snaps=all_snaps,
+        all_candles=buf,
+        tail_start_idx=tail_start_idx,
+        show_momentum=runner.config.visuals.show_momentum_labels,
+        show_directional=runner.config.visuals.show_directional_labels,
+    )
+
+    candles_out = [
+        {
+            "timestamp": c.get("date"),
+            "open":   _r(c.get("open")),
+            "high":   _r(c.get("high")),
+            "low":    _r(c.get("low")),
+            "close":  _r(c.get("close")),
+            "volume": c.get("volume", c.get("total_volume", 0)),
+        }
+        for c in tail_candles
+    ]
+
+    indicators_out = [
+        {
+            "timestamp":     tail_candles[i].get("date"),
+            "ema":           _r(s.ema),
+            "vwap":          _r(s.vwap),
+            "vwma":          _r(s.vwma),
+            "supertrend":    _r(s.supertrend),
+            "supertrendDir": s.supertrend_direction,
+            "rsi":           _r(s.rsi),
+            "roc":           _r(s.roc),
+            "plusDI":        _r(s.plus_di),
+            "minusDI":       _r(s.minus_di),
+            "adx":           _r(s.adx),
+            "chop":          _r(s.chop),
+        }
+        for i, s in enumerate(tail_snaps)
+    ]
+
+    return {
+        "status": "success",
+        "data": {
+            "index": index,
+            "label": label,
+            "strikePrice": strike_price,
+            "timeframeMins": runner.config.timeframe_minutes,
+            "totalBars": len(tail_candles),
+            "candles": candles_out,
+            "indicators": indicators_out,
+            "labels": labels_out,
+            "visuals": visuals,
+        },
+    }
+
+
+def _visuals_from_config(config: Any) -> dict[str, Any]:
+    v = config.visuals
+    return {
+        "showEma20":             v.show_ema20,
+        "showVwap":              v.show_vwap,
+        "showVwma":              v.show_vwma,
+        "showSupertrend":        v.show_supertrend,
+        "showMomentumLabels":    v.show_momentum_labels,
+        "showDirectionalLabels": v.show_directional_labels,
+        "emaLength":             v.ema_period,
+        "vwmaLength":            v.vwma_length,
+    }
+
+
+def _build_chart_labels(
+    all_snaps: list,
+    all_candles: list,
+    tail_start_idx: int,
+    show_momentum: bool,
+    show_directional: bool,
+) -> list[dict]:
+    """
+    Compute chart annotation markers from the full indicator replay.
+
+    Directional labels: Pine-equivalent atmDirState state machine (lines 198-220
+    of pinescript_row.pine). State must be advanced over ALL bars so transitions
+    in the tail window are correct even when prior state was non-zero.
+
+    Momentum labels: procSignal old_part sell condition (close < ema and rsi < 40
+    and DI- > DI+ and roc < 0) and buy condition (close > ema and rsi > 40 and
+    DI+ > DI- and roc > 0). showMomentum is undefined in Pine labels; this is the
+    closest Pine-equivalent mapping documented in the parity report.
+    """
+    labels: list[dict] = []
+
+    if not show_momentum and not show_directional:
+        return labels
+
+    n = len(all_snaps)
+
+    if show_directional:
+        # Pine var int atmDirState = 0 — persists across entire bar history
+        atm_dir_state = 0
+        for i, s in enumerate(all_snaps):
+            di_p = s.plus_di
+            di_m = s.minus_di
+            rsi = s.rsi
+            adx = s.adx
+            if any(v is None for v in [di_p, di_m, rsi, adx]):
+                continue
+
+            # Pine ta.rising(series, 2): series[0] > series[1] > series[2]
+            di_p_rising = (
+                i >= 2
+                and all_snaps[i - 1].plus_di is not None
+                and all_snaps[i - 2].plus_di is not None
+                and di_p > all_snaps[i - 1].plus_di > all_snaps[i - 2].plus_di
+            )
+            di_m_rising = (
+                i >= 2
+                and all_snaps[i - 1].minus_di is not None
+                and all_snaps[i - 2].minus_di is not None
+                and di_m > all_snaps[i - 1].minus_di > all_snaps[i - 2].minus_di
+            )
+
+            bull_pressure = di_p > di_m and di_p_rising
+            bear_pressure = di_m > di_p and di_m_rising
+
+            bull_building = bull_pressure and 45 <= rsi < 55 and adx >= 15
+            bear_building = bear_pressure and 45 < rsi <= 55 and adx >= 15
+            bull_active   = bull_pressure and rsi >= 55 and adx >= 20
+            bear_active   = bear_pressure and rsi <= 45 and adx >= 20
+
+            to_bull_build = bull_building and atm_dir_state != 1
+            to_bear_build = bear_building and atm_dir_state != 2
+            to_bull_act   = bull_active   and atm_dir_state != 3
+            to_bear_act   = bear_active   and atm_dir_state != 4
+
+            in_tail = i >= tail_start_idx
+            ts = all_candles[i].get("date") if i < len(all_candles) else None
+
+            if to_bull_build:
+                atm_dir_state = 1
+                if in_tail and ts:
+                    labels.append({"time": ts, "type": "directional", "text": "BULL BUILDING",
+                                   "position": "belowBar", "color": "#16a34a80", "shape": "arrowUp"})
+            elif to_bear_build:
+                atm_dir_state = 2
+                if in_tail and ts:
+                    labels.append({"time": ts, "type": "directional", "text": "BEAR BUILDING",
+                                   "position": "aboveBar", "color": "#dc262680", "shape": "arrowDown"})
+            elif to_bull_act:
+                atm_dir_state = 3
+                if in_tail and ts:
+                    labels.append({"time": ts, "type": "directional", "text": "BULL ACTIVE",
+                                   "position": "belowBar", "color": "#16a34a", "shape": "arrowUp"})
+            elif to_bear_act:
+                atm_dir_state = 4
+                if in_tail and ts:
+                    labels.append({"time": ts, "type": "directional", "text": "BEAR ACTIVE",
+                                   "position": "aboveBar", "color": "#dc2626", "shape": "arrowDown"})
+
+    if show_momentum:
+        for i in range(tail_start_idx, n):
+            s = all_snaps[i]
+            ts = all_candles[i].get("date") if i < len(all_candles) else None
+            if not ts:
+                continue
+
+            ema   = s.ema
+            rsi   = s.rsi
+            di_p  = s.plus_di
+            di_m  = s.minus_di
+            roc   = s.roc
+            if any(v is None for v in [ema, rsi, di_p, di_m, roc]):
+                continue
+
+            c_close = all_candles[i].get("close", 0) or 0
+
+            # Pine procSignal old_part (Simple price, momentum indicators)
+            sell_cond = c_close < ema and rsi < 40 and di_m > di_p and roc < 0
+            buy_cond  = c_close > ema and rsi > 40 and di_p > di_m and roc > 0
+
+            if sell_cond:
+                labels.append({"time": ts, "type": "momentum", "text": "SELL",
+                               "position": "aboveBar", "color": "#ef4444", "shape": "arrowDown"})
+            elif buy_cond:
+                labels.append({"time": ts, "type": "momentum", "text": "BUY",
+                               "position": "belowBar", "color": "#3b82f6", "shape": "arrowUp"})
+
+    return labels
 
 
 def _r(v: float | None, digits: int = 4) -> float | None:

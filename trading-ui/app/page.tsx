@@ -299,21 +299,120 @@ export default function Home() {
     console.log('Square off all positions');
   };
 
-  const handleQTPAction = (action: 'LE' | 'LX' | 'SE' | 'SX') => {
-    const actionNames: { [key: string]: string } = {
-      'LE': 'Long Entry',
-      'LX': 'Long Exit',
-      'SE': 'Short Entry',
-      'SX': 'Short Exit'
-    };
+  const [qtpSubmitting, setQtpSubmitting] = useState(false);
+  const [qtpResult, setQtpResult] = useState<string | null>(null);
 
-    const selectedStrikes = Object.entries(qtpSelectedStrikes)
-      .filter(([_, selected]) => selected)
-      .map(([strike, _]) => strike);
+  const _qtpSelectedGroups = () => {
+    const groups = strikesByIndex[qtpIndex] ?? [];
+    const selected = new Set<string>();
+    for (const group of groups) {
+      if (group.strikes.some(s => qtpSelectedStrikes[s])) selected.add(group.group);
+    }
+    return selected;
+  };
 
-    const message = `${actionNames[action]} initiated for ${qtpIndex}\nStrike(s): ${selectedStrikes.join(', ') || 'None'}`;
-    console.log(message);
-    alert(`✅ ${message}`);
+  const handleQTPEntry = async (direction: 'LONG' | 'SHORT') => {
+    if (qtpSubmitting) return;
+
+    if (qtpTriggerEnabled) {
+      setQtpResult('❌ Trigger price PAPER simulation not implemented yet.');
+      return;
+    }
+
+    const selectedGroups = _qtpSelectedGroups();
+    if (selectedGroups.size === 0) {
+      setQtpResult('❌ Select at least one strike before entering.');
+      return;
+    }
+
+    const lotsVal = parseInt(qtpQty);
+    if (!lotsVal || lotsVal <= 0) {
+      setQtpResult('❌ Lots must be a positive integer.');
+      return;
+    }
+
+    setQtpSubmitting(true);
+    setQtpResult(null);
+    const created: string[] = [];
+    const errors: string[] = [];
+
+    for (const label of selectedGroups) {
+      try {
+        const body: Record<string, unknown> = {
+          index: qtpIndex, label, direction, source: 'QTP',
+          price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
+          market_protection: qtpMarketProtection,
+          lots: lotsVal,
+        };
+        if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
+        const res = await fetch('/api/v1/manual-trades/entry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+          created.push(`${label} @ ₹${data.data.entry_price}`);
+        } else {
+          errors.push(`${label}: ${data.detail || data.message || 'Error'}`);
+        }
+      } catch {
+        errors.push(`${label}: network error`);
+      }
+    }
+
+    if (created.length > 0) setQtpResult(`✅ PAPER ${direction} — ${created.join(', ')}`);
+    if (errors.length > 0) setQtpResult(prev => `${prev ? prev + '\n' : ''}❌ ${errors.join('; ')}`);
+    setQtpSubmitting(false);
+  };
+
+  const handleQTPExit = async (direction: 'LONG' | 'SHORT') => {
+    if (qtpSubmitting) return;
+
+    if (qtpTriggerEnabled) {
+      setQtpResult('❌ Trigger price PAPER simulation not implemented yet.');
+      return;
+    }
+
+    const selectedGroups = _qtpSelectedGroups();
+    if (selectedGroups.size === 0) {
+      setQtpResult(`❌ Select at least one strike before ${direction === 'LONG' ? 'LX' : 'SX'}.`);
+      return;
+    }
+
+    setQtpSubmitting(true);
+    setQtpResult(null);
+    const closed: string[] = [];
+    const errors: string[] = [];
+
+    for (const label of selectedGroups) {
+      try {
+        const body: Record<string, unknown> = {
+          index: qtpIndex, label, direction, source: 'QTP',
+          price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
+          market_protection: qtpMarketProtection,
+        };
+        if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
+        const res = await fetch('/api/v1/manual-trades/exit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+          const ct = data.data.closed_trades;
+          closed.push(`${label} @ ₹${ct[0]?.exit_price} (P&L ₹${ct[0]?.realized_pnl})`);
+        } else {
+          errors.push(`${label}: ${data.detail || data.message || 'Error'}`);
+        }
+      } catch {
+        errors.push(`${label}: network error`);
+      }
+    }
+
+    if (closed.length > 0) setQtpResult(`✅ PAPER ${direction === 'LONG' ? 'LX' : 'SX'} — ${closed.join(', ')}`);
+    if (errors.length > 0) setQtpResult(prev => `${prev ? prev + '\n' : ''}❌ ${errors.join('; ')}`);
+    setQtpSubmitting(false);
   };
 
   if (!mounted) {
@@ -366,8 +465,8 @@ export default function Home() {
                       ⏳ WARMING UP
                     </span>
                   ) : strategyStatus.marketOpen ? (
-                    <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active and market is open">
-                      ● LIVE
+                    <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
+                      ● PAPER · Live Data
                     </span>
                   ) : (
                     <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
@@ -466,8 +565,9 @@ export default function Home() {
 
           {/* Square Off All */}
           <button
-            onClick={handleSquareOffAll}
-            className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded text-sm transition-colors flex items-center gap-2"
+            disabled
+            title="Paper square-off backend ownership pending. No broker orders are placed."
+            className="px-4 py-2 bg-orange-600/40 text-orange-300/60 rounded text-sm flex items-center gap-2 cursor-not-allowed opacity-50"
           >
             ⚡ Square Off All
           </button>
@@ -503,13 +603,18 @@ export default function Home() {
               setQtpPosition({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
               setShowQTPPopup(true);
             }}
+            title="Future PAPER manual entry panel. LIVE orders are not supported yet."
             className="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded text-sm transition-colors flex items-center gap-2"
           >
             🎯 QTP
           </button>
 
-          <button className="px-4 py-2 bg-gray-600 hover:bg-gray-700 text-white rounded text-sm transition-colors flex items-center gap-2">
-            🔄 Refresh Data
+          <button
+            disabled
+            title="Future action: requests fresh backend market-data snapshot. Does not restart engine or change trades."
+            className="px-4 py-2 bg-gray-600/40 text-gray-400/60 rounded text-sm flex items-center gap-2 cursor-not-allowed opacity-50"
+          >
+            🔄 Refresh Market Data
           </button>
         </div>
 
@@ -537,7 +642,6 @@ export default function Home() {
 
                 {/* Ongoing Trades Table */}
                 <OngoingTradesTable
-                  trades={strategyStatus?.trades || []}
                   engineRunning={strategyStatus?.engineRunning || false}
                   index={selectedIndex}
                 />
@@ -601,28 +705,40 @@ export default function Home() {
                   {/* Action Buttons - LE/LX/SE/SX */}
                   <div>
                     <label className="block text-sm text-gray-300 mb-2 font-bold">Select Entry/Exit Action</label>
+                    <p className="text-xs text-amber-400/80 mb-2">PAPER entry — no broker order is placed.</p>
+                    {qtpResult && (
+                      <p className="text-xs font-semibold mb-2 whitespace-pre-line">{qtpResult}</p>
+                    )}
                     <div className="grid grid-cols-2 gap-2">
                       <button
-                        onClick={() => handleQTPAction('LE')}
-                        className="bg-green-600 hover:bg-green-700 text-white py-3 rounded font-bold text-sm transition-colors"
+                        onClick={() => handleQTPEntry('LONG')}
+                        disabled={qtpSubmitting}
+                        title="Creates a PAPER manual long entry. No broker order is placed."
+                        className="bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
                       >
                         🟢 LE (Long Entry)
                       </button>
                       <button
-                        onClick={() => handleQTPAction('LX')}
-                        className="bg-green-700 hover:bg-green-800 text-white py-3 rounded font-bold text-sm transition-colors"
+                        onClick={() => handleQTPExit('LONG')}
+                        disabled={qtpSubmitting}
+                        title="Closes active PAPER long trade at current backend LTP. No broker order is placed."
+                        className="bg-green-700/60 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
                       >
                         🟢 LX (Long Exit)
                       </button>
                       <button
-                        onClick={() => handleQTPAction('SE')}
-                        className="bg-red-600 hover:bg-red-700 text-white py-3 rounded font-bold text-sm transition-colors"
+                        onClick={() => handleQTPEntry('SHORT')}
+                        disabled={qtpSubmitting}
+                        title="Creates a PAPER manual short entry. No broker order is placed."
+                        className="bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
                       >
                         🔴 SE (Short Entry)
                       </button>
                       <button
-                        onClick={() => handleQTPAction('SX')}
-                        className="bg-red-700 hover:bg-red-800 text-white py-3 rounded font-bold text-sm transition-colors"
+                        onClick={() => handleQTPExit('SHORT')}
+                        disabled={qtpSubmitting}
+                        title="Closes active PAPER short trade at current backend LTP. No broker order is placed."
+                        className="bg-red-700/60 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
                       >
                         🔴 SX (Short Exit)
                       </button>
@@ -649,14 +765,14 @@ export default function Home() {
                   {/* Qty and Price Fields */}
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-sm text-gray-300 mb-2 font-bold">Qty</label>
+                      <label className="block text-sm text-gray-300 mb-2 font-bold">Lots</label>
                       <input
                         type="number"
                         value={qtpQty}
                         onChange={(e) => setQtpQty(e.target.value)}
                         min="1"
                         className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-blue-400"
-                        placeholder="Quantity"
+                        placeholder="Lots"
                       />
                     </div>
                     <div>
@@ -683,7 +799,7 @@ export default function Home() {
                       />
                       <span className="text-sm text-gray-300">Market Price</span>
                     </label>
-                    <label className="flex items-center space-x-2 cursor-pointer">
+                    <label className="flex items-center space-x-2 cursor-pointer" title="Paper-only flag. Broker market protection applies only in future LIVE mode.">
                       <input
                         type="checkbox"
                         checked={qtpMarketProtection}
