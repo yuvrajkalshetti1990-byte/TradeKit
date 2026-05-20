@@ -2161,10 +2161,12 @@ class StrategyRunner:
         trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
         if trade:
             close_trade(trade, strike.close, current_time, exit_result.reason, self._index_config.lot_size)
+            lot_size = self._index_config.lot_size or 25
+            strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
             await record_trade_exit(self.state, trade, current_time.strftime("%Y-%m-%d"), session_id=getattr(self, "session_id", None))
             await self.capture_drift(trade_id, "EXIT", strike.close, current_time)
             strike.current_trade_id = None
-            
+
             # PARITY EVIDENCE COLLECTION
             logger.info(
                 f"[{source.value}] EXIT_EVIDENCE: {trade_id} | Strike: {label.value} | Price: {strike.close} | "
@@ -2209,6 +2211,23 @@ class StrategyRunner:
             logger.info(
                 f"REHYDRATION PNL SEEDED: realized={total_realized:.2f} | "
                 f"shorts={self.state.daily.short_trades} | longs={self.state.daily.long_trades}"
+            )
+
+            # Seed per-strike banked from today's closed LIVE trades (CLEAN_START + CRASH_RECOVERY).
+            # For CRASH_RECOVERY this is overwritten by the per-strike rehydration block below.
+            for t in closed_today:
+                lbl_str = t.get("strike_label", "")
+                try:
+                    lbl = StrikeLabel(lbl_str)
+                    s = self.strikes.get(lbl)
+                    if s is not None:
+                        _lot_size = self._index_config.lot_size or 25
+                        s.banked += (t.get("realized_pnl") or 0.0) / ((t.get("lots") or 1) * _lot_size)
+                except ValueError:
+                    pass
+            logger.info(
+                "PER_STRIKE_BANKED_SEEDED: "
+                + ", ".join(f"{lbl.value}={s.banked:.2f}" for lbl, s in self.strikes.items())
             )
 
             # CLEAN_START: skip position rehydration — no active positions to restore
