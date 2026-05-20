@@ -25,6 +25,8 @@ CORS_ORIGINS = [
     "http://127.0.0.1:3000",
     "https://cbamoon.com",
     "https://www.cbamoon.com",
+    "http://72.60.202.180",
+    "http://72.60.202.180:3000",
 ]
 
 # Fyers Configuration
