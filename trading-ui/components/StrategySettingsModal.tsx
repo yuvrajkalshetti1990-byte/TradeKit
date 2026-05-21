@@ -580,6 +580,7 @@ export default function StrategySettingsModal({
   /* ================= WINDOW STATE ================= */
   const [pos, setPos] = useState({ x: 0, y: 0 });
   const [size, setSize] = useState({ width: 900, height: 700 });
+  const [isMobile, setIsMobile] = useState(false);
 
   const [dragging, setDragging] = useState(false);
   const [resizing, setResizing] = useState<
@@ -596,10 +597,17 @@ export default function StrategySettingsModal({
   /* ================= CENTER ================= */
   useEffect(() => {
     if (!isOpen) return;
-    setPos({
-      x: (window.innerWidth - size.width) / 2,
-      y: (window.innerHeight - size.height) / 2,
-    });
+    const mobile = window.innerWidth < 768;
+    setIsMobile(mobile);
+    if (mobile) {
+      setPos({ x: 0, y: 0 });
+      setSize({ width: window.innerWidth, height: window.innerHeight });
+    } else {
+      setPos({
+        x: (window.innerWidth - size.width) / 2,
+        y: (window.innerHeight - size.height) / 2,
+      });
+    }
   }, [isOpen]);
 
   /* ================= ESC ================= */
@@ -698,18 +706,16 @@ export default function StrategySettingsModal({
 
       {/* MODAL */}
       <div
-        className="fixed z-50 bg-[#1e222d] border border-[#2a2e39] rounded-lg shadow-xl flex flex-col text-[#d1d4dc] text-sm"
-        style={{
-          left: pos.x,
-          top: pos.y,
-          width: size.width,
-          height: size.height,
-        }}
+        className={`fixed z-50 bg-[#1e222d] border border-[#2a2e39] shadow-xl flex flex-col text-[#d1d4dc] text-sm ${isMobile ? 'rounded-none' : 'rounded-lg'}`}
+        style={isMobile
+          ? { inset: 0 }
+          : { left: pos.x, top: pos.y, width: size.width, height: size.height }
+        }
       >
         {/* HEADER */}
         <div
-          onMouseDown={startDrag}
-          className="flex-shrink-0 flex items-center justify-between p-4 border-b border-[#2a2e39] cursor-move select-none"
+          onMouseDown={isMobile ? undefined : startDrag}
+          className={`flex-shrink-0 flex items-center justify-between p-4 border-b border-[#2a2e39] select-none ${isMobile ? '' : 'cursor-move'}`}
         >
           <h2 className="text-lg font-medium text-white">
             Yuvi-N-Short/Long (MasterV6)-Final
@@ -720,7 +726,7 @@ export default function StrategySettingsModal({
         </div>
 
         {/* TABS */}
-        <div className="flex-shrink-0 flex gap-6 px-4 py-2 border-b border-[#2a2e39]">
+        <div className="flex-shrink-0 flex gap-4 sm:gap-6 px-4 py-2 border-b border-[#2a2e39] overflow-x-auto">
           {['inputs', 'style', 'visibility', 'trading'].map((t) => (
             <button
               key={t}
@@ -736,23 +742,25 @@ export default function StrategySettingsModal({
           ))}
         </div>
 
-        {/* LEFT / RIGHT / TOP / BOTTOM RESIZE */}
-        <div
-          className="absolute left-0 top-0 h-full w-2 cursor-ew-resize"
-          onMouseDown={(e) => startResize('left', e)}
-        />
-        <div
-          className="absolute right-0 top-0 h-full w-2 cursor-ew-resize"
-          onMouseDown={(e) => startResize('right', e)}
-        />
-        <div
-          className="absolute top-0 left-0 w-full h-2 cursor-ns-resize"
-          onMouseDown={(e) => startResize('top', e)}
-        />
-        <div
-          className="absolute bottom-0 left-0 w-full h-2 cursor-ns-resize"
-          onMouseDown={(e) => startResize('bottom', e)}
-        />
+        {/* LEFT / RIGHT / TOP / BOTTOM RESIZE — desktop only */}
+        {!isMobile && <>
+          <div
+            className="absolute left-0 top-0 h-full w-2 cursor-ew-resize"
+            onMouseDown={(e) => startResize('left', e)}
+          />
+          <div
+            className="absolute right-0 top-0 h-full w-2 cursor-ew-resize"
+            onMouseDown={(e) => startResize('right', e)}
+          />
+          <div
+            className="absolute top-0 left-0 w-full h-2 cursor-ns-resize"
+            onMouseDown={(e) => startResize('top', e)}
+          />
+          <div
+            className="absolute bottom-0 left-0 w-full h-2 cursor-ns-resize"
+            onMouseDown={(e) => startResize('bottom', e)}
+          />
+        </>}
 
         {/* ✅ SCROLLABLE CONTENT */}
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-6">

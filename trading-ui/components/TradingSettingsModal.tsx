@@ -87,7 +87,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-      <div className="bg-[#1e293b] rounded-lg border border-gray-700 w-full max-w-4xl max-h-[90vh] overflow-hidden">
+      <div className="bg-[#1e293b] rounded-lg border border-gray-700 w-full max-w-4xl max-h-[95dvh] sm:max-h-[90vh] overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-gray-700">
           <h2 className="text-xl font-bold text-white flex items-center gap-2">
@@ -101,10 +101,10 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
           </button>
         </div>
 
-        <div className="flex h-[600px]">
-          {/* Sidebar */}
-          <div className="w-64 bg-[#111827] border-r border-gray-700 p-4">
-            <nav className="space-y-2">
+        <div className="flex flex-col sm:flex-row sm:h-[600px] overflow-hidden">
+          {/* Sidebar — horizontal scroll on mobile, vertical on desktop */}
+          <div className="w-full sm:w-64 bg-[#111827] sm:border-r border-b sm:border-b-0 border-gray-700 p-2 sm:p-4">
+            <nav className="flex sm:flex-col gap-1 overflow-x-auto sm:overflow-x-visible">
               {[
                 { id: 'broker', label: '🏦 Broker API', icon: '🔗' },
                 { id: 'chart', label: '📈 Chart API', icon: '📊' },
@@ -114,7 +114,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id as any)}
-                  className={`w-full text-left px-3 py-2 rounded-md text-sm transition-colors ${
+                  className={`flex-shrink-0 sm:w-full text-left px-3 py-2 rounded-md text-sm transition-colors whitespace-nowrap ${
                     activeTab === tab.id
                       ? 'bg-blue-600 text-white'
                       : 'text-gray-400 hover:text-white hover:bg-gray-700'
@@ -127,7 +127,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
           </div>
 
           {/* Content */}
-          <div className="flex-1 p-6 overflow-y-auto">
+          <div className="flex-1 p-4 sm:p-6 overflow-y-auto">
             
             {/* Broker API Tab */}
             {activeTab === 'broker' && (
