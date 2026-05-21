@@ -158,7 +158,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
 
   return (
     <aside className={`
-      fixed top-14 left-0 bottom-0 w-56 bg-white/95 border-r border-gray-200 z-40 transition-transform duration-300
+      fixed top-14 left-0 bottom-0 w-56 bg-white/95 border-r border-gray-200 z-50 transition-transform duration-300
       ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}
       ${isSidebarVisible ? 'lg:translate-x-0' : 'lg:-translate-x-full'}
     `}>
