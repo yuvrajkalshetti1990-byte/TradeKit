@@ -700,15 +700,15 @@ export default function StrategySettingsModal({
     <>
       {/* OVERLAY */}
       <div
-        className="fixed inset-0 bg-black/60 z-40"
+        className="fixed inset-0 bg-black/60 z-[9998]"
         onClick={onClose}
       />
 
       {/* MODAL */}
       <div
-        className={`fixed z-50 bg-[#1e222d] border border-[#2a2e39] shadow-xl flex flex-col text-[#d1d4dc] text-sm ${isMobile ? 'rounded-none' : 'rounded-lg'}`}
+        className={`fixed z-[9999] bg-[#1e222d] border border-[#2a2e39] shadow-xl flex flex-col text-[#d1d4dc] text-sm ${isMobile ? 'rounded-none' : 'rounded-lg'}`}
         style={isMobile
-          ? { inset: 0 }
+          ? { top: 0, right: 0, bottom: 0, left: 0 }
           : { left: pos.x, top: pos.y, width: size.width, height: size.height }
         }
       >
