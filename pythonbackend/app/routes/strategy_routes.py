@@ -1044,13 +1044,16 @@ async def chart_data(
     # Only closed exits get an exit marker; active trades get entry marker only.
     trade_date = runner.state.daily.date or datetime.now(_IST).strftime("%Y-%m-%d")
     tf_min = runner.config.timeframe_minutes
+    lot_size: int = getattr(runner._index_config, "lot_size", 1)
     trade_markers_out: list[dict] = []
     try:
         from db.database import get_db_connection
         async with get_db_connection() as _db:
             async with _db.execute(
                 "SELECT trade_id, direction, entry_time, entry_price, "
-                "exit_time, exit_price, exit_reason "
+                "exit_time, exit_price, exit_reason, "
+                "lots, realized_pnl, signal_type, prev_regime, "
+                "execution_score, source, strike_price, status "
                 "FROM trades "
                 "WHERE index_name = ? AND strike_label = ? AND origin_type = ? AND date = ? "
                 "ORDER BY entry_time ASC",
@@ -1060,7 +1063,17 @@ async def chart_data(
 
         for t in _db_trades:
             direction = t["direction"]
+
             if t["entry_time"] and t["entry_price"] is not None:
+                # Build entry condition summary from stored fields only
+                _parts: list[str] = []
+                if t.get("signal_type") and t["signal_type"] not in (None, "NONE"):
+                    _parts.append(f"Signal type: {t['signal_type']}")
+                if t.get("prev_regime"):
+                    _parts.append(f"Regime at entry: {t['prev_regime']}")
+                _cond_entry = (". ".join(_parts) + ".") if _parts else ""
+                _cond_entry += " Full condition snapshot not stored for this trade."
+
                 trade_markers_out.append({
                     "time":      _snap_to_candle_iso(t["entry_time"], tf_min),
                     "type":      "SHORT_ENTRY" if direction == "SHORT" else "LONG_ENTRY",
@@ -1069,17 +1082,54 @@ async def chart_data(
                     "direction": direction,
                     "reason":    None,
                     "tradeId":   t["trade_id"],
+                    "details": {
+                        "event":          "ENTRY",
+                        "side":           direction,
+                        "label":          label,
+                        "strike":         t.get("strike_price"),
+                        "entryTime":      t["entry_time"],
+                        "entryPrice":     t["entry_price"],
+                        "signalType":     t.get("signal_type"),
+                        "prevRegime":     t.get("prev_regime"),
+                        "lots":           t.get("lots"),
+                        "lotSize":        lot_size,
+                        "source":         t.get("source"),
+                        "executionScore": t.get("execution_score"),
+                        "conditionSummary": _cond_entry,
+                        "conditions":     [],
+                    },
                 })
+
             if t["exit_time"] and t["exit_price"] is not None:
+                _ep = t["entry_price"] or 0.0
+                _xp = t["exit_price"]
+                _pts = round(_ep - _xp, 2) if direction == "SHORT" else round(_xp - _ep, 2)
+                _er = t.get("exit_reason") or "unknown"
+
                 trade_markers_out.append({
                     "time":      _snap_to_candle_iso(t["exit_time"], tf_min),
                     "type":      "SHORT_EXIT" if direction == "SHORT" else "LONG_EXIT",
                     "text":      "Exit",
-                    "price":     t["exit_price"],
+                    "price":     _xp,
                     "direction": direction,
-                    "reason":    t.get("exit_reason"),
+                    "reason":    _er,
                     "tradeId":   t["trade_id"],
+                    "details": {
+                        "event":        "EXIT",
+                        "side":         direction,
+                        "label":        label,
+                        "strike":       t.get("strike_price"),
+                        "exitTime":     t["exit_time"],
+                        "exitPrice":    _xp,
+                        "exitReason":   _er,
+                        "realizedPnl":  t.get("realized_pnl"),
+                        "points":       _pts,
+                        "conditionSummary": f"Exited by backend exit_reason={_er}."
+                                            " Full condition snapshot not stored for this trade.",
+                        "conditions":   [],
+                    },
                 })
+
     except Exception as _e:
         logger.warning(f"trade_markers query failed (non-fatal): {_e}")
 

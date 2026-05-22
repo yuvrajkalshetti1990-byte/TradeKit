@@ -46,6 +46,36 @@ interface ChartLabel {
   shape: 'arrowUp' | 'arrowDown' | 'circle';
 }
 
+interface TradeMarkerDetails {
+  event: 'ENTRY' | 'EXIT';
+  side: 'SHORT' | 'LONG';
+  label: string;
+  strike?: number;
+  // Entry fields
+  entryTime?: string;
+  entryPrice?: number;
+  signalType?: string;
+  prevRegime?: string;
+  lots?: number;
+  lotSize?: number;
+  source?: string;
+  executionScore?: number;
+  // Exit fields
+  exitTime?: string;
+  exitPrice?: number;
+  exitReason?: string;
+  realizedPnl?: number;
+  points?: number;
+  // Shared
+  conditionSummary?: string;
+  conditions: Array<{
+    name: string;
+    expected: boolean;
+    actual: boolean;
+    values?: Record<string, number>;
+  }>;
+}
+
 interface TradeMarker {
   time: string;
   type: 'SHORT_ENTRY' | 'SHORT_EXIT' | 'LONG_ENTRY' | 'LONG_EXIT';
@@ -54,6 +84,7 @@ interface TradeMarker {
   direction: 'SHORT' | 'LONG';
   reason?: string | null;
   tradeId?: string;
+  details?: TradeMarkerDetails;
 }
 
 interface ChartData {
@@ -90,6 +121,7 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
   const [error, setError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
   const [countdown, setCountdown] = useState(0);
+  const [selectedMarkerKey, setSelectedMarkerKey] = useState<string | null>(null);
 
   const chartContainerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -551,8 +583,146 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
           </div>
         </div>
       )}
+
+      {/* Executed Trade Log — backend-owned, reason-only (no reconstructed conditions) */}
+      {chartData?.tradeMarkers && chartData.tradeMarkers.length > 0 && (
+        <div className="border-t border-gray-700">
+          <div className="bg-[#1e293b] px-3 py-2 flex items-center justify-between">
+            <span className="text-xs font-semibold text-gray-300">
+              Executed Trades — {chartData.label}
+            </span>
+            <span className="text-xs text-gray-500">{chartData.tradeMarkers.length} event{chartData.tradeMarkers.length !== 1 ? 's' : ''}</span>
+          </div>
+          <div className="divide-y divide-gray-800">
+            {chartData.tradeMarkers.map((m, i) => {
+              const key = `${m.tradeId ?? i}-${m.type}`;
+              const isOpen = selectedMarkerKey === key;
+              const style = TRADE_MARKER_STYLES[m.type];
+              const istTime = new Date(m.time).toLocaleTimeString('en-IN', {
+                timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false,
+              });
+              const d = m.details;
+
+              return (
+                <div key={key} className="bg-[#0f172a]">
+                  {/* Summary row */}
+                  <button
+                    className="w-full text-left px-3 py-2 flex items-center gap-3 hover:bg-[#1e293b] transition-colors"
+                    onClick={() => setSelectedMarkerKey(isOpen ? null : key)}
+                  >
+                    <span
+                      className="text-xs font-bold px-1.5 py-0.5 rounded"
+                      style={{ backgroundColor: style.color + '33', color: style.color }}
+                    >
+                      {m.text}
+                    </span>
+                    <span className="text-xs text-gray-400 font-mono">{istTime}</span>
+                    <span className="text-xs text-white font-semibold">₹{m.price.toLocaleString('en-IN')}</span>
+                    {m.reason && (
+                      <span className="text-xs text-gray-500">{m.reason}</span>
+                    )}
+                    {d?.event === 'EXIT' && d.realizedPnl !== undefined && d.realizedPnl !== null && (
+                      <span className={`text-xs font-semibold ml-auto ${d.realizedPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                        {d.realizedPnl >= 0 ? '+' : ''}₹{Math.round(Math.abs(d.realizedPnl)).toLocaleString('en-IN')}
+                      </span>
+                    )}
+                    <span className="text-gray-600 text-xs ml-auto">{isOpen ? '▲' : '▼'}</span>
+                  </button>
+
+                  {/* Expanded detail panel */}
+                  {isOpen && d && (
+                    <div className="px-3 pb-3 bg-[#0c1525] text-xs space-y-1.5 border-t border-gray-800">
+                      <div className="pt-2 text-gray-300 font-semibold">
+                        {d.side} {d.event} · {d.label}{d.strike ? ` @ ${d.strike.toLocaleString('en-IN')}` : ''}
+                      </div>
+
+                      {d.event === 'ENTRY' && (
+                        <>
+                          <Row label="Trade ID" value={m.tradeId ?? '—'} mono />
+                          <Row label="Time" value={fmtIst(d.entryTime)} />
+                          <Row label="Price" value={`₹${d.entryPrice?.toLocaleString('en-IN') ?? '—'}`} />
+                          {d.lots !== undefined && d.lotSize !== undefined && (
+                            <Row label="Qty" value={`${d.lots} lots × ${d.lotSize} = ${(d.lots * d.lotSize).toLocaleString('en-IN')}`} />
+                          )}
+                          {d.signalType && d.signalType !== 'NONE' && (
+                            <Row label="Signal type" value={d.signalType} />
+                          )}
+                          {d.prevRegime && <Row label="Regime at entry" value={d.prevRegime} />}
+                          {d.source && <Row label="Source" value={d.source} />}
+                          {d.executionScore !== undefined && d.executionScore !== null && (
+                            <Row label="Exec. score" value={String(d.executionScore)} />
+                          )}
+                        </>
+                      )}
+
+                      {d.event === 'EXIT' && (
+                        <>
+                          <Row label="Trade ID" value={m.tradeId ?? '—'} mono />
+                          <Row label="Time" value={fmtIst(d.exitTime)} />
+                          <Row label="Price" value={`₹${d.exitPrice?.toLocaleString('en-IN') ?? '—'}`} />
+                          <Row label="Exit reason" value={d.exitReason ?? '—'} />
+                          {d.points !== undefined && (
+                            <Row
+                              label="Points"
+                              value={`${d.points >= 0 ? '+' : ''}${d.points}`}
+                              valueClass={d.points >= 0 ? 'text-green-400' : 'text-red-400'}
+                            />
+                          )}
+                          {d.realizedPnl !== undefined && d.realizedPnl !== null && (
+                            <Row
+                              label="Realized P&L"
+                              value={`${d.realizedPnl >= 0 ? '+' : ''}₹${Math.round(Math.abs(d.realizedPnl)).toLocaleString('en-IN')}`}
+                              valueClass={d.realizedPnl >= 0 ? 'text-green-400' : 'text-red-400'}
+                            />
+                          )}
+                        </>
+                      )}
+
+                      {/* Condition snapshot — honest: show summary, no fake checklist */}
+                      {d.conditionSummary && (
+                        <div className="mt-1.5 pt-1.5 border-t border-gray-800 text-gray-500 italic leading-relaxed">
+                          {d.conditionSummary}
+                        </div>
+                      )}
+                      {d.conditions.length > 0 && (
+                        <div className="space-y-0.5 mt-1">
+                          {d.conditions.map((c, ci) => (
+                            <div key={ci} className="flex items-center gap-2">
+                              <span className={c.actual === c.expected ? 'text-green-400' : 'text-red-400'}>
+                                {c.actual === c.expected ? '✓' : '✗'}
+                              </span>
+                              <span className="text-gray-400">{c.name}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
+};
+
+// Small helpers used only inside TradingChart
+const Row = ({
+  label, value, mono = false, valueClass = 'text-white',
+}: { label: string; value: string; mono?: boolean; valueClass?: string }) => (
+  <div className="flex justify-between gap-4">
+    <span className="text-gray-500">{label}</span>
+    <span className={`${valueClass} ${mono ? 'font-mono' : ''} text-right break-all`}>{value}</span>
+  </div>
+);
+
+const fmtIst = (iso?: string) => {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
 };
 
 export default TradingChart;
