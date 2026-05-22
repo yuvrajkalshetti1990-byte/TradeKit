@@ -2683,7 +2683,10 @@ class StrategyRunner:
             if all((t.get('realized_pnl') or 0) < 0 for t in recent_trades):
                 msg = f"RISK HALT: {cfg.max_consecutive_losses} consecutive losses reached"
                 logger.error(msg)
-                await self.alert_engine.send_alert(msg, "CRITICAL")
+                try:
+                    await self.alert_engine.send_alert(msg, "CRITICAL")
+                except Exception as _alert_err:
+                    logger.error(f"Alert delivery failed (non-fatal, halt still enforced): {_alert_err}")
                 return True
                 
         return False

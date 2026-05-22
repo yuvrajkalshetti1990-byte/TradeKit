@@ -87,7 +87,7 @@ class AlertEngine:
         if not self.webhook_url:
             logger.warning(f"CRITICAL HALT: {message}")
             return
-            
+
         try:
             payload = {"type": "CRITICAL_HALT", "message": message, "timestamp": datetime.now().isoformat()}
             response = await self._client.post(self.webhook_url, json=payload)
@@ -95,6 +95,18 @@ class AlertEngine:
             logger.info("Critical halt alert sent.")
         except Exception as e:
             logger.error(f"Failed to send critical halt alert: {e}")
+
+    async def send_alert(self, message: str, severity: str = "INFO") -> None:
+        """Generic severity-tagged alert. Routes to emit_critical_halt for delivery.
+
+        Exists as a compatibility shim — never raises, so callers are not
+        interrupted by alert-delivery failures.
+        """
+        logger.log(
+            logging.CRITICAL if severity == "CRITICAL" else logging.WARNING,
+            f"ALERT [{severity}]: {message}",
+        )
+        await self.emit_critical_halt(message)
 
     async def close(self):
         """Close the HTTP client."""
