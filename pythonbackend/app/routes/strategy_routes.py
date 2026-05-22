@@ -1047,13 +1047,15 @@ async def chart_data(
     lot_size: int = getattr(runner._index_config, "lot_size", 1)
     trade_markers_out: list[dict] = []
     try:
+        import json as _json
         from db.database import get_db_connection
         async with get_db_connection() as _db:
             async with _db.execute(
                 "SELECT trade_id, direction, entry_time, entry_price, "
                 "exit_time, exit_price, exit_reason, "
-                "lots, realized_pnl, signal_type, prev_regime, "
-                "execution_score, source, strike_price, status "
+                "lots, lot_size, realized_pnl, signal_type, prev_regime, "
+                "execution_score, source, strike_price, status, "
+                "entry_snapshot_json, exit_snapshot_json "
                 "FROM trades "
                 "WHERE index_name = ? AND strike_label = ? AND origin_type = ? AND date = ? "
                 "ORDER BY entry_time ASC",
@@ -1061,18 +1063,40 @@ async def chart_data(
             ) as _cur:
                 _db_trades = [dict(r) for r in await _cur.fetchall()]
 
+        def _parse_snap(raw: str | None) -> dict | None:
+            if not raw:
+                return None
+            try:
+                return _json.loads(raw)
+            except Exception:
+                return None
+
         for t in _db_trades:
             direction = t["direction"]
+            _entry_snap = _parse_snap(t.get("entry_snapshot_json"))
+            _exit_snap  = _parse_snap(t.get("exit_snapshot_json"))
 
             if t["entry_time"] and t["entry_price"] is not None:
-                # Build entry condition summary from stored fields only
-                _parts: list[str] = []
-                if t.get("signal_type") and t["signal_type"] not in (None, "NONE"):
-                    _parts.append(f"Signal type: {t['signal_type']}")
-                if t.get("prev_regime"):
-                    _parts.append(f"Regime at entry: {t['prev_regime']}")
-                _cond_entry = (". ".join(_parts) + ".") if _parts else ""
-                _cond_entry += " Full condition snapshot not stored for this trade."
+                if _entry_snap:
+                    _cond_summary = (
+                        f"{direction} entry — signal={_entry_snap.get('signalType','?')} "
+                        f"trig={_entry_snap.get('trig','?')} "
+                        f"regime={_entry_snap.get('prevRegime','?')} "
+                        f"tMode={_entry_snap.get('tMode','?')} "
+                        f"tType={_entry_snap.get('tType','?')}."
+                    )
+                    _conditions = [
+                        {"name": "In trading session",  "passed": _entry_snap.get("gates", {}).get("inSession", True),    "source": "execution_guard"},
+                        {"name": f"Signal ({_entry_snap.get('trig','?')})", "passed": _entry_snap.get("gates", {}).get("signalSell", False) or _entry_snap.get("gates", {}).get("signalBuy", False), "source": "signal_engine"},
+                    ]
+                else:
+                    _parts: list[str] = []
+                    if t.get("signal_type") and t["signal_type"] not in (None, "NONE"):
+                        _parts.append(f"signal_type={t['signal_type']}")
+                    if t.get("prev_regime"):
+                        _parts.append(f"prev_regime={t['prev_regime']}")
+                    _cond_summary = (". ".join(_parts) + ". " if _parts else "") + "Full condition snapshot not stored for this trade."
+                    _conditions = []
 
                 trade_markers_out.append({
                     "time":      _snap_to_candle_iso(t["entry_time"], tf_min),
@@ -1083,20 +1107,21 @@ async def chart_data(
                     "reason":    None,
                     "tradeId":   t["trade_id"],
                     "details": {
-                        "event":          "ENTRY",
-                        "side":           direction,
-                        "label":          label,
-                        "strike":         t.get("strike_price"),
-                        "entryTime":      t["entry_time"],
-                        "entryPrice":     t["entry_price"],
-                        "signalType":     t.get("signal_type"),
-                        "prevRegime":     t.get("prev_regime"),
-                        "lots":           t.get("lots"),
-                        "lotSize":        lot_size,
-                        "source":         t.get("source"),
-                        "executionScore": t.get("execution_score"),
-                        "conditionSummary": _cond_entry,
-                        "conditions":     [],
+                        "event":            "ENTRY",
+                        "side":             direction,
+                        "label":            label,
+                        "strike":           t.get("strike_price"),
+                        "entryTime":        t["entry_time"],
+                        "entryPrice":       t["entry_price"],
+                        "signalType":       t.get("signal_type"),
+                        "prevRegime":       t.get("prev_regime"),
+                        "lots":             t.get("lots"),
+                        "lotSize":          t.get("lot_size") or lot_size,
+                        "source":           t.get("source"),
+                        "executionScore":   t.get("execution_score"),
+                        "conditionSummary": _cond_summary,
+                        "conditions":       _conditions,
+                        "snapshot":         _entry_snap,
                     },
                 })
 
@@ -1105,6 +1130,18 @@ async def chart_data(
                 _xp = t["exit_price"]
                 _pts = round(_ep - _xp, 2) if direction == "SHORT" else round(_xp - _ep, 2)
                 _er = t.get("exit_reason") or "unknown"
+
+                if _exit_snap:
+                    _exit_cond_summary = (
+                        f"{direction} exit — reason={_exit_snap.get('exitReason', _er)} "
+                        f"points={_exit_snap.get('points', _pts):+.2f}."
+                    )
+                    _exit_conditions = [
+                        {"name": f"Exit reason: {_exit_snap.get('exitReason', _er)}", "passed": True, "source": "exit_engine"},
+                    ]
+                else:
+                    _exit_cond_summary = f"Exited by backend exit_reason={_er}. Full condition snapshot not stored for this trade."
+                    _exit_conditions = []
 
                 trade_markers_out.append({
                     "time":      _snap_to_candle_iso(t["exit_time"], tf_min),
@@ -1115,18 +1152,18 @@ async def chart_data(
                     "reason":    _er,
                     "tradeId":   t["trade_id"],
                     "details": {
-                        "event":        "EXIT",
-                        "side":         direction,
-                        "label":        label,
-                        "strike":       t.get("strike_price"),
-                        "exitTime":     t["exit_time"],
-                        "exitPrice":    _xp,
-                        "exitReason":   _er,
-                        "realizedPnl":  t.get("realized_pnl"),
-                        "points":       _pts,
-                        "conditionSummary": f"Exited by backend exit_reason={_er}."
-                                            " Full condition snapshot not stored for this trade.",
-                        "conditions":   [],
+                        "event":            "EXIT",
+                        "side":             direction,
+                        "label":            label,
+                        "strike":           t.get("strike_price"),
+                        "exitTime":         t["exit_time"],
+                        "exitPrice":        _xp,
+                        "exitReason":       _er,
+                        "realizedPnl":      t.get("realized_pnl"),
+                        "points":           _pts,
+                        "conditionSummary": _exit_cond_summary,
+                        "conditions":       _exit_conditions,
+                        "snapshot":         _exit_snap,
                     },
                 })
 

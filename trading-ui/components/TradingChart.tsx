@@ -46,6 +46,62 @@ interface ChartLabel {
   shape: 'arrowUp' | 'arrowDown' | 'circle';
 }
 
+interface SnapIndicators {
+  ema?: number | null;
+  vwap?: number | null;
+  vwma?: number | null;
+  rsi?: number | null;
+  roc?: number | null;
+  plusDI?: number | null;
+  minusDI?: number | null;
+  adx?: number | null;
+  chop?: number | null;
+  supertrend?: number | null;
+  supertrendDir?: number | null;
+}
+
+interface SnapPrices {
+  close?: number | null;
+  ceClose?: number | null;
+  peClose?: number | null;
+  dayOpen?: number | null;
+  ceDayOpen?: number | null;
+  peDayOpen?: number | null;
+}
+
+interface EntrySnapshot {
+  event: 'ENTRY';
+  version: number;
+  timestamp: string;
+  direction: string;
+  entryPrice: number;
+  lots: number;
+  lotSize: number;
+  signalType?: string;
+  trig?: string;
+  prevRegime?: string;
+  tMode?: string;
+  tType?: string;
+  calcMode?: string;
+  prices?: SnapPrices;
+  indicators?: SnapIndicators;
+  gates?: Record<string, boolean>;
+}
+
+interface ExitSnapshot {
+  event: 'EXIT';
+  version: number;
+  timestamp: string;
+  direction: string;
+  entryPrice: number;
+  exitPrice: number;
+  points: number;
+  realizedPnl: number;
+  exitReason: string;
+  prices?: SnapPrices;
+  indicators?: SnapIndicators;
+}
+
 interface TradeMarkerDetails {
   event: 'ENTRY' | 'EXIT';
   side: 'SHORT' | 'LONG';
@@ -68,12 +124,9 @@ interface TradeMarkerDetails {
   points?: number;
   // Shared
   conditionSummary?: string;
-  conditions: Array<{
-    name: string;
-    expected: boolean;
-    actual: boolean;
-    values?: Record<string, number>;
-  }>;
+  conditions: Array<{ name: string; passed: boolean; source?: string }>;
+  // Phase 3 — backend snapshot
+  snapshot?: EntrySnapshot | ExitSnapshot | null;
 }
 
 interface TradeMarker {
@@ -631,71 +684,150 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
 
                   {/* Expanded detail panel */}
                   {isOpen && d && (
-                    <div className="px-3 pb-3 bg-[#0c1525] text-xs space-y-1.5 border-t border-gray-800">
-                      <div className="pt-2 text-gray-300 font-semibold">
-                        {d.side} {d.event} · {d.label}{d.strike ? ` @ ${d.strike.toLocaleString('en-IN')}` : ''}
+                    <div className="px-3 pb-3 bg-[#0c1525] text-xs border-t border-gray-800 space-y-3">
+
+                      {/* Section 1 — Trade */}
+                      <div className="pt-2 space-y-1">
+                        <div className="text-gray-500 uppercase tracking-wide text-[10px] font-semibold mb-1">Trade</div>
+                        <Row label="Trade ID" value={m.tradeId ?? '—'} mono />
+                        {d.event === 'ENTRY' && (
+                          <>
+                            <Row label="Time" value={fmtIst(d.entryTime)} />
+                            <Row label="Price" value={`₹${d.entryPrice?.toLocaleString('en-IN') ?? '—'}`} />
+                            {d.lots !== undefined && d.lotSize !== undefined && (
+                              <Row label="Qty" value={`${d.lots} lots × ${d.lotSize} = ${(d.lots * d.lotSize).toLocaleString('en-IN')}`} />
+                            )}
+                            {d.source && <Row label="Source" value={d.source} />}
+                            {d.executionScore !== undefined && d.executionScore !== null && (
+                              <Row label="Exec. score" value={String(d.executionScore)} />
+                            )}
+                          </>
+                        )}
+                        {d.event === 'EXIT' && (
+                          <>
+                            <Row label="Time" value={fmtIst(d.exitTime)} />
+                            <Row label="Price" value={`₹${d.exitPrice?.toLocaleString('en-IN') ?? '—'}`} />
+                            <Row label="Exit reason" value={d.exitReason ?? '—'} />
+                            {d.points !== undefined && (
+                              <Row label="Points" value={`${d.points >= 0 ? '+' : ''}${d.points}`}
+                                valueClass={d.points >= 0 ? 'text-green-400' : 'text-red-400'} />
+                            )}
+                            {d.realizedPnl !== undefined && d.realizedPnl !== null && (
+                              <Row label="Realized P&L"
+                                value={`${d.realizedPnl >= 0 ? '+' : ''}₹${Math.round(Math.abs(d.realizedPnl)).toLocaleString('en-IN')}`}
+                                valueClass={d.realizedPnl >= 0 ? 'text-green-400' : 'text-red-400'} />
+                            )}
+                          </>
+                        )}
                       </div>
 
-                      {d.event === 'ENTRY' && (
-                        <>
-                          <Row label="Trade ID" value={m.tradeId ?? '—'} mono />
-                          <Row label="Time" value={fmtIst(d.entryTime)} />
-                          <Row label="Price" value={`₹${d.entryPrice?.toLocaleString('en-IN') ?? '—'}`} />
-                          {d.lots !== undefined && d.lotSize !== undefined && (
-                            <Row label="Qty" value={`${d.lots} lots × ${d.lotSize} = ${(d.lots * d.lotSize).toLocaleString('en-IN')}`} />
-                          )}
-                          {d.signalType && d.signalType !== 'NONE' && (
-                            <Row label="Signal type" value={d.signalType} />
-                          )}
-                          {d.prevRegime && <Row label="Regime at entry" value={d.prevRegime} />}
-                          {d.source && <Row label="Source" value={d.source} />}
-                          {d.executionScore !== undefined && d.executionScore !== null && (
-                            <Row label="Exec. score" value={String(d.executionScore)} />
-                          )}
-                        </>
-                      )}
+                      {/* Section 2 — Reason (from snapshot if available) */}
+                      <div className="border-t border-gray-800 pt-2 space-y-1">
+                        <div className="text-gray-500 uppercase tracking-wide text-[10px] font-semibold mb-1">Reason</div>
+                        {d.snapshot ? (
+                          <>
+                            {d.event === 'ENTRY' && (() => {
+                              const s = d.snapshot as EntrySnapshot;
+                              return (
+                                <>
+                                  {s.signalType && s.signalType !== 'NONE' && <Row label="Signal type" value={s.signalType} />}
+                                  {s.trig && s.trig !== '—' && <Row label="Trigger" value={s.trig} />}
+                                  {s.prevRegime && <Row label="Regime at entry" value={s.prevRegime} />}
+                                  {s.tMode && <Row label="T.Mode" value={s.tMode} />}
+                                  {s.tType && <Row label="T.Type" value={s.tType} />}
+                                  {s.calcMode && <Row label="Calc mode" value={s.calcMode} />}
+                                </>
+                              );
+                            })()}
+                            {d.event === 'EXIT' && (() => {
+                              const s = d.snapshot as ExitSnapshot;
+                              return <Row label="Exit reason" value={s.exitReason ?? d.exitReason ?? '—'} />;
+                            })()}
+                          </>
+                        ) : (
+                          <>
+                            {d.signalType && d.signalType !== 'NONE' && <Row label="Signal type" value={d.signalType} />}
+                            {d.prevRegime && <Row label="Regime at entry" value={d.prevRegime} />}
+                          </>
+                        )}
+                        {d.conditionSummary && (
+                          <div className="text-gray-500 italic leading-relaxed mt-1">{d.conditionSummary}</div>
+                        )}
+                      </div>
 
-                      {d.event === 'EXIT' && (
-                        <>
-                          <Row label="Trade ID" value={m.tradeId ?? '—'} mono />
-                          <Row label="Time" value={fmtIst(d.exitTime)} />
-                          <Row label="Price" value={`₹${d.exitPrice?.toLocaleString('en-IN') ?? '—'}`} />
-                          <Row label="Exit reason" value={d.exitReason ?? '—'} />
-                          {d.points !== undefined && (
-                            <Row
-                              label="Points"
-                              value={`${d.points >= 0 ? '+' : ''}${d.points}`}
-                              valueClass={d.points >= 0 ? 'text-green-400' : 'text-red-400'}
-                            />
-                          )}
-                          {d.realizedPnl !== undefined && d.realizedPnl !== null && (
-                            <Row
-                              label="Realized P&L"
-                              value={`${d.realizedPnl >= 0 ? '+' : ''}₹${Math.round(Math.abs(d.realizedPnl)).toLocaleString('en-IN')}`}
-                              valueClass={d.realizedPnl >= 0 ? 'text-green-400' : 'text-red-400'}
-                            />
-                          )}
-                        </>
-                      )}
-
-                      {/* Condition snapshot — honest: show summary, no fake checklist */}
-                      {d.conditionSummary && (
-                        <div className="mt-1.5 pt-1.5 border-t border-gray-800 text-gray-500 italic leading-relaxed">
-                          {d.conditionSummary}
-                        </div>
-                      )}
-                      {d.conditions.length > 0 && (
-                        <div className="space-y-0.5 mt-1">
-                          {d.conditions.map((c, ci) => (
-                            <div key={ci} className="flex items-center gap-2">
-                              <span className={c.actual === c.expected ? 'text-green-400' : 'text-red-400'}>
-                                {c.actual === c.expected ? '✓' : '✗'}
-                              </span>
-                              <span className="text-gray-400">{c.name}</span>
+                      {/* Section 3 — Snapshot values (indicators + prices) */}
+                      {d.snapshot?.indicators && (
+                        <div className="border-t border-gray-800 pt-2">
+                          <div className="text-gray-500 uppercase tracking-wide text-[10px] font-semibold mb-1">
+                            Snapshot values · {d.event === 'ENTRY' ? fmtIst((d.snapshot as EntrySnapshot).timestamp) : fmtIst((d.snapshot as ExitSnapshot).timestamp)}
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
+                            {([ ['EMA',   d.snapshot.indicators.ema],
+                                ['VWAP',  d.snapshot.indicators.vwap],
+                                ['VWMA',  d.snapshot.indicators.vwma],
+                                ['RSI',   d.snapshot.indicators.rsi],
+                                ['ROC',   d.snapshot.indicators.roc],
+                                ['+DI',   d.snapshot.indicators.plusDI],
+                                ['-DI',   d.snapshot.indicators.minusDI],
+                                ['ADX',   d.snapshot.indicators.adx],
+                                ['CHOP',  d.snapshot.indicators.chop],
+                            ] as [string, number | null | undefined][]).map(([name, val]) =>
+                              val != null ? (
+                                <div key={name} className="flex justify-between gap-2">
+                                  <span className="text-gray-500">{name}</span>
+                                  <span className="text-gray-300 font-mono">{val.toFixed(2)}</span>
+                                </div>
+                              ) : null
+                            )}
+                          </div>
+                          {d.snapshot.prices && (
+                            <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-0.5">
+                              {([ ['CE close',   d.snapshot.prices.ceClose],
+                                  ['PE close',   d.snapshot.prices.peClose],
+                                  ['Day open',   d.snapshot.prices.dayOpen],
+                              ] as [string, number | null | undefined][]).map(([name, val]) =>
+                                val != null ? (
+                                  <div key={name} className="flex justify-between gap-2">
+                                    <span className="text-gray-500">{name}</span>
+                                    <span className="text-gray-300 font-mono">₹{val.toFixed(2)}</span>
+                                  </div>
+                                ) : null
+                              )}
                             </div>
-                          ))}
+                          )}
                         </div>
                       )}
+
+                      {/* Section 4 — Gates / Conditions */}
+                      {d.conditions.length > 0 && (
+                        <div className="border-t border-gray-800 pt-2">
+                          <div className="text-gray-500 uppercase tracking-wide text-[10px] font-semibold mb-1">Gates</div>
+                          <div className="space-y-0.5">
+                            {d.conditions.map((c, ci) => (
+                              <div key={ci} className="flex items-center gap-2">
+                                <span className={c.passed ? 'text-green-400' : 'text-red-400'}>
+                                  {c.passed ? '✓' : '✗'}
+                                </span>
+                                <span className="text-gray-400">{c.name}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {d.snapshot?.event === 'ENTRY' && (d.snapshot as EntrySnapshot).gates && d.conditions.length === 0 && (
+                        <div className="border-t border-gray-800 pt-2">
+                          <div className="text-gray-500 uppercase tracking-wide text-[10px] font-semibold mb-1">Gates</div>
+                          <div className="space-y-0.5">
+                            {Object.entries((d.snapshot as EntrySnapshot).gates!).map(([k, v]) => (
+                              <div key={k} className="flex items-center gap-2">
+                                <span className={v ? 'text-green-400' : 'text-red-400'}>{v ? '✓' : '✗'}</span>
+                                <span className="text-gray-400">{k}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                     </div>
                   )}
                 </div>

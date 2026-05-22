@@ -2129,6 +2129,7 @@ class StrategyRunner:
             entry_price=effective_price,
             entry_time=current_time,
             lots=self.config.long.lots if is_long else self.config.short.lots,
+            lot_size=self._index_config.lot_size,
             prev_regime=regime_str,
             execution_score=getattr(strike, "current_execution_score", 100.0),
             session_id=getattr(self, "session_id", None)
@@ -2150,7 +2151,56 @@ class StrategyRunner:
 
         trade.source = source
         trade.is_replay = (source != TradeSource.LIVE)
-        
+
+        # Phase 3 — entry condition snapshot (what the backend knew at this exact moment)
+        try:
+            import json as _json
+            _ind = strike.indicators
+            trade.entry_snapshot_json = _json.dumps({
+                "event": "ENTRY",
+                "version": 1,
+                "timestamp": current_time.isoformat(),
+                "direction": "LONG" if is_long else "SHORT",
+                "entryPrice": effective_price,
+                "lots": trade.lots,
+                "lotSize": trade.lot_size,
+                "signalType": stype.value,
+                "trig": signal.trig,
+                "prevRegime": regime_str,
+                "tMode": mode_str,
+                "tType": t_type,
+                "calcMode": self.config.logic.calc_mode.value,
+                "prices": {
+                    "close": strike.close,
+                    "ceClose": strike.ce_close,
+                    "peClose": strike.pe_close,
+                    "dayOpen": strike.day_open,
+                    "ceDayOpen": strike.ce_day_open,
+                    "peDayOpen": strike.pe_day_open,
+                },
+                "indicators": {
+                    "ema": _ind.ema,
+                    "vwap": _ind.vwap,
+                    "vwma": _ind.vwma,
+                    "rsi": _ind.rsi,
+                    "roc": _ind.roc,
+                    "plusDI": _ind.plus_di,
+                    "minusDI": _ind.minus_di,
+                    "adx": _ind.adx,
+                    "chop": _ind.chop,
+                    "supertrend": _ind.supertrend,
+                    "supertrendDir": _ind.supertrend_direction,
+                },
+                "gates": {
+                    "inSession": True,  # guard passed — we reached this point
+                    "signalSell": bool(signal.sell),
+                    "signalBuy": bool(signal.buy),
+                    "crossEvent": bool(signal.cross_event),
+                },
+            })
+        except Exception as _snap_err:
+            logger.warning(f"Entry snapshot failed (non-fatal): {_snap_err}")
+
         await record_trade_entry(self.state, trade, current_time.strftime("%Y-%m-%d"))
         strike.current_trade_id = trade.trade_id
         
@@ -2189,6 +2239,49 @@ class StrategyRunner:
             close_trade(trade, strike.close, current_time, exit_result.reason, self._index_config.lot_size)
             lot_size = self._index_config.lot_size or 25
             strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
+
+            # Phase 3 — exit condition snapshot (what the backend knew at this exact moment)
+            try:
+                import json as _json
+                _ind = strike.indicators
+                _ep = trade.entry_price or 0.0
+                _xp = trade.exit_price or 0.0
+                _pts = round(_ep - _xp, 2) if trade.is_short else round(_xp - _ep, 2)
+                trade.exit_snapshot_json = _json.dumps({
+                    "event": "EXIT",
+                    "version": 1,
+                    "timestamp": current_time.isoformat(),
+                    "direction": trade.direction.value if hasattr(trade.direction, "value") else str(trade.direction),
+                    "entryPrice": _ep,
+                    "exitPrice": _xp,
+                    "points": _pts,
+                    "realizedPnl": trade.realized_pnl,
+                    "exitReason": exit_result.reason.value if hasattr(exit_result.reason, "value") else str(exit_result.reason),
+                    "prices": {
+                        "close": strike.close,
+                        "ceClose": strike.ce_close,
+                        "peClose": strike.pe_close,
+                        "dayOpen": strike.day_open,
+                        "ceDayOpen": strike.ce_day_open,
+                        "peDayOpen": strike.pe_day_open,
+                    },
+                    "indicators": {
+                        "ema": _ind.ema,
+                        "vwap": _ind.vwap,
+                        "vwma": _ind.vwma,
+                        "rsi": _ind.rsi,
+                        "roc": _ind.roc,
+                        "plusDI": _ind.plus_di,
+                        "minusDI": _ind.minus_di,
+                        "adx": _ind.adx,
+                        "chop": _ind.chop,
+                        "supertrend": _ind.supertrend,
+                        "supertrendDir": _ind.supertrend_direction,
+                    },
+                })
+            except Exception as _snap_err:
+                logger.warning(f"Exit snapshot failed (non-fatal): {_snap_err}")
+
             await record_trade_exit(self.state, trade, current_time.strftime("%Y-%m-%d"), session_id=getattr(self, "session_id", None))
             await self.capture_drift(trade_id, "EXIT", strike.close, current_time)
             strike.current_trade_id = None

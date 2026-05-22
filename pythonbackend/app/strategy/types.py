@@ -357,6 +357,7 @@ class TradeState:
     entry_price: float = 0.0  # ep in Pine Script
     entry_time: datetime | None = None
     lots: int = 0
+    lot_size: int = 0  # stored at entry time; 0 = unset (pre-migration rows)
 
     # Running state
     highest_high: float = 0.0      # HH tracking
@@ -380,6 +381,10 @@ class TradeState:
     # P&L
     floating_pnl: float = 0.0
     realized_pnl: float = 0.0
+
+    # Phase 3 — condition snapshots (JSON strings; NULL on pre-migration rows)
+    entry_snapshot_json: str | None = None
+    exit_snapshot_json: str | None = None
 
     @property
     def is_active(self) -> bool:

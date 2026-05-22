@@ -37,6 +37,7 @@ async def init_db() -> None:
                     exit_time TEXT,
                     exit_reason TEXT,
                     lots INTEGER NOT NULL,
+                    lot_size INTEGER,
                     realized_pnl REAL,
                     status TEXT NOT NULL,
                     current_price REAL,
@@ -55,7 +56,9 @@ async def init_db() -> None:
                     origin_type TEXT DEFAULT 'SIGNAL',
                     resolution_type TEXT,
                     created_session_id TEXT,
-                    resolved_session_id TEXT
+                    resolved_session_id TEXT,
+                    entry_snapshot_json TEXT,
+                    exit_snapshot_json TEXT
                 )
             """)
 
@@ -66,6 +69,23 @@ async def init_db() -> None:
                 logger.info("Database Migration: Added signal_type column to trades table.")
             except Exception:
                 pass
+
+            # Migration: Add Phase 3 snapshot columns to trades
+            for _snap_col in ("entry_snapshot_json", "exit_snapshot_json"):
+                try:
+                    await db.execute(f"ALTER TABLE trades ADD COLUMN {_snap_col} TEXT")
+                    await db.commit()
+                    logger.info(f"Database Migration: Added {_snap_col} column to trades table.")
+                except Exception:
+                    pass  # column already exists
+
+            # Migration: Add lot_size column to trades (Phase 2.5)
+            try:
+                await db.execute("ALTER TABLE trades ADD COLUMN lot_size INTEGER")
+                await db.commit()
+                logger.info("Database Migration: Added lot_size column to trades table.")
+            except Exception:
+                pass  # column already exists
 
             # Migration: Add new telemetry columns to trades
             for col, default_val in [

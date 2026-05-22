@@ -65,14 +65,15 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
             # First time save: INSERT
             await db.execute(
                 """
-                INSERT INTO trades 
-                (trade_id, index_name, strike_label, strike_price, direction, option_type, 
-                 entry_price, entry_time, exit_price, exit_time, exit_reason, lots, 
+                INSERT INTO trades
+                (trade_id, index_name, strike_label, strike_price, direction, option_type,
+                 entry_price, entry_time, exit_price, exit_time, exit_reason, lots, lot_size,
                  realized_pnl, status, current_price, highest_high, lowest_low,
                  sl_safe, trailing_sl_active, trailing_sl_level, floating_pnl, date,
                  source, is_replay, prev_regime, execution_score, signal_type,
-                 origin_type, resolution_type, created_session_id, resolved_session_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin_type, resolution_type, created_session_id, resolved_session_id,
+                 entry_snapshot_json, exit_snapshot_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade.trade_id,
@@ -87,6 +88,7 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                     trade.exit_time.isoformat() if trade.exit_time else None,
                     trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
                     trade.lots,
+                    trade.lot_size if trade.lot_size else None,
                     trade.realized_pnl if trade.exit_time else None,
                     status,
                     trade.current_price,
@@ -105,7 +107,9 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                     trade.origin_type.value if hasattr(trade.origin_type, "value") else trade.origin_type,
                     trade.resolution_type.value if trade.resolution_type and hasattr(trade.resolution_type, "value") else (trade.resolution_type if trade.resolution_type else None),
                     trade.created_session_id,
-                    trade.resolved_session_id
+                    trade.resolved_session_id,
+                    getattr(trade, "entry_snapshot_json", None),
+                    getattr(trade, "exit_snapshot_json", None),
                 )
             )
             await record_trade_event(trade.trade_id, trade.created_session_id, "TRADE_OPEN", None, status, payload={"origin": trade.origin_type}, db=db)
@@ -113,11 +117,11 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
             # Update: EXCLUDE origin_type to enforce immutability
             await db.execute(
                 """
-                UPDATE trades SET 
-                exit_price = ?, exit_time = ?, exit_reason = ?, realized_pnl = ?, status = ?, 
-                current_price = ?, highest_high = ?, lowest_low = ?, sl_safe = ?, 
-                trailing_sl_active = ?, trailing_sl_level = ?, floating_pnl = ?, 
-                resolution_type = ?, resolved_session_id = ?
+                UPDATE trades SET
+                exit_price = ?, exit_time = ?, exit_reason = ?, realized_pnl = ?, status = ?,
+                current_price = ?, highest_high = ?, lowest_low = ?, sl_safe = ?,
+                trailing_sl_active = ?, trailing_sl_level = ?, floating_pnl = ?,
+                resolution_type = ?, resolved_session_id = ?, exit_snapshot_json = ?
                 WHERE trade_id = ?
                 """,
                 (
@@ -135,6 +139,7 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                     trade.floating_pnl,
                     trade.resolution_type.value if trade.resolution_type and hasattr(trade.resolution_type, "value") else (trade.resolution_type if trade.resolution_type else None),
                     trade.resolved_session_id,
+                    getattr(trade, "exit_snapshot_json", None),
                     trade.trade_id
                 )
             )
@@ -169,6 +174,7 @@ async def load_active_trades(index_name: str, date_str: str = None) -> list[Trad
                     entry_price=row_dict["entry_price"],
                     entry_time=datetime.fromisoformat(row_dict["entry_time"]) if row_dict["entry_time"] else None,
                     lots=row_dict["lots"],
+                    lot_size=row_dict.get("lot_size") or 0,
                     highest_high=row_dict.get("highest_high") or row_dict["entry_price"],
                     lowest_low=row_dict.get("lowest_low") or row_dict["entry_price"],
                     current_price=row_dict.get("current_price") or row_dict["entry_price"],
