@@ -448,6 +448,21 @@ class StrategyRunner:
                     tf_floor_min = (now.minute // tf) * tf
                     target_time = now.replace(minute=tf_floor_min, second=0, microsecond=0) - timedelta(minutes=tf)
                     await self._process_bar(target_time)
+
+                    # Session-open early anchor: if the computed target fell BEFORE 09:15
+                    # (e.g. 09:12 on market-open day), the _process_bar above got a
+                    # CANDLE_MISS. Proactively fetch today's 09:15 open and seed day_open
+                    # now so the UI OPEN/CHANGE is correct from 09:15:03 onward rather
+                    # than waiting until 09:18:03 when the 09:15 candle is normally
+                    # processed as a completed bar.
+                    # Called AFTER _process_bar so the signal/entry loop inside it saw a
+                    # consistent prior-session day_open (avoids mixed-state entries).
+                    _session_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+                    _today = now.date()
+                    if (target_time < _session_open <= now
+                            and getattr(self, "_session_anchor_date", None) != _today):
+                        await self._acquire_session_open_anchor(now)
+                        self._session_anchor_date = _today
                 else:
                     # Post-market reporting trigger (15:31 IST)
                     if now.hour == 15 and now.minute == 31:
@@ -1941,7 +1956,18 @@ class StrategyRunner:
                     prev_ts = datetime.fromisoformat(prev_candle["date"])
                     gap_threshold = (self._index_config.timeframe_minutes * 2 * 60) + 30
                     if (curr_ts - prev_ts).total_seconds() > gap_threshold:
-                        invalidation_trigger = "TIMESTAMP_DISCONTINUITY"
+                        # Overnight/session gap is expected: the previous bar is from
+                        # a prior trading day and the exchange was closed in between.
+                        # Preserve bootstrapped indicators — do NOT treat this as corruption.
+                        # Only flag same-calendar-day gaps as genuine discontinuity.
+                        if curr_ts.date() > prev_ts.date():
+                            logger.info(
+                                f"SESSION_OPEN_GAP [{label.value}]: Expected overnight gap "
+                                f"({prev_ts.date()} → {curr_ts.date()}). "
+                                f"Bootstrap indicators preserved."
+                            )
+                        else:
+                            invalidation_trigger = "TIMESTAMP_DISCONTINUITY"
 
                 # Check for broker OHLC revision (Parity lockdown requirement)
                 finalized_key = (label, target_iso)
@@ -2544,6 +2570,72 @@ class StrategyRunner:
             strike.daily_reset()
         self.directional_engine.reset()
         logger.info("Day reset complete")
+
+    async def _acquire_session_open_anchor(self, now: datetime) -> None:
+        """
+        Best-effort early capture of today's 09:15 session-open prices.
+
+        Sets day_open / ce_day_open / pe_day_open only.
+        Does NOT update indicators, the candle buffer, bar_index, or
+        last_data_received_at. Does NOT trigger entries or exits.
+
+        Called once per trading day from _run_loop immediately after the
+        first _process_bar() that targets a pre-09:15 slot (CANDLE_MISS at
+        09:12 on market-open day). Calling it AFTER _process_bar ensures the
+        signal/entry loop in that same _process_bar invocation uses a
+        consistent prior-session day_open rather than a mixed state.
+        """
+        from app.strategy.data_engine import fetch_strike_candles
+
+        session_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        session_open_iso = session_open.isoformat()
+
+        for label in STRIKE_ORDER:
+            strike = self.strikes[label]
+            strike_cfg = self._get_strike_config(label)
+            if not strike_cfg or not strike_cfg.enabled:
+                continue
+            try:
+                strike_data = await fetch_strike_candles(
+                    self.config,
+                    strike_cfg.price,
+                    label,
+                    session_open - timedelta(minutes=1),
+                    session_open,
+                    use_snapshots=False,
+                )
+                if not strike_data or not strike_data.straddle_candles:
+                    logger.info(
+                        f"SESSION_ANCHOR_UNAVAILABLE [{label.value}]: "
+                        f"no candles returned for 09:15 window."
+                    )
+                    continue
+
+                anchor_candle = next(
+                    (c for c in reversed(strike_data.straddle_candles)
+                     if c["date"] == session_open_iso),
+                    None,
+                )
+                if not anchor_candle:
+                    available = [c["date"] for c in strike_data.straddle_candles[-3:]]
+                    logger.info(
+                        f"SESSION_ANCHOR_UNAVAILABLE [{label.value}]: "
+                        f"09:15 candle not in response (available: {available})"
+                    )
+                    continue
+
+                strike.day_open = anchor_candle["open"]
+                strike.ce_day_open = anchor_candle.get("ce_open", anchor_candle["open"])
+                strike.pe_day_open = anchor_candle.get("pe_open", anchor_candle["open"])
+                logger.info(
+                    f"ANCHOR_ACQUIRED [EARLY] [{label.value}]: "
+                    f"day_open={strike.day_open:.2f} "
+                    f"ce={strike.ce_day_open:.2f} "
+                    f"pe={strike.pe_day_open:.2f} "
+                    f"captured at {now.strftime('%H:%M:%S')}"
+                )
+            except Exception as e:
+                logger.warning(f"SESSION_ANCHOR_FETCH_ERROR [{label.value}]: {e}")
 
     def _calculate_slippage(self, base_price: float, is_entry: bool, is_long: bool, bar: BarData = None) -> float:
         """Calculate slippage based on the configured model."""
