@@ -46,6 +46,16 @@ interface ChartLabel {
   shape: 'arrowUp' | 'arrowDown' | 'circle';
 }
 
+interface TradeMarker {
+  time: string;
+  type: 'SHORT_ENTRY' | 'SHORT_EXIT' | 'LONG_ENTRY' | 'LONG_EXIT';
+  text: string;
+  price: number;
+  direction: 'SHORT' | 'LONG';
+  reason?: string | null;
+  tradeId?: string;
+}
+
 interface ChartData {
   index: string;
   label: string;
@@ -55,8 +65,20 @@ interface ChartData {
   candles: ChartCandle[];
   indicators: ChartIndicator[];
   labels?: ChartLabel[];
+  tradeMarkers?: TradeMarker[];
   visuals: VisualsConfig;
 }
+
+const TRADE_MARKER_STYLES: Record<TradeMarker['type'], {
+  position: 'aboveBar' | 'belowBar';
+  shape: 'arrowUp' | 'arrowDown' | 'circle';
+  color: string;
+}> = {
+  SHORT_ENTRY: { position: 'aboveBar',  shape: 'arrowDown', color: '#ef4444' },
+  SHORT_EXIT:  { position: 'belowBar',  shape: 'circle',    color: '#fb923c' },
+  LONG_ENTRY:  { position: 'belowBar',  shape: 'arrowUp',   color: '#22c55e' },
+  LONG_EXIT:   { position: 'aboveBar',  shape: 'circle',    color: '#fb923c' },
+};
 
 const toUnixSec = (iso: string): number => Math.floor(new Date(iso).getTime() / 1000);
 
@@ -193,21 +215,41 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
         }))
       );
 
-      // Render backend-owned chart annotation markers (Mom. / Dir. labels)
-      if (chartData.labels && chartData.labels.length > 0) {
-        // lightweight-charts requires markers sorted ascending by time
-        const sorted = [...chartData.labels].sort(
-          (a, b) => toUnixSec(a.time) - toUnixSec(b.time)
-        );
-        candleSeries.setMarkers(
-          sorted.map(l => ({
-            time: toUnixSec(l.time) as unknown as import('lightweight-charts').UTCTimestamp,
-            position: l.position as import('lightweight-charts').SeriesMarkerPosition,
-            shape: l.shape as import('lightweight-charts').SeriesMarkerShape,
-            color: l.color,
-            text: l.text,
-          }))
-        );
+      // Merge backend annotation labels (Mom./Dir.) with executed trade markers.
+      // Both sets are backend-owned. lightweight-charts requires ascending time order.
+      type LWMarker = {
+        time: import('lightweight-charts').UTCTimestamp;
+        position: import('lightweight-charts').SeriesMarkerPosition;
+        shape: import('lightweight-charts').SeriesMarkerShape;
+        color: string;
+        text: string;
+      };
+      const allMarkers: LWMarker[] = [];
+
+      for (const l of (chartData.labels ?? [])) {
+        allMarkers.push({
+          time: toUnixSec(l.time) as unknown as import('lightweight-charts').UTCTimestamp,
+          position: l.position as import('lightweight-charts').SeriesMarkerPosition,
+          shape: l.shape as import('lightweight-charts').SeriesMarkerShape,
+          color: l.color,
+          text: l.text,
+        });
+      }
+
+      for (const m of (chartData.tradeMarkers ?? [])) {
+        const style = TRADE_MARKER_STYLES[m.type];
+        allMarkers.push({
+          time:     toUnixSec(m.time) as unknown as import('lightweight-charts').UTCTimestamp,
+          position: style.position,
+          shape:    style.shape,
+          color:    style.color,
+          text:     m.text,
+        });
+      }
+
+      if (allMarkers.length > 0) {
+        allMarkers.sort((a, b) => (a.time as number) - (b.time as number));
+        candleSeries.setMarkers(allMarkers);
       }
 
       const v = chartData.visuals;

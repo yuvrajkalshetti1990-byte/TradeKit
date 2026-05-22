@@ -8,6 +8,8 @@ They are mounted alongside the existing api_routes.py and auth_routes.py.
 from __future__ import annotations
 
 import logging
+import pytz
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -984,6 +986,7 @@ async def chart_data(
                 "candles": [],
                 "indicators": [],
                 "labels": [],
+                "tradeMarkers": [],
                 "visuals": visuals,
             },
         }
@@ -1035,6 +1038,51 @@ async def chart_data(
         for i, s in enumerate(tail_snaps)
     ]
 
+    # --- EXECUTED TRADE MARKERS ---
+    # Query same-day strategy (origin_type=SIGNAL) trades for this index + label.
+    # QTP/MANUAL trades are excluded by the origin_type filter.
+    # Only closed exits get an exit marker; active trades get entry marker only.
+    trade_date = runner.state.daily.date or datetime.now(_IST).strftime("%Y-%m-%d")
+    tf_min = runner.config.timeframe_minutes
+    trade_markers_out: list[dict] = []
+    try:
+        from db.database import get_db_connection
+        async with get_db_connection() as _db:
+            async with _db.execute(
+                "SELECT trade_id, direction, entry_time, entry_price, "
+                "exit_time, exit_price, exit_reason "
+                "FROM trades "
+                "WHERE index_name = ? AND strike_label = ? AND origin_type = ? AND date = ? "
+                "ORDER BY entry_time ASC",
+                (index, label, "SIGNAL", trade_date),
+            ) as _cur:
+                _db_trades = [dict(r) for r in await _cur.fetchall()]
+
+        for t in _db_trades:
+            direction = t["direction"]
+            if t["entry_time"] and t["entry_price"] is not None:
+                trade_markers_out.append({
+                    "time":      _snap_to_candle_iso(t["entry_time"], tf_min),
+                    "type":      "SHORT_ENTRY" if direction == "SHORT" else "LONG_ENTRY",
+                    "text":      "Sell" if direction == "SHORT" else "Buy",
+                    "price":     t["entry_price"],
+                    "direction": direction,
+                    "reason":    None,
+                    "tradeId":   t["trade_id"],
+                })
+            if t["exit_time"] and t["exit_price"] is not None:
+                trade_markers_out.append({
+                    "time":      _snap_to_candle_iso(t["exit_time"], tf_min),
+                    "type":      "SHORT_EXIT" if direction == "SHORT" else "LONG_EXIT",
+                    "text":      "Exit",
+                    "price":     t["exit_price"],
+                    "direction": direction,
+                    "reason":    t.get("exit_reason"),
+                    "tradeId":   t["trade_id"],
+                })
+    except Exception as _e:
+        logger.warning(f"trade_markers query failed (non-fatal): {_e}")
+
     return {
         "status": "success",
         "data": {
@@ -1046,9 +1094,29 @@ async def chart_data(
             "candles": candles_out,
             "indicators": indicators_out,
             "labels": labels_out,
+            "tradeMarkers": trade_markers_out,
             "visuals": visuals,
         },
     }
+
+
+_IST = pytz.timezone("Asia/Kolkata")
+
+
+def _snap_to_candle_iso(dt_iso: str, tf_min: int = 3) -> str:
+    """Floor a trade timestamp to its tf-minute IST candle-open boundary.
+
+    Example: 10:27:43+05:30 on a 3-min chart → 10:27:00+05:30 (already on grid).
+             11:24:53+05:30 → 11:24:00+05:30.
+    Matches the candle date format used by lightweight-charts toUnixSec().
+    """
+    dt = datetime.fromisoformat(dt_iso)
+    if dt.tzinfo is None:
+        dt = _IST.localize(dt)
+    else:
+        dt = dt.astimezone(_IST)
+    floored_min = (dt.minute // tf_min) * tf_min
+    return dt.replace(minute=floored_min, second=0, microsecond=0).isoformat()
 
 
 def _visuals_from_config(config: Any) -> dict[str, Any]:
