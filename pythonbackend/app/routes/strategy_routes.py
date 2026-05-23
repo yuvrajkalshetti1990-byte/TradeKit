@@ -430,6 +430,35 @@ async def update_timeframe(request: TimeframeRequest) -> dict[str, Any]:
         "message": f"Timeframe changed to {request.timeframe}m. Engine restarted."
     }
 
+class BookTradeRequest(BaseModel):
+    index: str = "NIFTY"
+
+
+@router.post("/trades/{trade_id}/book")
+async def book_strategy_trade(trade_id: str, request: BookTradeRequest) -> dict[str, Any]:
+    """User-initiated PAPER square-off of an active SIGNAL strategy trade at current backend market price."""
+    try:
+        idx = IndexType(request.index)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid index: {request.index}")
+
+    runner = get_runner(idx)
+    if runner is None:
+        raise HTTPException(status_code=404, detail="Engine not running — cannot book trade.")
+
+    result = await runner.book_trade(trade_id)
+
+    if result["status"] == "error":
+        code = result.get("code", "BOOK_ERROR")
+        if code == "LIVE_BOOK_REQUIRES_BROKER_EXECUTION":
+            raise HTTPException(status_code=422, detail=result["message"])
+        if code == "TRADE_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=result["message"])
+        raise HTTPException(status_code=400, detail=result["message"])
+
+    return result
+
+
 @router.get("/history")
 async def strategy_history(index: str = "NIFTY", strike_price: float = None) -> dict[str, Any]:
     """Get the trade history ledger."""

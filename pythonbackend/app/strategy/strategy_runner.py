@@ -2692,6 +2692,117 @@ class StrategyRunner:
         }
         return summary
 
+    async def book_trade(self, trade_id: str) -> dict[str, Any]:
+        """User-initiated PAPER square-off of an active SIGNAL trade at current backend market price.
+
+        PAPER: closes DB trade, updates runtime state, updates StrikeState.banked.
+        LIVE:  rejected — broker fill ownership required before any LIVE close path.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from app.strategy.trade_state import close_trade as _close_trade, record_trade_exit as _record_exit
+        from app.strategy.types import ExitReason, TradeResolution
+
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                f"LIVE_BOOK_REJECTED | trade_id={trade_id} | "
+                "LIVE_BOOK_REQUIRES_BROKER_EXECUTION — no DB mutation performed."
+            )
+            return {
+                "status": "error",
+                "code": "LIVE_BOOK_REQUIRES_BROKER_EXECUTION",
+                "message": "LIVE mode: broker square-off not implemented. No DB mutation performed.",
+            }
+
+        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
+        if trade is None:
+            return {
+                "status": "error",
+                "code": "TRADE_NOT_FOUND",
+                "message": f"No active trade with trade_id={trade_id} in runtime state.",
+            }
+
+        if not trade.is_active:
+            return {
+                "status": "error",
+                "code": "TRADE_NOT_ACTIVE",
+                "message": f"Trade {trade_id} is not ACTIVE (exit_time already set).",
+            }
+
+        origin = getattr(trade, "origin_type", None)
+        origin_val = origin.value if hasattr(origin, "value") else str(origin)
+        if origin_val != "SIGNAL":
+            return {
+                "status": "error",
+                "code": "NOT_SIGNAL_TRADE",
+                "message": f"Trade {trade_id} has origin_type={origin_val}. Book applies to SIGNAL trades only.",
+            }
+
+        strike_label = trade.strike_label
+        strike = self.strikes.get(strike_label)
+        if strike is None:
+            return {
+                "status": "error",
+                "code": "STRIKE_NOT_FOUND",
+                "message": f"Strike {strike_label} not found in active runner.",
+            }
+
+        exit_price = strike.close
+        if not exit_price or exit_price <= 0:
+            return {
+                "status": "error",
+                "code": "MARKET_PRICE_UNAVAILABLE",
+                "message": (
+                    f"No valid market price for {strike_label.value} (close={exit_price}). "
+                    "Cannot book at zero price."
+                ),
+            }
+
+        lot_size = self._index_config.lot_size or 25
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+        _close_trade(trade, exit_price, now, ExitReason.PAPER_BOOK, lot_size)
+        trade.resolution_type = TradeResolution.BOOKED_BY_USER
+        trade.resolved_session_id = getattr(self, "session_id", None)
+
+        if strike.has_short:
+            strike.lSig = 0
+        else:
+            strike.lSigLong = 0
+        strike.xt = now
+        strike.sl_safe = False
+        strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
+        strike.current_trade_id = None
+
+        date_str = now.strftime("%Y-%m-%d")
+        await _record_exit(self.state, trade, date_str, session_id=getattr(self, "session_id", None))
+
+        logger.info(
+            f"PAPER_BOOK | trade_id={trade_id} | label={strike_label.value} | "
+            f"exit_price={exit_price:.2f} | realized_pnl={trade.realized_pnl:.2f} | "
+            f"banked={strike.banked:.2f}"
+        )
+
+        direction = trade.direction.value if hasattr(trade.direction, "value") else str(trade.direction)
+        entry = trade.entry_price or 0.0
+        points = round(entry - exit_price, 2) if direction == "SHORT" else round(exit_price - entry, 2)
+
+        return {
+            "status": "success",
+            "data": {
+                "trade_id": trade_id,
+                "status": "CLOSED",
+                "exit_price": round(exit_price, 2),
+                "exit_time": now.isoformat(),
+                "exit_reason": ExitReason.PAPER_BOOK.value,
+                "resolution_type": TradeResolution.BOOKED_BY_USER.value,
+                "points": points,
+                "realized_pnl": round(trade.realized_pnl or 0.0, 2),
+                "lots": trade.lots,
+                "lot_size": lot_size,
+            },
+        }
+
     def day_reset(self) -> None:
         """Reset day-specific state."""
         for strike in self.strikes.values():

@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 
 interface StrikeState {
   label: string;
@@ -20,6 +20,7 @@ interface StrikeState {
   cntLong: number;
   close: number;
   dayOpen: number;
+  currentTradeId?: string | null;
 }
 
 interface StrategyStatusData {
@@ -28,6 +29,7 @@ interface StrategyStatusData {
   activeTrades: number;
   closedTrades: number;
   strikes: Record<string, StrikeState>;
+  executionMode?: string;
   account: {
     initialCapital: number;
     currentCapital: number;
@@ -53,43 +55,66 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
   const [configData, setConfigData] = useState<any>(null);
   const [mounted, setMounted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [bookingId, setBookingId] = useState<string | null>(null);
+  const [bookResult, setBookResult] = useState<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
+  const fetchState = useCallback(async () => {
+    try {
+      const [statusRes, configRes] = await Promise.all([
+        fetch('/api/v1/strategy/status?index=NIFTY'),
+        fetch('/api/v1/strategy/config?index=NIFTY')
+      ]);
+      const statusResult = await statusRes.json();
+      const configResult = await configRes.json();
+      if (statusResult.status === 'success') {
+        setStatusData(statusResult.data);
+        setError(null);
+      } else {
+        setError(statusResult.message || 'Failed to fetch status');
+      }
+      if (configResult.status === 'success') {
+        setConfigData(configResult.data);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Connection error');
+    }
+  }, []);
+
   useEffect(() => {
     if (!mounted) return;
-
-    const fetchState = async () => {
-      try {
-        const [statusRes, configRes] = await Promise.all([
-          fetch('/api/v1/strategy/status?index=NIFTY'),
-          fetch('/api/v1/strategy/config?index=NIFTY')
-        ]);
-
-        const statusResult = await statusRes.json();
-        const configResult = await configRes.json();
-
-        if (statusResult.status === 'success') {
-          setStatusData(statusResult.data);
-          setError(null);
-        } else {
-          setError(statusResult.message || 'Failed to fetch status');
-        }
-
-        if (configResult.status === 'success') {
-          setConfigData(configResult.data);
-        }
-      } catch (err: any) {
-        setError(err.message || 'Connection error');
-      }
-    };
-
     fetchState();
     const interval = setInterval(fetchState, 3000);
     return () => clearInterval(interval);
-  }, [mounted]);
+  }, [mounted, fetchState]);
+
+  const handleBook = useCallback(async (tradeId: string, label: string) => {
+    if (bookingId) return;
+    setBookingId(tradeId);
+    setBookResult(null);
+    try {
+      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index: 'NIFTY' }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const d = data.data;
+        setBookResult(`✅ ${label} booked @ ₹${d.exit_price} · P&L ₹${d.realized_pnl} · ${d.points > 0 ? '+' : ''}${d.points} pts`);
+        await fetchState();
+      } else {
+        setBookResult(`❌ ${data.detail || data.message || 'Book failed'}`);
+      }
+    } catch {
+      setBookResult('❌ Network error — backend unreachable');
+    } finally {
+      setBookingId(null);
+    }
+  }, [bookingId, fetchState]);
 
   if (!mounted) return <div className={`h-40 bg-gray-900 animate-pulse rounded-md ${className}`} />;
 
@@ -101,10 +126,11 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
     );
   }
 
-  const { strikes = {}, account } = statusData;
+  const { strikes = {}, account, executionMode = 'PAPER' } = statusData;
   const userLotSize = configData.lotSize || 25; // Default NIFTY lot size
   const lotsShort = configData.short?.lots || 1;
   const lotsLong = configData.long?.lots || 1;
+  const isBookable = executionMode === 'PAPER';
 
   const formatTime = (isoString: string | null) => {
     if (!isoString) return '—';
@@ -134,11 +160,20 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
         <span className="text-[10px] text-gray-500">{statusData.engineRunning ? '🟢 LIVE' : '🔴 STOPPED'}</span>
       </div>
 
+      {/* Book result banner */}
+      {bookResult && (
+        <div className={`px-3 py-1.5 text-[11px] font-semibold border-b border-gray-800 ${
+          bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'
+        }`}>
+          {bookResult}
+        </div>
+      )}
+
       <div className="overflow-x-auto">
         <table className="w-full text-[11px] border-collapse bg-black text-white">
           <thead className="bg-[#1a1a1a]">
             <tr>
-              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "TRIG", "S", "B"].map(h => (
+              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "TRIG", "S", "B", "BOOK"].map(h => (
                 <th key={h} className="px-2 py-1 text-center font-normal text-gray-400 border border-gray-800 whitespace-nowrap">
                   {h}
                 </th>
@@ -158,10 +193,11 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
               const pineLabel = PINE_LABEL_MAP[label] || label;
               const isShortActive = strike.lSig === -1;
               const isLongActive = strike.lSigLong === 2;
-              
+              const isTradeActive = (isShortActive || isLongActive) && !!strike.currentTradeId;
+
               const currentLots = (isLongActive || strike.isLong) ? lotsLong : lotsShort;
               const pnlVal = strike.pnlPoints * userLotSize * currentLots;
-              
+
               tableTotalPnL += pnlVal;
               if (isShortActive || isLongActive) {
                 floatingSum += pnlVal;
@@ -169,6 +205,7 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
 
               const pnlColorClass = strike.pnlPoints >= 0 ? "text-green-500" : "text-red-500";
               const entryPrice = strike.isLong ? strike.epLong : strike.ep;
+              const isBooking = bookingId === strike.currentTradeId;
 
               return (
                 <tr key={label} className="border-b border-gray-800 hover:bg-[#111]">
@@ -181,7 +218,25 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
                   <td className={`px-2 py-1 text-center border-r border-gray-800 ${pnlColorClass}`}>{formatMoney(pnlVal)}</td>
                   <td className="px-2 py-1 text-center border-r border-gray-800 text-yellow-500">{strike.trig}</td>
                   <td className="px-2 py-1 text-center border-r border-gray-800">{strike.cntShort}</td>
-                  <td className="px-2 py-1 text-center">{strike.cntLong}</td>
+                  <td className="px-2 py-1 text-center border-r border-gray-800">{strike.cntLong}</td>
+                  <td className="px-2 py-1 text-center">
+                    {isTradeActive && isBookable ? (
+                      <button
+                        onClick={() => handleBook(strike.currentTradeId!, pineLabel)}
+                        disabled={!!bookingId}
+                        title="Paper square-off at current backend market price."
+                        className={`px-2 py-0.5 text-white text-[9px] font-bold rounded transition-colors ${
+                          isBooking
+                            ? 'bg-gray-600 opacity-60 cursor-wait'
+                            : 'bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed'
+                        }`}
+                      >
+                        {isBooking ? '…' : 'BOOK'}
+                      </button>
+                    ) : (
+                      <span className="text-gray-700 text-[9px]">—</span>
+                    )}
+                  </td>
                 </tr>
               );
             })}

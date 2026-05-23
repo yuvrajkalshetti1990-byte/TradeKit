@@ -118,6 +118,7 @@ class TradeResolution(str, enum.Enum):
     CANCELLED_BY_OPERATOR = "CANCELLED_BY_OPERATOR"
     FORCE_CLEANUP = "FORCE_CLEANUP"
     CANCELLED_BY_STALE_RESTART = "CANCELLED_BY_STALE_RESTART"
+    BOOKED_BY_USER = "BOOKED_BY_USER"
 
 
 class TradeDirection(str, enum.Enum):
@@ -147,6 +148,7 @@ class ExitReason(str, enum.Enum):
     MANUAL_EXIT = "MANUAL_EXIT"
     ENGINE_STOP = "ENGINE_STOP"
     KILL_SWITCH = "KILL_SWITCH"
+    PAPER_BOOK = "PAPER_BOOK"
 
 
 class CalcMode(str, enum.Enum):

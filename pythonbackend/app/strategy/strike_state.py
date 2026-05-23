@@ -247,6 +247,7 @@ class StrikeState:
             "peDayOpen": self.pe_day_open,
             "ceClose": round(self.ce_close, 2),
             "peClose": round(self.pe_close, 2),
+            "currentTradeId": self.current_trade_id,
             "prevOhlc": self.prev_ohlc,
             "indicators": self.indicators.to_dict() if self.indicators else None,
             "prevIndicators": self.prev_indicators.to_dict() if self.prev_indicators else None,
