@@ -51,6 +51,9 @@ Thumbs.db
 
 # ── Local state / Databases / Secrets ──────────────────────────
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 pythonbackend/data/fyers-token.json
 pythonbackend/data/last-close-strikes.json
 pythonbackend/data/strategy_config_*.json
