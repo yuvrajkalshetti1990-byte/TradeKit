@@ -194,6 +194,43 @@ class StrategyRunner:
         # Rehydrate state from database
         # Rehydrate state from database and reconcile with broker
         try:
+            # 0. Orphan prevention — runs BEFORE trading_mode gate so broker auth failure
+            #    cannot block cleanup. executionMode is hardcoded PAPER; when real broker
+            #    fill ownership exists, replace the PAPER block below with
+            #    LIVE_RECONCILIATION_REQUIRED logic that blocks new entries instead of
+            #    auto-cancelling.
+            _execution_is_paper = (self.config.execution_mode != "LIVE")
+            from db.models import cancel_all_active_trades as _cancel_all, cancel_stale_prior_day_active_trades as _cancel_stale
+
+            if self.startup_classification == "CRASH_RECOVERY":
+                if _execution_is_paper:
+                    _cancelled = await _cancel_all(
+                        self.config.index.value, "ENGINE_CRASH_RECOVERY", "CRASH_RECOVERY", self.session_id
+                    )
+                    if _cancelled:
+                        logger.warning(
+                            f"ORPHAN_PREVENTION: cleared {_cancelled} stale ACTIVE SIGNAL trade(s) "
+                            f"for {self.config.index.value} on CRASH_RECOVERY"
+                        )
+                else:
+                    # LIVE guard: do NOT auto-cancel without broker confirmation.
+                    logger.critical(
+                        f"LIVE_RECONCILIATION_REQUIRED: engine restarted after crash with "
+                        f"ACTIVE trades for {self.config.index.value}. Broker position check "
+                        f"required before new entries are allowed."
+                    )
+                    from db.models import save_operational_event as _save_op_evt
+                    await _save_op_evt(
+                        event_type="LIVE_RECONCILIATION_REQUIRED",
+                        index_name=self.config.index.value,
+                        message="CRASH_RECOVERY with ACTIVE trades and LIVE execution. Manual reconciliation required.",
+                    )
+
+            # Always: cancel SIGNAL trades that are ACTIVE from a prior trading day.
+            # Catches orphans that survived a previous session's abrupt termination
+            # regardless of CLEAN_START vs CRASH_RECOVERY classification.
+            _stale = await _cancel_stale(self.config.index.value, date_str, self.session_id)
+
             # 1. Initial rehydration from execution history (trades table)
             await self._sync_strike_state_from_db()
 
@@ -2645,11 +2682,9 @@ class StrategyRunner:
         summary = get_state_summary(self.state)
         summary["invariant_breach"] = getattr(self, "invariant_breach", False)
         summary["isReadyForMarket"] = self.state.is_ready_for_market
-        # TODO(live-execution): replace literal "PAPER" with config.execution_mode once
-        # BaseBrokerAdapter.place_order() / get_order_status() / cancel_order() are wired,
-        # TradeState gains CE/PE leg fields, and DB schema migration is approved.
-        # Allowed values: "PAPER" | "LIVE". Never hardcode "LIVE" before fill ownership is complete.
-        summary["executionMode"] = "PAPER"
+        # Allowed values: "PAPER" | "LIVE". Never set "LIVE" before broker fill ownership is complete.
+        # config.execution_mode defaults to "PAPER"; unknown values resolve to "PAPER" in from_dict().
+        summary["executionMode"] = self.config.execution_mode
         # Add per-strike state
         summary["strikes"] = {
             label.value: strike.to_dict()

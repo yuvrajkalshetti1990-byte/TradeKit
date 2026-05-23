@@ -227,8 +227,14 @@ class StrategyConfig:
     # Strategy Tag
     strategy_tag: str = "Yuvi-N-Short/Long"
     
-    # Trading Mode
-    trading_mode: str = "live" # "paper" or "live"
+    # Trading Mode — controls data/broker connectivity ("live", "paper", "replay")
+    trading_mode: str = "live"
+
+    # Execution Mode — controls trade ownership ("PAPER" or "LIVE")
+    # "PAPER": DB/runtime is simulator truth; orphan trades may be auto-cancelled.
+    # "LIVE":  broker is position truth; requires reconciliation before cleanup.
+    # Default and invalid values MUST resolve to "PAPER" for safety.
+    execution_mode: str = "PAPER"
 
     # Timeframe in minutes (3 for NIFTY straddle)
     timeframe_minutes: int = 3
@@ -284,6 +290,7 @@ class StrategyConfig:
             ],
             "strategyTag": self.strategy_tag,
             "tradingMode": self.trading_mode,
+            "executionMode": self.execution_mode,
             "timeframeMinutes": self.timeframe_minutes,
             "initialCapital": self.initial_capital,
             "logic": {
@@ -444,6 +451,9 @@ class StrategyConfig:
             config.strategy_tag = data["strategyTag"]
         if "tradingMode" in data:
             config.trading_mode = data["tradingMode"]
+        if "executionMode" in data:
+            # Fail safe: unknown values resolve to PAPER, not LIVE.
+            config.execution_mode = "LIVE" if data["executionMode"] == "LIVE" else "PAPER"
         if "timeframeMinutes" in data:
             config.timeframe_minutes = int(data["timeframeMinutes"])
         if "initialCapital" in data:

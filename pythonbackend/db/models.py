@@ -509,27 +509,32 @@ async def cancel_all_active_trades(index_name: str, exit_reason: str, shutdown_r
     """Transition all ACTIVE trades for an index to CANCELLED with resolution tracing."""
     now_str = datetime.now().isoformat()
     async with get_db_connection() as db:
-        # Get active trades to record events for each
-        async with db.execute("SELECT trade_id FROM trades WHERE index_name = ? AND status = 'ACTIVE'", (index_name,)) as cursor:
+        # Get active SIGNAL trades to record events for each.
+        # origin_type='SIGNAL' guard: manual/QTP trades are in-memory (_manual_trades dict)
+        # and never reach this table as ACTIVE, but the filter is explicit for safety.
+        async with db.execute(
+            "SELECT trade_id FROM trades WHERE index_name = ? AND status = 'ACTIVE' AND origin_type = 'SIGNAL'",
+            (index_name,)
+        ) as cursor:
             active_ids = [row[0] for row in await cursor.fetchall()]
-            
+
         count = len(active_ids)
-            
+
         if count > 0:
             res_type = "CANCELLED_BY_ENGINE_STOP"
             if shutdown_reason == "CRASH_RECOVERY":
                 res_type = "CANCELLED_BY_RECOVERY"
-                
+
             await db.execute(
                 """
-                UPDATE trades 
-                SET status = 'CANCELLED', exit_time = ?, exit_reason = ?, 
+                UPDATE trades
+                SET status = 'CANCELLED', exit_time = ?, exit_reason = ?,
                     resolution_type = ?, resolved_session_id = ?
-                WHERE index_name = ? AND status = 'ACTIVE'
+                WHERE index_name = ? AND status = 'ACTIVE' AND origin_type = 'SIGNAL'
                 """,
                 (now_str, exit_reason, res_type, session_id, index_name)
             )
-            
+
             # Record audit events for each cancellation
             for trade_id in active_ids:
                 await record_trade_event(
@@ -541,12 +546,61 @@ async def cancel_all_active_trades(index_name: str, exit_reason: str, shutdown_r
                     reason=res_type,
                     db=db
                 )
-                
+
             # Log this reconciliation
-            logger.warning(f"LIFECYCLE RECONCILIATION: Cancelled {count} orphaned ACTIVE trades for {index_name} due to {shutdown_reason}.")
+            logger.warning(f"LIFECYCLE RECONCILIATION: Cancelled {count} orphaned ACTIVE SIGNAL trades for {index_name} due to {shutdown_reason}.")
             await db.commit()
             
         return count
+
+async def cancel_stale_prior_day_active_trades(
+    index_name: str, today_str: str, session_id: str | None = None
+) -> int:
+    """Cancel SIGNAL trades that are ACTIVE but dated before today.
+
+    Safety net for both CLEAN_START and CRASH_RECOVERY. If a prior session ended
+    without running stop() (e.g. SIGKILL), any ACTIVE trades from that day will
+    linger in the DB. This function ensures they cannot survive into a new trading day.
+    """
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        async with db.execute(
+            """SELECT trade_id FROM trades
+               WHERE index_name = ? AND status = 'ACTIVE'
+               AND origin_type = 'SIGNAL' AND (date IS NULL OR date != ?)""",
+            (index_name, today_str),
+        ) as cursor:
+            stale_ids = [row[0] for row in await cursor.fetchall()]
+
+        count = len(stale_ids)
+        if count > 0:
+            await db.execute(
+                """UPDATE trades
+                   SET status = 'CANCELLED', exit_time = ?,
+                       exit_reason = 'ENGINE_STOP',
+                       resolution_type = 'CANCELLED_BY_STALE_RESTART',
+                       resolved_session_id = ?
+                   WHERE index_name = ? AND status = 'ACTIVE'
+                   AND origin_type = 'SIGNAL' AND (date IS NULL OR date != ?)""",
+                (now_str, session_id, index_name, today_str),
+            )
+            for trade_id in stale_ids:
+                await record_trade_event(
+                    trade_id=trade_id,
+                    session_id=session_id,
+                    event_type="STALE_TRADE_CLEANUP",
+                    old_status="ACTIVE",
+                    new_status="CANCELLED",
+                    reason="CANCELLED_BY_STALE_RESTART",
+                    db=db,
+                )
+            logger.warning(
+                f"STALE_TRADE_CLEANUP: cancelled {count} prior-day ACTIVE SIGNAL trade(s) "
+                f"for {index_name} (today={today_str})"
+            )
+            await db.commit()
+        return count
+
 
 async def get_db_active_count(index_name: str, date_str: str = None) -> int:
     """Get the true count of ACTIVE trades from the database."""

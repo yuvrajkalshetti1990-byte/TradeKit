@@ -8,6 +8,7 @@ import AccountSummary from "@/components/AccountSummary";
 import ValidationDashboard from '@/components/ValidationDashboard';
 import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
+import TradingHistory from "@/components/TradingHistory";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 
 function formatLastData(isoString: string | null | undefined): string {
@@ -524,6 +525,15 @@ export default function Home() {
                 📊 Charts
               </button>
               <button
+                onClick={() => setActiveTab('history')}
+                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'history'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
+                  }`}
+              >
+                🗂 History
+              </button>
+              <button
                 onClick={() => setActiveTab('validation')}
                 className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
                     ? 'bg-blue-600 text-white'
@@ -652,6 +662,12 @@ export default function Home() {
               {activeTab === 'charts' && (
                 <div className="animate-in fade-in zoom-in-95 duration-500">
                   <TradingChart />
+                </div>
+              )}
+
+              {activeTab === 'history' && (
+                <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
+                  <TradingHistory />
                 </div>
               )}
 
