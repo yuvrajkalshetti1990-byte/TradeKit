@@ -4,6 +4,7 @@ import logging
 import re
 import asyncio
 import time
+from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from fyers_apiv3 import fyersModel
@@ -13,7 +14,8 @@ from app.config import FYERS_CLIENT_ID, FYERS_SECRET_KEY, FYERS_REDIRECT_URI, DA
 
 logger = logging.getLogger(__name__)
 
-TOKEN_FILE = DATA_DIR / "fyers-token.json"
+_token_path_env = os.getenv("FYERS_TOKEN_PATH")
+TOKEN_FILE = Path(_token_path_env) if _token_path_env else DATA_DIR / "fyers-token.json"
 
 _fyers_instance = None
 _access_token = None

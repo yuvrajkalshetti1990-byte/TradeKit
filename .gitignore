@@ -55,6 +55,7 @@ Thumbs.db
 *.db-wal
 *.db-journal
 pythonbackend/data/fyers-token.json
+pythonbackend/data/fyers_token.local.json
 pythonbackend/data/last-close-strikes.json
 pythonbackend/data/strategy_config_*.json
 
