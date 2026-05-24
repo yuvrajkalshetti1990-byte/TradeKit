@@ -2,8 +2,10 @@
 Manual PAPER trade routes — fully isolated from the auto strategy engine.
 
 - No broker orders.
-- No DB writes (in-memory session store only).
+- DB-persisted (manual_trades table) — survives backend restart.
 - No calls to entry_engine, exit_engine, or strategy_runner state.
+- No writes to strategy trades table.
+- No updates to StrikeState.banked.
 """
 
 from __future__ import annotations
@@ -24,9 +26,6 @@ from app.strategy.types import IndexType, StrikeLabel
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/manual-trades", tags=["manual-trades"])
-
-# In-memory session store — cleared on backend restart (no DB in this phase)
-_manual_trades: dict[str, list[dict[str, Any]]] = {}
 
 _VALID_LABELS = {sl.value for sl in StrikeLabel}
 _VALID_DIRECTIONS = {"LONG", "SHORT"}
@@ -88,7 +87,7 @@ def _validate_request(
 def _is_market_session() -> bool:
     """True only during Mon–Fri 09:15–15:30 IST."""
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    if now.weekday() >= 5:  # Saturday=5, Sunday=6
+    if now.weekday() >= 5:
         return False
     market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
     market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
@@ -120,7 +119,7 @@ def _get_strike_price(runner: Any, label_str: str) -> float:
 
 @router.post("/entry")
 async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
-    """Create a PAPER manual trade entry. No broker order is placed."""
+    """Create a PAPER manual trade entry. No broker order is placed. Persisted to DB."""
     idx, label_str, direction, source, price_mode = _validate_request(
         request.index, request.label, request.direction, request.source, request.price_mode
     )
@@ -180,10 +179,12 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
         "execution_mode": "PAPER",
         "price_mode": price_mode,
         "market_protection": request.market_protection,
-        "created_by": "manual",
+        "session_date": now.strftime("%Y-%m-%d"),
     }
 
-    _manual_trades.setdefault(idx.value, []).append(trade)
+    from db.manual_models import save_manual_trade
+    await save_manual_trade(trade)
+
     logger.info(
         "MANUAL_ENTRY | %s | %s | label=%s | price_mode=%s | entry=%.2f | qty=%d | source=%s",
         idx.value, direction, label_str, price_mode, entry_price, qty, source,
@@ -194,7 +195,7 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
 
 @router.post("/exit")
 async def exit_manual_trade(request: ManualExitRequest) -> dict[str, Any]:
-    """Close ACTIVE PAPER manual trades matching index+label+direction. No broker order is placed."""
+    """Close ACTIVE PAPER manual trades matching index+label+direction. Persisted to DB."""
     idx, label_str, direction, source, price_mode = _validate_request(
         request.index, request.label, request.direction, request.source, request.price_mode
     )
@@ -215,71 +216,58 @@ async def exit_manual_trade(request: ManualExitRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
         exit_price = request.price
 
-    trades = _manual_trades.get(idx.value, [])
-    matched = [
-        t for t in trades
-        if t["label"] == label_str and t["direction"] == direction and t["status"] == "ACTIVE"
-    ]
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    exit_reason = "MANUAL_LX" if direction == "LONG" else "MANUAL_SX"
 
-    if not matched:
+    from db.manual_models import close_matching_manual_trades
+    closed = await close_matching_manual_trades(
+        index_name=idx.value,
+        strike_label=label_str,
+        direction=direction,
+        exit_price=exit_price,
+        exit_time=now.isoformat(),
+        exit_reason=exit_reason,
+    )
+
+    if not closed:
         raise HTTPException(
             status_code=404,
             detail=f"No active {direction} trade found for {label_str}. Nothing to exit.",
         )
 
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    ep = round(exit_price, 2)
-    closed: list[dict[str, Any]] = []
-
-    for trade in matched:
-        qty = trade["qty"]
-        entry = trade["entry_price"]
-        if direction == "LONG":
-            realized_pnl = round((ep - entry) * qty, 2)
-        else:
-            realized_pnl = round((entry - ep) * qty, 2)
-
-        trade["status"] = "CLOSED"
-        trade["exit_price"] = ep
-        trade["exit_time"] = now.isoformat()
-        trade["exit_reason"] = "MANUAL_LX" if direction == "LONG" else "MANUAL_SX"
-        trade["realized_pnl"] = realized_pnl
-        trade["current_price"] = ep
-        trade["unrealized_pnl"] = 0.0
-        closed.append({**trade})
-
-        logger.info(
-            "MANUAL_EXIT | %s | %s | label=%s | exit=%.2f | realized=%.2f | source=%s",
-            idx.value, direction, label_str, ep, realized_pnl, source,
-        )
+    logger.info(
+        "MANUAL_EXIT | %s | %s | label=%s | exit=%.2f | count=%d | source=%s",
+        idx.value, direction, label_str, exit_price, len(closed), source,
+    )
 
     return {"status": "success", "data": {"closed_trades": closed}}
 
 
 @router.get("")
 async def list_manual_trades(index: str = "NIFTY") -> dict[str, Any]:
-    """Return ACTIVE and CLOSED PAPER manual trades. Active trades get live MTM from engine LTP."""
+    """Return ACTIVE and CLOSED PAPER manual trades from DB. Active trades get live MTM from engine LTP."""
     try:
         idx = IndexType(index)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
 
-    trades = _manual_trades.get(idx.value, [])
+    from db.manual_models import list_manual_trades as _list_from_db
+    active_rows, closed_rows = await _list_from_db(idx.value)
+
     runner = get_runner(idx)
+    engine_running = runner is not None and runner.state.engine_running
 
-    active: list[dict[str, Any]] = []
-    closed: list[dict[str, Any]] = []
-
-    for trade in trades:
-        if trade["status"] == "CLOSED":
-            closed.append({**trade})
-            continue
-
+    active_out: list[dict[str, Any]] = []
+    for trade in active_rows:
+        label_str = trade["label"]
         current_price = trade["entry_price"]
-        if runner is not None and runner.state.engine_running:
-            ltp = _get_current_ltp(runner, trade["label"])
+        ltp_fresh = False
+
+        if engine_running:
+            ltp = _get_current_ltp(runner, label_str)
             if ltp is not None:
                 current_price = round(ltp, 2)
+                ltp_fresh = True
 
         qty = trade["qty"]
         entry = trade["entry_price"]
@@ -289,10 +277,11 @@ async def list_manual_trades(index: str = "NIFTY") -> dict[str, Any]:
         else:
             unrealized_pnl = round((entry - current_price) * qty, 2)
 
-        active.append({
+        active_out.append({
             **trade,
             "current_price": current_price,
             "unrealized_pnl": unrealized_pnl,
+            "ltp_fresh": ltp_fresh,
         })
 
-    return {"status": "success", "data": {"trades": active, "closed_trades": closed}}
+    return {"status": "success", "data": {"trades": active_out, "closed_trades": closed_rows}}

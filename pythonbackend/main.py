@@ -14,6 +14,7 @@ from app.routes.manual_trade_routes import router as manual_trade_router
 
 
 from db.database import init_db
+from db.manual_models import ensure_manual_trades_table
 from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse
 from fastapi import Request
@@ -28,6 +29,7 @@ zerodha_model.load_token()
 async def lifespan(app: FastAPI):
     # Initialize SQLite database on startup
     await init_db()
+    await ensure_manual_trades_table()
     yield
     # Shutdown logic can go here (e.g. stop_runner)
 
