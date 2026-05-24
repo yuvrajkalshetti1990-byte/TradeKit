@@ -2,6 +2,22 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 
+interface MtmManualData {
+  realized: number;
+  floating: number;
+  total: number;
+  activeCount: number;
+  closedCount: number;
+  priceReliable: boolean;
+  protection: {
+    enabled: boolean;
+    highestMtm: number;
+    activeStop: number | null;
+    halted: boolean;
+    haltReason: string | null;
+  };
+}
+
 interface ManualTrade {
   manual_trade_id: string;
   index: string;
@@ -28,18 +44,33 @@ interface ManualTrade {
 const OngoingTradesTable = ({
   className = "",
   engineRunning = false,
-  index = "NIFTY"
+  index = "NIFTY",
+  mtmManual = null,
+  refreshMtmSummary,
 }: {
   className?: string;
   trades?: unknown[];   // kept for interface compat — ignored; component self-polls
   engineRunning?: boolean;
   index?: string;
+  mtmManual?: MtmManualData | null;
+  refreshMtmSummary?: () => void;
 }) => {
   const [mounted, setMounted] = useState(false);
   const [trades, setTrades] = useState<ManualTrade[]>([]);
   const [closedTrades, setClosedTrades] = useState<ManualTrade[]>([]);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [bookResult, setBookResult] = useState<string | null>(null);
+
+  // MANUAL MTM protection config — editable in this section
+  const [manualCfg, setManualCfg] = useState<{
+    enabled: boolean;
+    mtmTarget: number | null;
+    trailTrigger: number | null;
+    trailJump: number | null;
+    mtmSl: number;
+  }>({ enabled: false, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 });
+  const [savingManual, setSavingManual] = useState(false);
+  const [resettingManual, setResettingManual] = useState(false);
 
   useEffect(() => {
     setMounted(true);
@@ -63,6 +94,44 @@ const OngoingTradesTable = ({
     return () => clearInterval(interval);
   }, [index]);
 
+  // Sync manual enabled toggle from parent-provided mtmManual snapshot
+  useEffect(() => {
+    if (!mtmManual) return;
+    setManualCfg(c => ({ ...c, enabled: mtmManual.protection.enabled }));
+  }, [mtmManual]);
+
+  const saveManualMtm = async () => {
+    setSavingManual(true);
+    try {
+      await fetch('/api/v1/mtm/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          index,
+          scope: 'manual',
+          enabled: manualCfg.enabled,
+          mtm_target: manualCfg.mtmTarget,
+          trail_trigger: manualCfg.trailTrigger,
+          trail_jump: manualCfg.trailJump,
+          mtm_sl: manualCfg.mtmSl,
+        }),
+      });
+      refreshMtmSummary?.();
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  const resetManualMtm = async () => {
+    setResettingManual(true);
+    try {
+      await fetch(`/api/v1/mtm/reset?index=${index}&scope=manual`, { method: 'POST' });
+      refreshMtmSummary?.();
+    } finally {
+      setResettingManual(false);
+    }
+  };
+
   const handleBook = useCallback(async (trade: ManualTrade) => {
     if (bookingId) return;
     setBookingId(trade.manual_trade_id);
@@ -83,6 +152,7 @@ const OngoingTradesTable = ({
       if (data.status === 'success') {
         const ct = data.data.closed_trades;
         setBookResult(`✅ ${trade.label} ${trade.direction === 'LONG' ? 'LX' : 'SX'} @ ₹${ct[0]?.exit_price} · P&L ₹${ct[0]?.realized_pnl}`);
+        refreshMtmSummary?.();
       } else {
         setBookResult(`❌ ${data.detail || data.message || 'Exit failed'}`);
       }
@@ -122,6 +192,102 @@ const OngoingTradesTable = ({
                 </span>
               </span>
             )}
+          </div>
+        </div>
+
+        {/* MANUAL/QTP MTM Protection — editable controls */}
+        <div className="mb-2 bg-[#111827] border border-gray-700 rounded text-[10px]">
+          {/* Sub-header */}
+          <div className="flex items-center justify-between px-2 py-1 border-b border-gray-700">
+            <div className="flex items-center gap-2">
+              <span className="text-[9px] font-bold text-gray-400 tracking-wider">MANUAL/QTP MTM PROTECTION</span>
+              <span className="text-[8px] text-gray-600">Manual/QTP only</span>
+            </div>
+            <span className={`px-1.5 py-0.5 rounded font-bold text-[9px] ${
+              mtmManual?.protection?.halted ? 'bg-red-900 text-red-300' :
+              mtmManual?.protection?.enabled ? 'bg-green-900/50 text-green-400' : 'bg-gray-800 text-gray-500'
+            }`}>
+              {mtmManual?.protection?.halted ? 'HALTED' : mtmManual?.protection?.enabled ? 'ON' : 'OFF'}
+            </span>
+          </div>
+          {/* Halt / price warnings */}
+          {mtmManual?.protection?.halted && (
+            <div className="px-2 py-1 bg-red-900/40 border-b border-red-800 text-red-300 text-[9px] font-bold">
+              HALTED — {mtmManual.protection.haltReason} — Manual entries blocked
+            </div>
+          )}
+          {mtmManual && !mtmManual.priceReliable && (
+            <div className="px-2 py-1 bg-yellow-900/20 border-b border-yellow-800/50 text-yellow-400 text-[9px]">
+              PRICE UNRELIABLE — floating partial
+            </div>
+          )}
+          {/* Data display row */}
+          <div className="px-2 py-1.5 flex flex-wrap gap-x-3 gap-y-1 border-b border-gray-800">
+            <span className="text-gray-500">Real: <span className={!mtmManual || mtmManual.realized >= 0 ? 'text-green-400' : 'text-red-400'}>
+              {mtmManual ? (mtmManual.realized >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.realized).toLocaleString('en-IN') : '—'}
+            </span></span>
+            <span className="text-gray-500">Float: <span className={!mtmManual || mtmManual.floating >= 0 ? 'text-green-400' : 'text-red-400'}>
+              {mtmManual ? (mtmManual.floating >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.floating).toLocaleString('en-IN') : '—'}
+            </span></span>
+            <span className="text-gray-500 font-bold">MTM: <span className={!mtmManual || mtmManual.total >= 0 ? 'text-green-300' : 'text-red-300'}>
+              {mtmManual ? (mtmManual.total >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.total).toLocaleString('en-IN') : '—'}
+            </span></span>
+            <span className="text-gray-500">Pk: <span className="text-blue-400">
+              {mtmManual && mtmManual.protection.highestMtm > 0 ? '₹' + Math.round(mtmManual.protection.highestMtm).toLocaleString('en-IN') : '—'}
+            </span></span>
+            <span className="text-gray-500">Stop: <span className={mtmManual?.protection?.activeStop != null ? 'text-orange-400' : 'text-gray-600'}>
+              {mtmManual?.protection?.activeStop != null ? '₹' + Math.round(mtmManual.protection.activeStop).toLocaleString('en-IN') : '—'}
+            </span></span>
+          </div>
+          {/* Editable config controls */}
+          <div className="px-2 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <button
+              onClick={() => setManualCfg(c => ({ ...c, enabled: !c.enabled }))}
+              className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                manualCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-700 text-gray-500'
+              }`}
+            >
+              {manualCfg.enabled ? '● ON' : '○ OFF'}
+            </button>
+            <div className="flex items-center gap-1">
+              <span className="text-gray-500">Target</span>
+              <input type="number" value={manualCfg.mtmTarget ?? ''} placeholder="—"
+                onChange={e => setManualCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) }))}
+                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-gray-500">Trigger</span>
+              <input type="number" value={manualCfg.trailTrigger ?? ''} placeholder="—"
+                onChange={e => setManualCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) }))}
+                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-gray-500">Jump</span>
+              <input type="number" value={manualCfg.trailJump ?? ''} placeholder="—"
+                onChange={e => setManualCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) }))}
+                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-gray-500">SL</span>
+              <input type="number" value={manualCfg.mtmSl}
+                onChange={e => setManualCfg(c => ({ ...c, mtmSl: Number(e.target.value) }))}
+                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+            </div>
+            <button
+              onClick={saveManualMtm}
+              disabled={savingManual}
+              className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
+            >
+              {savingManual ? '…' : 'SAVE'}
+            </button>
+            <button
+              onClick={resetManualMtm}
+              disabled={resettingManual}
+              className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
+              title="Reset MANUAL MTM state (clears halt, peak, stop)"
+            >
+              {resettingManual ? '…' : 'RESET'}
+            </button>
           </div>
         </div>
 

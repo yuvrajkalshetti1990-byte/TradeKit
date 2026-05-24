@@ -14,6 +14,7 @@ Keeping them in separate tables prevents:
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Any
@@ -186,6 +187,66 @@ async def get_manual_trade(manual_trade_id: str) -> dict[str, Any] | None:
         ) as cursor:
             row = await cursor.fetchone()
             return _db_row_to_api(dict(row)) if row else None
+
+
+def _default_scope_state() -> dict[str, Any]:
+    return {
+        "highest_mtm": 0.0,
+        "active_stop": None,
+        "halted": False,
+        "halt_reason": None,
+        "halt_time": None,
+    }
+
+
+def _default_mtm_state(session_date: str) -> dict[str, Any]:
+    return {
+        "session_date": session_date,
+        "scopes": {
+            "account": _default_scope_state(),
+            "strategy": _default_scope_state(),
+            "manual": _default_scope_state(),
+        },
+    }
+
+
+async def load_mtm_state(index_name: str) -> dict[str, Any]:
+    """Load today's MTM state from market_data KV store. Returns default if missing or stale.
+    Migrates old flat format to scoped format automatically.
+    """
+    from db.models import load_market_data
+    today = datetime.now().strftime("%Y-%m-%d")
+    raw = await load_market_data(f"mtm_state_{index_name}")
+    if raw:
+        try:
+            state = json.loads(raw)
+            if state.get("session_date") == today:
+                # Migrate old flat state (no "scopes" key) to scoped format
+                if "scopes" not in state:
+                    state = {
+                        "session_date": today,
+                        "scopes": {
+                            "account": {
+                                "highest_mtm": state.get("highest_mtm", 0.0),
+                                "active_stop": state.get("active_stop"),
+                                "halted": state.get("halted", False),
+                                "halt_reason": state.get("halt_reason"),
+                                "halt_time": state.get("halt_time"),
+                            },
+                            "strategy": _default_scope_state(),
+                            "manual": _default_scope_state(),
+                        },
+                    }
+                return state
+        except Exception:
+            pass
+    return _default_mtm_state(today)
+
+
+async def save_mtm_state(index_name: str, state: dict[str, Any]) -> None:
+    """Persist MTM state to market_data KV store."""
+    from db.models import save_market_data
+    await save_market_data(f"mtm_state_{index_name}", json.dumps(state))
 
 
 def _db_row_to_api(row: dict[str, Any]) -> dict[str, Any]:

@@ -14,6 +14,108 @@ interface Account {
   isActive: boolean;
 }
 
+interface TradeRow {
+  strike: string;
+  entry: string;
+  exit: string;
+  lots: string;
+  price: string;
+  pts: string;
+  pnl: string;
+  trigger: string;
+  s: string;
+  b: string;
+  slTrgt: string;
+  isPositive: boolean;
+  ceStrike: string;
+  peStrike: string;
+  cePrice: string;
+  pePrice: string;
+}
+
+interface RawTrade {
+  active: boolean;
+  floatingPnl?: number;
+  realizedPnl?: number;
+  direction?: string;
+  entryPrice?: number | string;
+  currentPrice?: number | string;
+  exitPrice?: number | string;
+  strikeLabel?: string;
+  strikePrice?: number | string;
+  entryTime?: string;
+  exitTime?: string;
+  lots?: number;
+  exitReason?: string;
+  optionType?: string;
+  slSafe?: boolean;
+  trailingSLLevel?: number;
+}
+
+interface ScopedProtection {
+  enabled: boolean;
+  highestMtm: number;
+  activeStop: number | null;
+  halted: boolean;
+  haltReason: string | null;
+  haltTime: string | null;
+}
+
+interface MtmStrategyBucket {
+  realized: number;
+  floating: number;
+  total: number;
+  activeCount: number;
+  priceReliable: boolean;
+  protection: ScopedProtection;
+}
+
+interface MtmManualBucket {
+  realized: number;
+  floating: number;
+  total: number;
+  activeCount: number;
+  closedCount: number;
+  storage: string;
+  restartSafe: boolean;
+  priceReliable: boolean;
+  protection: ScopedProtection;
+}
+
+interface MtmAccountBucket {
+  realized: number;
+  floating: number;
+  totalMtm: number;
+  priceReliable: boolean;
+  protection: ScopedProtection;
+}
+
+interface MtmSummary {
+  index: string;
+  date: string;
+  executionMode: string;
+  strategy: MtmStrategyBucket;
+  manual: MtmManualBucket;
+  account: MtmAccountBucket;
+  warnings: string[];
+}
+
+interface ScopedMtmCfg {
+  enabled: boolean;
+  mtmTarget: number | null;
+  trailTrigger: number | null;
+  trailJump: number | null;
+  mtmSl: number;
+}
+
+const defaultScopeCfg = (): ScopedMtmCfg => ({
+  enabled: false,
+  mtmTarget: null,
+  trailTrigger: null,
+  trailJump: null,
+  mtmSl: 0,
+});
+
 const TRIG_LABELS: Record<string, string> = {
   LIVE: 'Running',
   STRUCTURE_BREAK: 'Trend Broken',
@@ -31,10 +133,19 @@ function formatTrig(raw: string | null | undefined): string {
   return TRIG_LABELS[raw] ?? raw;
 }
 
-const AccountSummary = ({ className = "" }: { className?: string }) => {
+const AccountSummary = ({
+  className = "",
+  mtmSummary = null,
+  refreshMtmSummary = () => {},
+}: {
+  className?: string;
+  mtmSummary?: MtmSummary | null;
+  refreshMtmSummary?: () => void;
+}) => {
   const [mounted, setMounted] = useState(false);
-  const [mtmTrailing1, setMtmTrailing1] = useState('50');
-  const [mtmTrailing2, setMtmTrailing2] = useState('100');
+  const [strategyCfg, setStrategyCfg] = useState<ScopedMtmCfg>(defaultScopeCfg());
+  const [savingScope, setSavingScope] = useState<string | null>(null);
+  const [resettingScope, setResettingScope] = useState<string | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [newAccountName, setNewAccountName] = useState('');
   const [newAccountBroker, setNewAccountBroker] = useState('HDFC Sky');
@@ -131,7 +242,7 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
     setMounted(true);
   }, []);
 
-  const [tradeData, setTradeData] = useState<any[]>([]);
+  const [tradeData, setTradeData] = useState<TradeRow[]>([]);
   const [stats, setStats] = useState({
     capital: '0',
     dayPnl: '0',
@@ -142,13 +253,51 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
   const [engineRunning, setEngineRunning] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
+  // Sync strategy enabled toggle from parent-provided snapshot
+  useEffect(() => {
+    if (!mtmSummary) return;
+    setStrategyCfg(c => ({ ...c, enabled: mtmSummary.strategy.protection.enabled }));
+  }, [mtmSummary]);
+
+  const saveMtmConfig = async (scope: string, cfg: ScopedMtmCfg) => {
+    setSavingScope(scope);
+    try {
+      await fetch('/api/v1/mtm/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          index: 'NIFTY',
+          scope,
+          enabled: cfg.enabled,
+          mtm_target: cfg.mtmTarget,
+          trail_trigger: cfg.trailTrigger,
+          trail_jump: cfg.trailJump,
+          mtm_sl: cfg.mtmSl,
+        }),
+      });
+      refreshMtmSummary();
+    } finally {
+      setSavingScope(null);
+    }
+  };
+
+  const resetMtm = async (scope: string) => {
+    setResettingScope(scope);
+    try {
+      await fetch(`/api/v1/mtm/reset?index=NIFTY&scope=${scope}`, { method: 'POST' });
+      refreshMtmSummary();
+    } finally {
+      setResettingScope(null);
+    }
+  };
+
   const fetchLiveTrades = async () => {
     try {
       // 1. Fetch trades
       const tradesRes = await fetch(`/api/v1/strategy/trades?index=NIFTY`);
       const tradesData = await tradesRes.json();
       if (tradesData.status === 'success') {
-        const mapped = (tradesData.data.trades || []).map((t: any) => {
+        const mapped = (tradesData.data.trades || []).map((t: RawTrade) => {
           const pnl = t.active ? (t.floatingPnl || 0) : (t.realizedPnl || 0);
           const ptsVal = t.active
             ? (t.direction === 'SHORT'
@@ -168,7 +317,7 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
             trigger: formatTrig(t.exitReason || (t.active ? 'LIVE' : undefined)),
             s: t.direction === 'SHORT' ? '1' : '0',
             b: t.direction === 'LONG' ? '1' : '0',
-            slTrgt: `${t.slSafe ? 'SL✓' : '-'}/${t.trailingSLLevel > 0 ? Number(t.trailingSLLevel).toFixed(0) : '-'}`,
+            slTrgt: `${t.slSafe ? 'SL✓' : '-'}/${(t.trailingSLLevel ?? 0) > 0 ? Number(t.trailingSLLevel).toFixed(0) : '-'}`,
             isPositive: pnl >= 0,
             ceStrike: t.optionType === 'CE' ? String(t.strikePrice) : '-',
             peStrike: t.optionType === 'PE' ? String(t.strikePrice) : '-',
@@ -485,27 +634,114 @@ const AccountSummary = ({ className = "" }: { className?: string }) => {
           </tbody>
         </table>
 
-        {/* MTM Trailing Controls */}
-        <div className="border-t border-gray-700 bg-[#020617] px-3 py-2">
-          <div className="flex items-center space-x-4 text-[11px]">
-            <span className="text-gray-400">MTM Trailing:</span>
-            <div className="flex items-center space-x-2">
-              <span className="text-gray-300">Target:</span>
-              <input
-                type="text"
-                value={mtmTrailing1}
-                onChange={(e) => setMtmTrailing1(e.target.value)}
-                className="w-12 bg-gray-700 border border-gray-600 rounded px-1 py-0.5 text-gray-100"
-              />
+        {/* Strategy MTM Protection Panel — auto trades only */}
+        <div className="border-t border-gray-700 bg-[#0a0f1a]">
+          {/* Header */}
+          <div className="flex items-center justify-between px-3 py-1.5 border-b border-gray-800">
+            <span className="text-[11px] font-bold text-gray-300 tracking-wide">STRATEGY MTM PROTECTION</span>
+            <span className="text-[9px] text-gray-500">Auto trades only</span>
+          </div>
+
+          {/* Halt banners — account halt also blocks strategy */}
+          {mtmSummary?.account?.protection?.halted && (
+            <div className="px-3 py-1 bg-red-900/50 border-b border-red-800 text-red-300 text-[10px] font-bold">
+              ACCOUNT MTM HALTED — strategy entries blocked (see top bar)
             </div>
-            <div className="flex items-center space-x-2">
-              <span className="text-gray-300">SL:</span>
-              <input
-                type="text"
-                value={mtmTrailing2}
-                onChange={(e) => setMtmTrailing2(e.target.value)}
-                className="w-12 bg-gray-700 border border-gray-600 rounded px-1 py-0.5 text-gray-100"
-              />
+          )}
+          {!mtmSummary?.account?.protection?.halted && mtmSummary?.strategy?.protection?.halted && (
+            <div className="px-3 py-1 bg-orange-900/40 border-b border-orange-800 text-orange-300 text-[10px] font-bold">
+              STRATEGY MTM HALTED — {mtmSummary.strategy.protection.haltReason}
+              {mtmSummary.strategy.protection.haltTime && (
+                <span className="ml-1 font-normal text-orange-400">@ {new Date(mtmSummary.strategy.protection.haltTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</span>
+              )}
+              <span className="ml-1 text-orange-500 font-normal">— Strategy entries blocked</span>
+            </div>
+          )}
+          {mtmSummary?.warnings?.includes('STRATEGY_PRICE_UNRELIABLE') && (
+            <div className="px-3 py-1 bg-yellow-900/20 border-b border-yellow-800/50 text-yellow-400 text-[10px]">
+              STRATEGY_PRICE_UNRELIABLE — floating partial
+            </div>
+          )}
+
+          {/* Strategy P&L data display */}
+          <div className="px-3 py-2 text-[10px] flex flex-wrap gap-x-4 gap-y-1 bg-[#0a0f1a] border-b border-gray-800">
+            <span className="text-gray-500">Real: <span className={(mtmSummary?.strategy?.realized ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}>
+              {mtmSummary ? (mtmSummary.strategy.realized >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.strategy.realized).toLocaleString() : '—'}
+            </span></span>
+            <span className="text-gray-500">Float: <span className={!mtmSummary || mtmSummary.strategy.floating >= 0 ? 'text-green-400' : 'text-red-400'}>
+              {mtmSummary ? (mtmSummary.strategy.floating >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.strategy.floating).toLocaleString() : '—'}
+            </span></span>
+            <span className="text-gray-500 font-bold">MTM: <span className={!mtmSummary || mtmSummary.strategy.total >= 0 ? 'text-green-300' : 'text-red-300'}>
+              {mtmSummary ? (mtmSummary.strategy.total >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.strategy.total).toLocaleString() : '—'}
+            </span></span>
+            <span className="text-gray-500">Pk: <span className="text-blue-400">
+              {mtmSummary ? '₹' + Math.round(mtmSummary.strategy.protection.highestMtm).toLocaleString() : '—'}
+            </span></span>
+            <span className="text-gray-500">Stop: <span className={mtmSummary?.strategy?.protection?.activeStop != null ? 'text-orange-400' : 'text-gray-600'}>
+              {mtmSummary?.strategy?.protection?.activeStop != null ? '₹' + Math.round(mtmSummary.strategy.protection.activeStop).toLocaleString() : '—'}
+            </span></span>
+            <span className={`px-1.5 py-0.5 rounded font-bold text-[9px] ${
+              mtmSummary?.strategy?.protection?.halted ? 'bg-orange-900 text-orange-300' :
+              mtmSummary?.strategy?.protection?.enabled ? 'bg-green-900/50 text-green-400' : 'bg-gray-800 text-gray-500'
+            }`}>
+              {mtmSummary?.strategy?.protection?.halted ? 'HALTED' : mtmSummary?.strategy?.protection?.enabled ? 'ON' : 'OFF'}
+            </span>
+          </div>
+
+          {/* Strategy editable controls */}
+          <div className="px-3 py-2 text-[10px]">
+            <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+              <button
+                onClick={() => setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, enabled: !c.enabled }))}
+                className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                  strategyCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-700 text-gray-500'
+                }`}
+              >
+                {strategyCfg.enabled ? '● ON' : '○ OFF'}
+              </button>
+              <div className="flex gap-1 ml-auto">
+                <button
+                  onClick={() => saveMtmConfig('strategy', strategyCfg)}
+                  disabled={savingScope === 'strategy'}
+                  className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
+                >
+                  {savingScope === 'strategy' ? '…' : 'SAVE'}
+                </button>
+                <button
+                  onClick={() => resetMtm('strategy')}
+                  disabled={resettingScope === 'strategy'}
+                  className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
+                  title="Reset STRATEGY MTM state (clears halt, peak, stop)"
+                >
+                  {resettingScope === 'strategy' ? '…' : 'RESET'}
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-x-2 gap-y-1 items-center">
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Target</span>
+                <input type="number" value={strategyCfg.mtmTarget ?? ''} placeholder="—"
+                  onChange={e => setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-16 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Trigger</span>
+                <input type="number" value={strategyCfg.trailTrigger ?? ''} placeholder="—"
+                  onChange={e => setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-16 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Jump</span>
+                <input type="number" value={strategyCfg.trailJump ?? ''} placeholder="—"
+                  onChange={e => setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-16 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">SL</span>
+                <input type="number" value={strategyCfg.mtmSl}
+                  onChange={e => setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, mtmSl: Number(e.target.value) }))}
+                  className="w-16 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
             </div>
           </div>
         </div>

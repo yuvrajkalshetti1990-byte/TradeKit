@@ -11,6 +11,48 @@ import TradingChart from "@/components/TradingChart";
 import TradingHistory from "@/components/TradingHistory";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 
+interface MtmScopedProtection {
+  enabled: boolean;
+  highestMtm: number;
+  activeStop: number | null;
+  halted: boolean;
+  haltReason: string | null;
+  haltTime: string | null;
+}
+
+interface MtmSummaryData {
+  index: string;
+  date: string;
+  executionMode: string;
+  strategy: {
+    realized: number;
+    floating: number;
+    total: number;
+    activeCount: number;
+    priceReliable: boolean;
+    protection: MtmScopedProtection;
+  };
+  manual: {
+    realized: number;
+    floating: number;
+    total: number;
+    activeCount: number;
+    closedCount: number;
+    storage: string;
+    restartSafe: boolean;
+    priceReliable: boolean;
+    protection: MtmScopedProtection;
+  };
+  account: {
+    realized: number;
+    floating: number;
+    totalMtm: number;
+    priceReliable: boolean;
+    protection: MtmScopedProtection;
+  };
+  warnings: string[];
+}
+
 function formatLastData(isoString: string | null | undefined): string {
   if (!isoString) return 'Waiting...';
   const d = new Date(isoString);
@@ -77,9 +119,19 @@ export default function Home() {
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState('NIFTY');
 
-  // MTM Trailing for all indices
-  const [mtmTarget, setMtmTarget] = useState('');
-  const [mtmSL, setMtmSL] = useState('');
+  // Single MTM summary owner — passed down to AccountSummary and OngoingTradesTable
+  const [mtmSummary, setMtmSummary] = useState<MtmSummaryData | null>(null);
+
+  // ACCOUNT MTM protection config — editable in top bar
+  const [accountTopCfg, setAccountTopCfg] = useState<{
+    enabled: boolean;
+    mtmTarget: number | null;
+    trailTrigger: number | null;
+    trailJump: number | null;
+    mtmSl: number;
+  }>({ enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 });
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [resettingAccount, setResettingAccount] = useState(false);
 
   // Live index prices
   const [niftyPrice, setNiftyPrice] = useState<number | null>(null);
@@ -128,6 +180,59 @@ export default function Home() {
     const interval = setInterval(checkAuthStatus, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  // Single MTM summary fetch — shared by top bar, AccountSummary, OngoingTradesTable
+  const refreshMtmSummary = async () => {
+    try {
+      const res = await fetch('/api/v1/mtm/summary?index=NIFTY');
+      const data = await res.json();
+      if (data.status === 'success') setMtmSummary(data.data);
+    } catch { /* non-fatal */ }
+  };
+
+  useEffect(() => {
+    refreshMtmSummary();
+    const id = setInterval(refreshMtmSummary, 5000);
+    return () => clearInterval(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sync account enabled toggle from shared snapshot
+  useEffect(() => {
+    if (!mtmSummary) return;
+    setAccountTopCfg(c => ({ ...c, enabled: mtmSummary.account.protection.enabled }));
+  }, [mtmSummary]);
+
+  const saveAccountMtm = async () => {
+    setSavingAccount(true);
+    try {
+      await fetch('/api/v1/mtm/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          index: 'NIFTY',
+          scope: 'account',
+          enabled: accountTopCfg.enabled,
+          mtm_target: accountTopCfg.mtmTarget,
+          trail_trigger: accountTopCfg.trailTrigger,
+          trail_jump: accountTopCfg.trailJump,
+          mtm_sl: accountTopCfg.mtmSl,
+        }),
+      });
+      refreshMtmSummary();
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
+  const resetAccountMtm = async () => {
+    setResettingAccount(true);
+    try {
+      await fetch('/api/v1/mtm/reset?index=NIFTY&scope=account', { method: 'POST' });
+      refreshMtmSummary();
+    } finally {
+      setResettingAccount(false);
+    }
+  };
 
   // Fetch live market prices (NIFTY, BANKNIFTY, VIX)
   useEffect(() => {
@@ -582,28 +687,86 @@ export default function Home() {
             ⚡ Square Off All
           </button>
 
-          {/* T.MTM Trailing for all indices */}
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-gray-700 rounded text-sm">
-            <span className="text-gray-300 font-medium">T.MTM:</span>
-            <div className="flex items-center gap-1">
-              <span className="text-green-400 text-xs">Trgt</span>
-              <input
-                type="text"
-                value={mtmTarget}
-                onChange={(e) => setMtmTarget(e.target.value)}
-                placeholder="0"
-                className="w-14 px-2 py-1 bg-gray-800 border border-gray-600 rounded text-white text-xs focus:outline-none focus:border-green-400"
-              />
+          {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined */}
+          <div className="px-3 py-2 bg-gray-700 rounded text-xs min-w-0">
+            {/* Row 1: label + display values + toggle */}
+            <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+              <div className="flex flex-col">
+                <span className="text-gray-300 font-bold text-[9px] tracking-wider">T.MTM (ACCOUNT)</span>
+                <span className="text-gray-500 text-[8px]">Strategy + Manual/QTP</span>
+              </div>
+              <span className={`font-bold tabular-nums ${
+                !mtmSummary ? 'text-gray-500' :
+                mtmSummary.account.protection.halted ? 'text-red-400' :
+                mtmSummary.account.totalMtm >= 0 ? 'text-green-400' : 'text-red-400'
+              }`}>
+                {mtmSummary ? (mtmSummary.account.totalMtm >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.account.totalMtm).toLocaleString('en-IN') : '—'}
+              </span>
+              {mtmSummary && (
+                <>
+                  <span className="text-gray-500 whitespace-nowrap">
+                    Pk <span className="text-blue-400">₹{Math.round(mtmSummary.account.protection.highestMtm).toLocaleString('en-IN')}</span>
+                  </span>
+                  {mtmSummary.account.protection.activeStop != null && (
+                    <span className="text-gray-500 whitespace-nowrap">
+                      Stop <span className="text-orange-400">₹{Math.round(mtmSummary.account.protection.activeStop).toLocaleString('en-IN')}</span>
+                    </span>
+                  )}
+                </>
+              )}
+              <button
+                onClick={() => setAccountTopCfg(c => ({ ...c, enabled: !c.enabled }))}
+                className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                  accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
+                }`}
+              >
+                {accountTopCfg.enabled ? '● ON' : '○ OFF'}
+              </button>
+              {mtmSummary?.account?.protection?.halted && (
+                <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
+              )}
             </div>
-            <div className="flex items-center gap-1">
-              <span className="text-red-400 text-xs">SL</span>
-              <input
-                type="text"
-                value={mtmSL}
-                onChange={(e) => setMtmSL(e.target.value)}
-                placeholder="0"
-                className="w-14 px-2 py-1 bg-gray-800 border border-gray-600 rounded text-white text-xs focus:outline-none focus:border-red-400"
-              />
+            {/* Row 2: editable config inputs + save/reset */}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Target</span>
+                <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
+                  onChange={e => setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Trigger</span>
+                <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
+                  onChange={e => setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">Jump</span>
+                <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
+                  onChange={e => setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) }))}
+                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500">SL</span>
+                <input type="number" value={accountTopCfg.mtmSl}
+                  onChange={e => setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) }))}
+                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+              </div>
+              <button
+                onClick={saveAccountMtm}
+                disabled={savingAccount}
+                className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
+              >
+                {savingAccount ? '…' : 'SAVE'}
+              </button>
+              <button
+                onClick={resetAccountMtm}
+                disabled={resettingAccount}
+                className="px-2 py-0.5 bg-gray-600 hover:bg-gray-500 text-gray-300 rounded text-[9px] disabled:opacity-50"
+                title="Reset ACCOUNT MTM state (clears halt, peak, stop)"
+              >
+                {resettingAccount ? '…' : 'RESET'}
+              </button>
             </div>
           </div>
 
@@ -646,7 +809,10 @@ export default function Home() {
 
                   {/* Account Summary - Right (40%) */}
                   <div className="w-[40%]">
-                    <AccountSummary />
+                    <AccountSummary
+                      mtmSummary={mtmSummary}
+                      refreshMtmSummary={refreshMtmSummary}
+                    />
                   </div>
                 </div>
 
@@ -654,6 +820,8 @@ export default function Home() {
                 <OngoingTradesTable
                   engineRunning={strategyStatus?.engineRunning || false}
                   index={selectedIndex}
+                  mtmManual={mtmSummary?.manual ?? null}
+                  refreshMtmSummary={refreshMtmSummary}
                 />
               </div>
             </>

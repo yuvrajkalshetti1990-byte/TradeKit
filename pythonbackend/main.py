@@ -11,6 +11,7 @@ from app.routes.auth_routes import router as auth_router
 from app.routes.strategy_routes import router as strategy_router
 from app.routes.ai_analysis_routes import router as ai_analysis_router
 from app.routes.manual_trade_routes import router as manual_trade_router
+from app.routes.mtm_routes import router as mtm_router
 
 
 from db.database import init_db
@@ -56,6 +57,7 @@ app.include_router(api_router, prefix="/api/v1")
 app.include_router(strategy_router)
 app.include_router(ai_analysis_router, prefix="/api/v1/ai-analysis", tags=["AI Analysis"])
 app.include_router(manual_trade_router)
+app.include_router(mtm_router)
 
 
 @app.get("/")

@@ -181,6 +181,31 @@ class RiskConfig:
     max_revisions_halt: int = 10      # Halt if > 10 candle revisions in a day
     api_stability_halt: bool = True  # Halt if API error rate > threshold
 
+
+@dataclass
+class ScopedMtmConfig:
+    """Per-scope MTM trailing-stop protection settings (PAPER only)."""
+    enabled: bool = False
+    mtm_target: float | None = None      # optional profit-take trigger (>0 if set)
+    trail_trigger: float | None = None   # peak threshold to activate trailing (must pair with trail_jump)
+    trail_jump: float | None = None      # stop advance per trigger multiple (must pair with trail_trigger)
+    mtm_sl: float = 0.0                  # base stop level (negative=loss-based, 0+=profit-lock)
+
+
+@dataclass
+class MtmConfig:
+    """Scoped MTM protection — account, strategy, and manual/QTP buckets."""
+    account: ScopedMtmConfig = field(default_factory=lambda: ScopedMtmConfig(
+        enabled=False,
+        mtm_target=50000.0,
+        trail_trigger=50000.0,
+        trail_jump=10000.0,
+        mtm_sl=20000.0,
+    ))
+    strategy: ScopedMtmConfig = field(default_factory=ScopedMtmConfig)
+    manual: ScopedMtmConfig = field(default_factory=ScopedMtmConfig)
+
+
 @dataclass
 class StrategyConfig:
     """
@@ -246,6 +271,9 @@ class StrategyConfig:
 
     # Risk Management
     risk: RiskConfig = field(default_factory=RiskConfig)
+
+    # MTM Protection
+    mtm: MtmConfig = field(default_factory=MtmConfig)
 
     # Strategy lag
     strategy_lag: int = 0
@@ -413,7 +441,30 @@ class StrategyConfig:
                 "fixedPoints": self.slippage.fixed_points,
                 "percentage": self.slippage.percentage,
                 "volMultiplier": self.slippage.vol_multiplier,
-            }
+            },
+            "mtm": {
+                "account": {
+                    "enabled": self.mtm.account.enabled,
+                    "mtmTarget": self.mtm.account.mtm_target,
+                    "trailTrigger": self.mtm.account.trail_trigger,
+                    "trailJump": self.mtm.account.trail_jump,
+                    "mtmSl": self.mtm.account.mtm_sl,
+                },
+                "strategy": {
+                    "enabled": self.mtm.strategy.enabled,
+                    "mtmTarget": self.mtm.strategy.mtm_target,
+                    "trailTrigger": self.mtm.strategy.trail_trigger,
+                    "trailJump": self.mtm.strategy.trail_jump,
+                    "mtmSl": self.mtm.strategy.mtm_sl,
+                },
+                "manual": {
+                    "enabled": self.mtm.manual.enabled,
+                    "mtmTarget": self.mtm.manual.mtm_target,
+                    "trailTrigger": self.mtm.manual.trail_trigger,
+                    "trailJump": self.mtm.manual.trail_jump,
+                    "mtmSl": self.mtm.manual.mtm_sl,
+                },
+            },
         }
 
     @classmethod
@@ -636,6 +687,35 @@ class StrategyConfig:
             config.slippage.percentage = float(slippage["percentage"])
         if "volMultiplier" in slippage:
             config.slippage.vol_multiplier = float(slippage["volMultiplier"])
+
+        mtm = data.get("mtm") or {}
+        # Backward compat: old flat format has "enabled" at root with no nested "account"
+        if "enabled" in mtm and "account" not in mtm:
+            config.mtm.account = ScopedMtmConfig(
+                enabled=bool(mtm.get("enabled", False)),
+                mtm_target=float(mtm["mtmTarget"]) if "mtmTarget" in mtm else 50000.0,
+                trail_trigger=float(mtm["trailTrigger"]) if "trailTrigger" in mtm else 50000.0,
+                trail_jump=max(1.0, float(mtm["trailJump"])) if "trailJump" in mtm else 10000.0,
+                mtm_sl=float(mtm["mtmSl"]) if "mtmSl" in mtm else 20000.0,
+            )
+            # strategy and manual remain as defaults (disabled)
+        else:
+            for _scope_name in ("account", "strategy", "manual"):
+                _scope_data = mtm.get(_scope_name) or {}
+                _scope_obj: ScopedMtmConfig = getattr(config.mtm, _scope_name)
+                if "enabled" in _scope_data:
+                    _scope_obj.enabled = bool(_scope_data["enabled"])
+                if "mtmTarget" in _scope_data:
+                    _v = _scope_data["mtmTarget"]
+                    _scope_obj.mtm_target = float(_v) if _v is not None else None
+                if "trailTrigger" in _scope_data:
+                    _v = _scope_data["trailTrigger"]
+                    _scope_obj.trail_trigger = float(_v) if _v is not None else None
+                if "trailJump" in _scope_data:
+                    _v = _scope_data["trailJump"]
+                    _scope_obj.trail_jump = (max(1.0, float(_v)) if _v is not None else None)
+                if "mtmSl" in _scope_data:
+                    _scope_obj.mtm_sl = float(_scope_data["mtmSl"])
 
         return config
 
