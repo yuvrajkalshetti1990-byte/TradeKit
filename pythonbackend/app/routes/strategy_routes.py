@@ -727,6 +727,10 @@ async def get_table_snapshot(index: str = "NIFTY"):
 
     nifty_spot: float | None = None
     nifty_change_pct: float | None = None
+    banknifty_spot: float | None = None
+    banknifty_change_pct: float | None = None
+    vix_price: float | None = None
+    vix_change_pct: float | None = None
     if _market_open:
         try:
             from app.models import fyers_model as _fm
@@ -735,6 +739,14 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 if spot:
                     nifty_spot = spot.get("price")
                     nifty_change_pct = spot.get("changePercent")
+                bn = await asyncio.to_thread(_fm.fetch_market_price, "NSE:NIFTYBANK-INDEX")
+                if bn:
+                    banknifty_spot = bn.get("price")
+                    banknifty_change_pct = bn.get("changePercent")
+                vix = await asyncio.to_thread(_fm.fetch_market_price, "NSE:INDIAVIX-INDEX")
+                if vix:
+                    vix_price = vix.get("price")
+                    vix_change_pct = vix.get("changePercent")
         except Exception:
             pass
         if nifty_spot is not None:
@@ -749,21 +761,25 @@ async def get_table_snapshot(index: str = "NIFTY"):
     return {
         "status": "success",
         "data": {
-            "engineRunning":        runner.state.engine_running,
-            "isWarmingUp":          runner.state.is_warming_up,
-            "isReadyForMarket":     runner.state.is_ready_for_market,
-            "barIndex":             runner.state.bar_index,
-            "currentTime":          last_bar_ts.isoformat() if last_bar_ts else None,
-            "snapshotTs":           _now.isoformat(),
-            "lastBarTs":            last_bar_ts.isoformat() if last_bar_ts else None,
-            "lastDataReceivedAt":   last_recv.isoformat() if last_recv else None,
-            "dataFreshSec":         data_fresh_sec,
-            "shutdownReason":       runner.state.shutdown_reason,
-            "niftySpot":            nifty_spot,
-            "niftyChangePercent":   nifty_change_pct,
-            "marketClosed":         not _market_open,
-            "strikes":              rows,
-            "executionMode":        "PAPER",
+            "engineRunning":          runner.state.engine_running,
+            "isWarmingUp":            runner.state.is_warming_up,
+            "isReadyForMarket":       runner.state.is_ready_for_market,
+            "barIndex":               runner.state.bar_index,
+            "currentTime":            last_bar_ts.isoformat() if last_bar_ts else None,
+            "snapshotTs":             _now.isoformat(),
+            "lastBarTs":              last_bar_ts.isoformat() if last_bar_ts else None,
+            "lastDataReceivedAt":     last_recv.isoformat() if last_recv else None,
+            "dataFreshSec":           data_fresh_sec,
+            "shutdownReason":         runner.state.shutdown_reason,
+            "niftySpot":              nifty_spot,
+            "niftyChangePercent":     nifty_change_pct,
+            "bankNiftySpot":          banknifty_spot,
+            "bankNiftyChangePercent": banknifty_change_pct,
+            "vixPrice":               vix_price,
+            "vixChangePercent":       vix_change_pct,
+            "marketClosed":           not _market_open,
+            "strikes":                rows,
+            "executionMode":          "PAPER",
         },
     }
 

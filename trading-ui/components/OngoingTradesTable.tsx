@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 
 interface MtmManualData {
   realized: number;
@@ -15,6 +15,10 @@ interface MtmManualData {
     activeStop: number | null;
     halted: boolean;
     haltReason: string | null;
+    lastTriggerReason: string | null;
+    lastTriggerTime: string | null;
+    lastSquareoffStatus: string;
+    lastSquareoffError: string | null;
   };
 }
 
@@ -71,6 +75,7 @@ const OngoingTradesTable = ({
   }>({ enabled: false, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 });
   const [savingManual, setSavingManual] = useState(false);
   const [resettingManual, setResettingManual] = useState(false);
+  const dirtyManualRef = useRef(false);
 
   useEffect(() => {
     setMounted(true);
@@ -94,9 +99,10 @@ const OngoingTradesTable = ({
     return () => clearInterval(interval);
   }, [index]);
 
-  // Sync manual enabled toggle from parent-provided mtmManual snapshot
+  // Sync manual enabled toggle from parent-provided mtmManual snapshot — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmManual) return;
+    if (dirtyManualRef.current) return;
     setManualCfg(c => ({ ...c, enabled: mtmManual.protection.enabled }));
   }, [mtmManual]);
 
@@ -116,6 +122,7 @@ const OngoingTradesTable = ({
           mtm_sl: manualCfg.mtmSl,
         }),
       });
+      dirtyManualRef.current = false;
       refreshMtmSummary?.();
     } finally {
       setSavingManual(false);
@@ -204,16 +211,20 @@ const OngoingTradesTable = ({
               <span className="text-[8px] text-gray-600">Manual/QTP only</span>
             </div>
             <span className={`px-1.5 py-0.5 rounded font-bold text-[9px] ${
-              mtmManual?.protection?.halted ? 'bg-red-900 text-red-300' :
               mtmManual?.protection?.enabled ? 'bg-green-900/50 text-green-400' : 'bg-gray-800 text-gray-500'
             }`}>
-              {mtmManual?.protection?.halted ? 'HALTED' : mtmManual?.protection?.enabled ? 'ON' : 'OFF'}
+              {mtmManual?.protection?.enabled ? 'ON' : 'OFF'}
             </span>
           </div>
           {/* Halt / price warnings */}
           {mtmManual?.protection?.halted && (
-            <div className="px-2 py-1 bg-red-900/40 border-b border-red-800 text-red-300 text-[9px] font-bold">
-              HALTED — {mtmManual.protection.haltReason} — Manual entries blocked
+            <div className="px-2 py-1 bg-orange-900/40 border-b border-orange-800 text-orange-300 text-[9px] font-bold">
+              TRIGGERED — {mtmManual.protection.haltReason} — Manual position squared off
+            </div>
+          )}
+          {(['PARTIAL_FAILED', 'FAILED'] as string[]).includes(mtmManual?.protection?.lastSquareoffStatus ?? '') && (
+            <div className="px-2 py-1 bg-yellow-900/30 border-b border-yellow-800/50 text-yellow-300 text-[9px] font-bold">
+              Manual/QTP MTM triggered — square-off partially failed: {mtmManual!.protection.lastSquareoffError}
             </div>
           )}
           {mtmManual && !mtmManual.priceReliable && (
@@ -242,7 +253,7 @@ const OngoingTradesTable = ({
           {/* Editable config controls */}
           <div className="px-2 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
             <button
-              onClick={() => setManualCfg(c => ({ ...c, enabled: !c.enabled }))}
+              onClick={() => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, enabled: !c.enabled })); }}
               className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
                 manualCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-700 text-gray-500'
               }`}
@@ -252,25 +263,25 @@ const OngoingTradesTable = ({
             <div className="flex items-center gap-1">
               <span className="text-gray-500">Target</span>
               <input type="number" value={manualCfg.mtmTarget ?? ''} placeholder="—"
-                onChange={e => setManualCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) }))}
+                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
                 className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
             </div>
             <div className="flex items-center gap-1">
               <span className="text-gray-500">Trigger</span>
               <input type="number" value={manualCfg.trailTrigger ?? ''} placeholder="—"
-                onChange={e => setManualCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) }))}
+                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
                 className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
             </div>
             <div className="flex items-center gap-1">
               <span className="text-gray-500">Jump</span>
               <input type="number" value={manualCfg.trailJump ?? ''} placeholder="—"
-                onChange={e => setManualCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) }))}
+                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
                 className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
             </div>
             <div className="flex items-center gap-1">
               <span className="text-gray-500">SL</span>
               <input type="number" value={manualCfg.mtmSl}
-                onChange={e => setManualCfg(c => ({ ...c, mtmSl: Number(e.target.value) }))}
+                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
                 className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
             </div>
             <button

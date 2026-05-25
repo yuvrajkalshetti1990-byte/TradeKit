@@ -134,19 +134,13 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
     mtm_state = await load_mtm_state(idx.value)
     _scopes = mtm_state.get("scopes", {})
     _acct_halted = _scopes.get("account", {}).get("halted", False)
-    _manual_halted = _scopes.get("manual", {}).get("halted", False)
-    if _acct_halted or _manual_halted:
-        _scope_label = "ACCOUNT" if _acct_halted else "MANUAL"
-        _reason = (
-            _scopes.get("account", {}).get("halt_reason")
-            or _scopes.get("manual", {}).get("halt_reason")
-            or "MTM_HALT"
-        )
+    if _acct_halted:
+        _reason = _scopes.get("account", {}).get("halt_reason") or "MTM_HALT"
         raise HTTPException(
             status_code=400,
-            detail=f"{_scope_label}_MTM_HALTED — manual/QTP entries blocked. "
+            detail=f"ACCOUNT_MTM_HALTED — all entries blocked for the day. "
                    f"Reason: {_reason}. "
-                   f"Reset via POST /api/v1/mtm/reset?scope={_scope_label.lower()}.",
+                   f"Reset via POST /api/v1/mtm/reset?scope=account.",
         )
 
     runner = get_runner(idx)

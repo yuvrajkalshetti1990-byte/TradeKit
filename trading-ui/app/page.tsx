@@ -18,6 +18,10 @@ interface MtmScopedProtection {
   halted: boolean;
   haltReason: string | null;
   haltTime: string | null;
+  lastTriggerReason: string | null;
+  lastTriggerTime: string | null;
+  lastSquareoffStatus: string;
+  lastSquareoffError: string | null;
 }
 
 interface MtmSummaryData {
@@ -132,13 +136,15 @@ export default function Home() {
   }>({ enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 });
   const [savingAccount, setSavingAccount] = useState(false);
   const [resettingAccount, setResettingAccount] = useState(false);
+  const dirtyAccountRef = useRef(false);
 
-  // Live index prices
+  // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md)
   const [niftyPrice, setNiftyPrice] = useState<number | null>(null);
-  const [niftyChange, setNiftyChange] = useState<number | null>(null);
   const [niftyChangePercent, setNiftyChangePercent] = useState<number | null>(null);
   const [bankNiftyPrice, setBankNiftyPrice] = useState<number | null>(null);
+  const [bankNiftyChangePercent, setBankNiftyChangePercent] = useState<number | null>(null);
   const [vixPrice, setVixPrice] = useState<number | null>(null);
+  const [vixChangePercent, setVixChangePercent] = useState<number | null>(null);
   const [connected, setConnected] = useState(false);
 
   // Handle HDFC Sky OAuth callback: ?requestToken=xxx lands on this page
@@ -196,9 +202,10 @@ export default function Home() {
     return () => clearInterval(id);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Sync account enabled toggle from shared snapshot
+  // Sync account enabled toggle from shared snapshot — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmSummary) return;
+    if (dirtyAccountRef.current) return;
     setAccountTopCfg(c => ({ ...c, enabled: mtmSummary.account.protection.enabled }));
   }, [mtmSummary]);
 
@@ -218,6 +225,7 @@ export default function Home() {
           mtm_sl: accountTopCfg.mtmSl,
         }),
       });
+      dirtyAccountRef.current = false;
       refreshMtmSummary();
     } finally {
       setSavingAccount(false);
@@ -234,39 +242,29 @@ export default function Home() {
     }
   };
 
-  // Fetch live market prices (NIFTY, BANKNIFTY, VIX)
+  // Fetch index prices from table-snapshot — the single source of truth per CLAUDE.md.
+  // NIFTY, BANKNIFTY, and VIX are all fetched by the backend and returned in the snapshot.
   useEffect(() => {
-    const fetchMarketData = async () => {
+    const fetchNiftySpot = async () => {
       try {
-        // NIFTY
-        const niftyRes = await fetch('/api/market/nifty-price');
-        const niftyResult = await niftyRes.json();
-        if (niftyResult.status === 'success' && niftyResult.data?.price) {
-          setNiftyPrice(niftyResult.data.price);
-          setNiftyChange(niftyResult.data.change ?? null);
-          setNiftyChangePercent(niftyResult.data.changePercent ?? null);
+        const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
+        const snap = await res.json();
+        if (snap.status === 'success') {
+          if (snap.data?.niftySpot != null) {
+            setNiftyPrice(snap.data.niftySpot);
+            setNiftyChangePercent(snap.data.niftyChangePercent ?? null);
+          }
+          setBankNiftyPrice(snap.data?.bankNiftySpot ?? null);
+          setBankNiftyChangePercent(snap.data?.bankNiftyChangePercent ?? null);
+          setVixPrice(snap.data?.vixPrice ?? null);
+          setVixChangePercent(snap.data?.vixChangePercent ?? null);
         }
-
-        // BANKNIFTY
-        const bnRes = await fetch('/api/market/banknifty-price');
-        const bnResult = await bnRes.json();
-        if (bnResult.status === 'success' && bnResult.data?.price) {
-          setBankNiftyPrice(bnResult.data.price);
-        }
-
-        // VIX
-        const vixRes = await fetch('/api/market/vix-price');
-        const vixResult = await vixRes.json();
-        if (vixResult.status === 'success' && vixResult.data?.price) {
-          setVixPrice(vixResult.data.price);
-        }
-
       } catch (error) {
-        console.error('Error fetching market data:', error);
+        console.error('Error fetching index prices:', error);
       }
     };
-    fetchMarketData();
-    const interval = setInterval(fetchMarketData, 5000);
+    fetchNiftySpot();
+    const interval = setInterval(fetchNiftySpot, 5000);
     return () => clearInterval(interval);
   }, []);
 
@@ -549,7 +547,7 @@ export default function Home() {
               </div>
             </div>
             <div className="hidden lg:flex items-center gap-4 text-xs">
-              <span className="text-white">Live NIFTY (SGX):{' '}
+              <span className="text-white">NIFTY:{' '}
                 {niftyPrice ? (
                   <span className={niftyChangePercent !== null && niftyChangePercent >= 0 ? 'text-green-400' : 'text-red-400'}>
                     {niftyPrice.toLocaleString('en-IN')} ({niftyChangePercent !== null && niftyChangePercent >= 0 ? '+' : ''}{niftyChangePercent ?? 0}%)
@@ -715,7 +713,7 @@ export default function Home() {
                 </>
               )}
               <button
-                onClick={() => setAccountTopCfg(c => ({ ...c, enabled: !c.enabled }))}
+                onClick={() => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, enabled: !c.enabled })); }}
                 className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
                   accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
                 }`}
@@ -731,25 +729,25 @@ export default function Home() {
               <div className="flex items-center gap-1">
                 <span className="text-gray-500">Target</span>
                 <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
-                  onChange={e => setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) }))}
+                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
                   className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
               </div>
               <div className="flex items-center gap-1">
                 <span className="text-gray-500">Trigger</span>
                 <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
-                  onChange={e => setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) }))}
+                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
                   className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
               </div>
               <div className="flex items-center gap-1">
                 <span className="text-gray-500">Jump</span>
                 <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
-                  onChange={e => setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) }))}
+                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
                   className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
               </div>
               <div className="flex items-center gap-1">
                 <span className="text-gray-500">SL</span>
                 <input type="number" value={accountTopCfg.mtmSl}
-                  onChange={e => setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) }))}
+                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
                   className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
               </div>
               <button

@@ -122,6 +122,10 @@ def _scope_protection_dict(scope_state: dict, scope_cfg) -> dict[str, Any]:
         "halted": scope_state.get("halted", False),
         "haltReason": scope_state.get("halt_reason"),
         "haltTime": scope_state.get("halt_time"),
+        "lastTriggerReason": scope_state.get("last_trigger_reason"),
+        "lastTriggerTime": scope_state.get("last_trigger_time"),
+        "lastSquareoffStatus": scope_state.get("last_squareoff_status", "NONE"),
+        "lastSquareoffError": scope_state.get("last_squareoff_error"),
     }
 
 
@@ -193,6 +197,12 @@ async def get_mtm_summary(index: str = "NIFTY") -> dict[str, Any]:
         warnings.append(f"STRATEGY_MTM_HALTED:{strat_state.get('halt_reason', '')}")
     if man_state.get("halted"):
         warnings.append(f"MANUAL_MTM_HALTED:{man_state.get('halt_reason', '')}")
+    _sq_strat = strat_state.get("last_squareoff_status", "NONE")
+    _sq_manual = man_state.get("last_squareoff_status", "NONE")
+    if _sq_strat in ("PARTIAL_FAILED", "FAILED"):
+        warnings.append(f"STRATEGY_MTM_SQUAREOFF_{_sq_strat}:{strat_state.get('last_squareoff_error', '')}")
+    if _sq_manual in ("PARTIAL_FAILED", "FAILED"):
+        warnings.append(f"MANUAL_MTM_SQUAREOFF_{_sq_manual}:{man_state.get('last_squareoff_error', '')}")
 
     return {
         "status": "success",

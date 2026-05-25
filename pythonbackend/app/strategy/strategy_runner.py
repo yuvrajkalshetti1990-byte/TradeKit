@@ -516,7 +516,7 @@ class StrategyRunner:
                     # consistent prior-session day_open (avoids mixed-state entries).
                     _session_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
                     _today = now.date()
-                    if (target_time < _session_open <= now
+                    if (target_time <= _session_open <= now
                             and getattr(self, "_session_anchor_date", None) != _today):
                         await self._acquire_session_open_anchor(now)
                         self._session_anchor_date = _today
@@ -704,7 +704,7 @@ class StrategyRunner:
             # --- 2. Short Entry ---
             # DIV-013: Do NOT enter short on the same bar we just exited short.
             # Matches Pine Script's barstate.isconfirmed single-pass semantics.
-            if not exited_short and not strike.has_short and not strike.has_long and not (self._mtm_halted.get("account") or self._mtm_halted.get("strategy")):
+            if not exited_short and not strike.has_short and not strike.has_long and not self._mtm_halted.get("account"):
                 scope_ok = self.config.short.scope.is_in_scope(label.value) if self.config.short.restrict_scope else True
                 allowed, reason = can_enter_short(
                     sell_cond=signal.sell,
@@ -793,7 +793,7 @@ class StrategyRunner:
 
             # --- 4. Long Entry ---
             # DIV-013: Do NOT enter long on the same bar we just exited long.
-            if not exited_long and not strike.has_long and strike.lSig == 0 and not (self._mtm_halted.get("account") or self._mtm_halted.get("strategy")):
+            if not exited_long and not strike.has_long and strike.lSig == 0 and not self._mtm_halted.get("account"):
                 scope_ok = self.config.long.scope.is_in_scope(label.value) if self.config.long.restrict_scope else True
                 allowed, reason = can_enter_long(
                     close=strike.close,
@@ -1390,7 +1390,7 @@ class StrategyRunner:
                 continue  # don't also check entry this tick after exit evaluation
 
             # --- Tick Forced Entry (ignore_logic exact-time path) ---
-            if strike.is_flat and not strike.forced_entry_used and session_active and is_trading_session(now) and not (self._mtm_halted.get("account") or self._mtm_halted.get("strategy")):
+            if strike.is_flat and not strike.forced_entry_used and session_active and is_trading_session(now) and not self._mtm_halted.get("account"):
                 # Session integrity guard: require both CE and PE to have received a tick
                 # from the current trading session before allowing any forced entry.
                 # Blocks entries that would use a WS subscription snapshot (yesterday's LTP)
@@ -1947,7 +1947,34 @@ class StrategyRunner:
                     if not new_candle:
                         available = [c["date"] for c in strike_data.straddle_candles[-3:]] if strike_data.straddle_candles else []
                         logger.warning(f"CANDLE_MISS [{label.value}] target={target_iso} | last_3_available={available}")
+                        if "09:15:00" in target_iso:
+                            # Clear stale backfill day_open so UI shows unreliable rather than prior-session open.
+                            # Tier 2 recovery (below) will set it once Fyers finalises the 09:15 bar.
+                            strike.day_open = None
+                            strike.ce_day_open = None
+                            strike.pe_day_open = None
+                            logger.warning(f"ANCHOR_RESET [09:15 MISS] [{label.value}]: stale backfill day_open cleared")
                         continue
+
+                    # Tier 2 anchor recovery: fires on bars AFTER the 09:15 miss (day_open is None).
+                    # Scans the full Fyers response for a 09:15 candle — it appears once Fyers
+                    # finalises the bar, typically within the next candle fetch (09:21:03+).
+                    # No-op once day_open is set; no-op on replay path (else block only).
+                    if strike.day_open is None:
+                        _t2_anchor = next(
+                            (c for c in strike_data.straddle_candles if "09:15:00" in c.get("date", "")),
+                            None,
+                        )
+                        if _t2_anchor:
+                            strike.day_open = _t2_anchor["open"]
+                            strike.ce_day_open = _t2_anchor.get("ce_open", _t2_anchor["open"])
+                            strike.pe_day_open = _t2_anchor.get("pe_open", _t2_anchor["open"])
+                            logger.info(
+                                f"ANCHOR_ACQUIRED [TIER 2 RECOVERY] [{label.value}]: "
+                                f"day_open={strike.day_open:.2f} "
+                                f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
+                                f"locked from 09:15 candle in {target_iso} response"
+                            )
 
                 # --- CANDLE FINALIZATION POLICY (Drift Detection) ---
                 key = (label, target_iso)
@@ -2917,8 +2944,12 @@ class StrategyRunner:
                     return False
         return True
 
-    async def _mtm_squareoff_scope(self, scope: str, reason: str) -> None:
-        """Square off active PAPER trades for the given scope. Partial failures logged."""
+    async def _mtm_squareoff_scope(self, scope: str, reason: str) -> dict[str, Any]:
+        """Square off active PAPER trades for the given scope.
+
+        Returns dict: strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial.
+        Callers own all scope state mutations (halt_reason, last_squareoff_status, etc.).
+        """
         from db.manual_models import list_manual_trades as _list_from_db, close_matching_manual_trades
 
         now = datetime.now(MARKET_TZ)
@@ -2971,14 +3002,19 @@ class StrategyRunner:
                 )
                 manual_closed += len(closed)
 
+        is_partial = strategy_failed > 0 or manual_skipped > 0
         logger.warning(
             "MTM_HALT_SQUAREOFF | index=%s | scope=%s | reason=%s | strategy_closed=%d | strategy_failed=%d"
-            " | manual_closed=%d | manual_skipped=%d",
-            self.index_name, scope, reason, strategy_closed, strategy_failed, manual_closed, manual_skipped,
+            " | manual_closed=%d | manual_skipped=%d | partial=%s",
+            self.index_name, scope, reason, strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial,
         )
-        if strategy_failed > 0 or manual_skipped > 0:
-            partial_reason = f"MTM_PARTIAL_SQUAREOFF_{reason}"
-            self._mtm_state["scopes"][scope]["halt_reason"] = partial_reason
+        return {
+            "strategy_closed": strategy_closed,
+            "strategy_failed": strategy_failed,
+            "manual_closed": manual_closed,
+            "manual_skipped": manual_skipped,
+            "is_partial": is_partial,
+        }
 
     async def _evaluate_mtm(self) -> None:
         """Backend-owned MTM protection — called every tick after P&L update.
@@ -3014,6 +3050,22 @@ class StrategyRunner:
 
             scope_mtm = scope_mtm_values[scope_name]
             scope_state = state["scopes"][scope_name]
+
+            # Strategy/manual: skip evaluation when no active positions.
+            # Protection applies to active exposure only; prevents re-trigger after reset.
+            # Account scope evaluates regardless (day kill switch based on cumulative MTM).
+            if scope_name != "account":
+                if scope_name == "strategy":
+                    _has_active = any(
+                        getattr(t, "is_active", False)
+                        and (t.origin_type.value if hasattr(t.origin_type, "value") else str(t.origin_type)) == "SIGNAL"
+                        for t in self.state.active_trades
+                    )
+                else:  # manual
+                    _has_active = bool(self._mtm_manual_active_cache)
+                if not _has_active:
+                    continue
+
             price_reliable = self._check_price_reliable(scope_name)
 
             # Highest MTM — only increases
@@ -3024,16 +3076,43 @@ class StrategyRunner:
             # Target check (hard profit-take)
             if scope_cfg.mtm_target is not None and scope_mtm >= scope_cfg.mtm_target:
                 if not scope_state.get("halted"):
-                    scope_state["halted"] = True
-                    scope_state["halt_reason"] = f"MTM_TARGET_HIT_{scope_name.upper()}"
-                    scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
-                    state_changed = True
-                    self._mtm_halted[scope_name] = True
                     logger.warning(
                         "MTM_TARGET_HIT | scope=%s | index=%s | mtm=%.2f | target=%.2f",
                         scope_name, self.index_name, scope_mtm, scope_cfg.mtm_target,
                     )
-                    await self._mtm_squareoff_scope(scope_name, f"TARGET_{scope_name.upper()}")
+                    scope_state["halt_reason"] = f"MTM_TARGET_HIT_{scope_name.upper()}"
+                    scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
+                    state_changed = True
+                    _sq = await self._mtm_squareoff_scope(scope_name, f"TARGET_{scope_name.upper()}")
+                    if scope_name == "account":
+                        # Account: day kill switch — block all future entries until reset
+                        scope_state["halted"] = True
+                        self._mtm_halted[scope_name] = True
+                        if _sq["is_partial"]:
+                            scope_state["halt_reason"] = f"MTM_PARTIAL_SQUAREOFF_TARGET_{scope_name.upper()}"
+                    else:
+                        # Strategy/manual: position protection only — squareoff then reset,
+                        # does NOT block future entries for this scope
+                        scope_state["halted"] = False
+                        scope_state["highest_mtm"] = 0.0
+                        scope_state["active_stop"] = None
+                        scope_state["last_trigger_reason"] = f"MTM_TARGET_HIT_{scope_name.upper()}"
+                        scope_state["last_trigger_time"] = scope_state["halt_time"]
+                        if _sq["is_partial"]:
+                            _sq_err = (
+                                f"strategy_failed={_sq['strategy_failed']}"
+                                if scope_name == "strategy"
+                                else f"manual_skipped={_sq['manual_skipped']}"
+                            )
+                            scope_state["last_squareoff_status"] = "PARTIAL_FAILED"
+                            scope_state["last_squareoff_error"] = _sq_err
+                            logger.error(
+                                "MTM_SQUAREOFF_PARTIAL | scope=%s | index=%s | %s",
+                                scope_name, self.index_name, _sq_err,
+                            )
+                        else:
+                            scope_state["last_squareoff_status"] = "SUCCESS"
+                            scope_state["last_squareoff_error"] = None
                 continue
 
             # Trailing stop
@@ -3049,27 +3128,57 @@ class StrategyRunner:
                     state_changed = True
 
                 if not price_reliable:
-                    if not scope_state.get("halted"):
-                        scope_state["halted"] = True
-                        scope_state["halt_reason"] = f"MTM_UNRELIABLE_ACTIVE_PRICE_{scope_name.upper()}"
-                        scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
-                        state_changed = True
-                        self._mtm_halted[scope_name] = True
-                        logger.warning(
-                            "MTM_UNRELIABLE_PRICE_BLOCK | scope=%s | index=%s | mtm=%.2f | entries blocked",
-                            scope_name, self.index_name, scope_mtm,
-                        )
+                    if scope_name == "account":
+                        # Account: unreliable price with active trailing stop — block entries
+                        if not scope_state.get("halted"):
+                            scope_state["halted"] = True
+                            scope_state["halt_reason"] = f"MTM_UNRELIABLE_ACTIVE_PRICE_{scope_name.upper()}"
+                            scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
+                            state_changed = True
+                            self._mtm_halted[scope_name] = True
+                            logger.warning(
+                                "MTM_UNRELIABLE_PRICE_BLOCK | scope=%s | index=%s | mtm=%.2f | entries blocked",
+                                scope_name, self.index_name, scope_mtm,
+                            )
+                    # Strategy/manual: unreliable price — skip trail evaluation this tick, retry next tick
                 elif scope_mtm <= active_stop:
-                    scope_state["halted"] = True
-                    scope_state["halt_reason"] = f"MTM_STOP_HIT_{scope_name.upper()}"
-                    scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
-                    state_changed = True
-                    self._mtm_halted[scope_name] = True
                     logger.warning(
                         "MTM_HALT | scope=%s | index=%s | mtm=%.2f | stop=%.2f | peak=%.2f",
                         scope_name, self.index_name, scope_mtm, active_stop, scope_state["highest_mtm"],
                     )
-                    await self._mtm_squareoff_scope(scope_name, f"TRAIL_STOP_{scope_name.upper()}")
+                    scope_state["halt_reason"] = f"MTM_STOP_HIT_{scope_name.upper()}"
+                    scope_state["halt_time"] = datetime.now(MARKET_TZ).isoformat()
+                    state_changed = True
+                    _sq = await self._mtm_squareoff_scope(scope_name, f"TRAIL_STOP_{scope_name.upper()}")
+                    if scope_name == "account":
+                        # Account: day kill switch — block all future entries until reset
+                        scope_state["halted"] = True
+                        self._mtm_halted[scope_name] = True
+                        if _sq["is_partial"]:
+                            scope_state["halt_reason"] = f"MTM_PARTIAL_SQUAREOFF_TRAIL_STOP_{scope_name.upper()}"
+                    else:
+                        # Strategy/manual: position protection only — squareoff then reset,
+                        # does NOT block future entries for this scope
+                        scope_state["halted"] = False
+                        scope_state["highest_mtm"] = 0.0
+                        scope_state["active_stop"] = None
+                        scope_state["last_trigger_reason"] = f"MTM_STOP_HIT_{scope_name.upper()}"
+                        scope_state["last_trigger_time"] = scope_state["halt_time"]
+                        if _sq["is_partial"]:
+                            _sq_err = (
+                                f"strategy_failed={_sq['strategy_failed']}"
+                                if scope_name == "strategy"
+                                else f"manual_skipped={_sq['manual_skipped']}"
+                            )
+                            scope_state["last_squareoff_status"] = "PARTIAL_FAILED"
+                            scope_state["last_squareoff_error"] = _sq_err
+                            logger.error(
+                                "MTM_SQUAREOFF_PARTIAL | scope=%s | index=%s | %s",
+                                scope_name, self.index_name, _sq_err,
+                            )
+                        else:
+                            scope_state["last_squareoff_status"] = "SUCCESS"
+                            scope_state["last_squareoff_error"] = None
 
         if state_changed:
             state["session_date"] = datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
