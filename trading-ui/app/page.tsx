@@ -24,6 +24,14 @@ interface MtmScopedProtection {
   lastSquareoffError: string | null;
 }
 
+interface MtmSavedConfig {
+  enabled: boolean;
+  mtmTarget: number | null;
+  trailTrigger: number | null;
+  trailJump: number | null;
+  mtmSl: number | null;
+}
+
 interface MtmSummaryData {
   index: string;
   date: string;
@@ -35,6 +43,7 @@ interface MtmSummaryData {
     activeCount: number;
     priceReliable: boolean;
     protection: MtmScopedProtection;
+    savedConfig: MtmSavedConfig;
   };
   manual: {
     realized: number;
@@ -46,6 +55,7 @@ interface MtmSummaryData {
     restartSafe: boolean;
     priceReliable: boolean;
     protection: MtmScopedProtection;
+    savedConfig: MtmSavedConfig;
   };
   account: {
     realized: number;
@@ -53,6 +63,7 @@ interface MtmSummaryData {
     totalMtm: number;
     priceReliable: boolean;
     protection: MtmScopedProtection;
+    savedConfig: MtmSavedConfig;
   };
   warnings: string[];
 }
@@ -78,29 +89,31 @@ export default function Home() {
   const [timeframe, setTimeframe] = useState('3');
 
   // Strike prices per index (10 strikes each, in S1-S5 groups)
-  const strikesByIndex: Record<string, { group: string; strikes: string[] }[]> = {
-    NIFTY: [
-      { group: 'S1', strikes: ['25600', '25650'] },
-      { group: 'S2', strikes: ['25700', '25750'] },
-      { group: 'S3', strikes: ['25800', '25850'] },
-      { group: 'S4', strikes: ['25900', '25950'] },
-      { group: 'S5', strikes: ['26000', '26050'] },
-    ],
-    BANKNIFTY: [
-      { group: 'S1', strikes: ['53000', '53100'] },
-      { group: 'S2', strikes: ['53200', '53300'] },
-      { group: 'S3', strikes: ['53400', '53500'] },
-      { group: 'S4', strikes: ['53600', '53700'] },
-      { group: 'S5', strikes: ['53800', '53900'] },
-    ],
-    FINNIFTY: [
-      { group: 'S1', strikes: ['24800', '24850'] },
-      { group: 'S2', strikes: ['24900', '24950'] },
-      { group: 'S3', strikes: ['25000', '25050'] },
-      { group: 'S4', strikes: ['25100', '25150'] },
-      { group: 'S5', strikes: ['25200', '25250'] },
-    ],
+  // QTP strike groups populated from saved Settings config per index — not hardcoded.
+  const [qtpConfigStrikes, setQtpConfigStrikes] = useState<Record<string, { group: string; strikes: string[] }[]>>({});
+
+  const fetchQtpConfigStrikes = async (idx: string) => {
+    try {
+      const res = await fetch(`/api/v1/strategy/config?index=${idx}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const strikes: { label: string; enabled: boolean; price: number }[] = data?.data?.strikes ?? [];
+      const groups = strikes
+        .filter((s) => s.price > 0)
+        .map((s) => ({
+          group: s.label,
+          strikes: [String(s.price), String(s.price)],
+        }));
+      setQtpConfigStrikes((prev) => ({ ...prev, [idx]: groups }));
+    } catch {
+      // keep existing cache on error
+    }
   };
+
+  useEffect(() => {
+    if (!showQTPPopup) return;
+    fetchQtpConfigStrikes(qtpIndex);
+  }, [showQTPPopup, qtpIndex]);
 
   const [qtpSelectedStrikes, setQtpSelectedStrikes] = useState<Record<string, boolean>>({});
   const [qtpQty, setQtpQty] = useState('1');
@@ -112,6 +125,7 @@ export default function Home() {
   const [qtpPosition, setQtpPosition] = useState({ x: 0, y: 0 });
   const [qtpDragging, setQtpDragging] = useState(false);
   const [qtpDragOffset, setQtpDragOffset] = useState({ x: 0, y: 0 });
+  const [qtpPinned, setQtpPinned] = useState(false);
   const qtpRef = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
 
@@ -122,6 +136,9 @@ export default function Home() {
   const containerRef = useRef<HTMLDivElement>(null);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState('NIFTY');
+  // Ref so refreshMtmSummary always uses the current index without recreating the interval
+  const selectedIndexRef = useRef('NIFTY');
+  useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
 
   // Single MTM summary owner — passed down to AccountSummary and OngoingTradesTable
   const [mtmSummary, setMtmSummary] = useState<MtmSummaryData | null>(null);
@@ -136,6 +153,7 @@ export default function Home() {
   }>({ enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 });
   const [savingAccount, setSavingAccount] = useState(false);
   const [resettingAccount, setResettingAccount] = useState(false);
+  const [saveAccountError, setSaveAccountError] = useState<string | null>(null);
   const dirtyAccountRef = useRef(false);
 
   // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md)
@@ -190,7 +208,7 @@ export default function Home() {
   // Single MTM summary fetch — shared by top bar, AccountSummary, OngoingTradesTable
   const refreshMtmSummary = async () => {
     try {
-      const res = await fetch('/api/v1/mtm/summary?index=NIFTY');
+      const res = await fetch(`/api/v1/mtm/summary?index=${selectedIndexRef.current}`);
       const data = await res.json();
       if (data.status === 'success') setMtmSummary(data.data);
     } catch { /* non-fatal */ }
@@ -202,21 +220,29 @@ export default function Home() {
     return () => clearInterval(id);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Sync account enabled toggle from shared snapshot — skip if user has unsaved changes
+  // Hydrate all account MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmSummary) return;
     if (dirtyAccountRef.current) return;
-    setAccountTopCfg(c => ({ ...c, enabled: mtmSummary.account.protection.enabled }));
+    const sc = mtmSummary.account.savedConfig;
+    setAccountTopCfg({
+      enabled: sc?.enabled ?? mtmSummary.account.protection.enabled,
+      mtmTarget: sc?.mtmTarget ?? null,
+      trailTrigger: sc?.trailTrigger ?? null,
+      trailJump: sc?.trailJump ?? null,
+      mtmSl: sc?.mtmSl ?? 0,
+    });
   }, [mtmSummary]);
 
   const saveAccountMtm = async () => {
     setSavingAccount(true);
+    setSaveAccountError(null);
     try {
-      await fetch('/api/v1/mtm/config', {
+      const res = await fetch('/api/v1/mtm/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          index: 'NIFTY',
+          index: selectedIndexRef.current,
           scope: 'account',
           enabled: accountTopCfg.enabled,
           mtm_target: accountTopCfg.mtmTarget,
@@ -225,8 +251,16 @@ export default function Home() {
           mtm_sl: accountTopCfg.mtmSl,
         }),
       });
+      let data: Record<string, unknown> | null = null;
+      try { data = await res.json(); } catch { /* non-JSON */ }
+      if (!res.ok) {
+        setSaveAccountError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
+        return;
+      }
       dirtyAccountRef.current = false;
       refreshMtmSummary();
+    } catch {
+      setSaveAccountError('Network error — backend unreachable');
     } finally {
       setSavingAccount(false);
     }
@@ -235,8 +269,13 @@ export default function Home() {
   const resetAccountMtm = async () => {
     setResettingAccount(true);
     try {
-      await fetch('/api/v1/mtm/reset?index=NIFTY&scope=account', { method: 'POST' });
-      refreshMtmSummary();
+      const res = await fetch(`/api/v1/mtm/reset?index=${selectedIndexRef.current}&scope=account`, { method: 'POST' });
+      if (res.ok) {
+        dirtyAccountRef.current = false;
+        setSaveAccountError(null);
+        setAccountTopCfg(c => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
+        refreshMtmSummary();
+      }
     } finally {
       setResettingAccount(false);
     }
@@ -249,11 +288,15 @@ export default function Home() {
       try {
         const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
         const snap = await res.json();
+        // NIFTY: read from any status (engine_down and last_session also carry persisted niftySpot).
+        // Mirrors Navbar.tsx behavior so both header locations stay consistent.
+        if (snap.data?.niftySpot != null) {
+          setNiftyPrice(snap.data.niftySpot);
+          setNiftyChangePercent(snap.data.niftyChangePercent ?? null);
+        }
+        // BN/VIX: only present on success (engine running + market open). No DB fallback exists.
+        // Correct to show '--' when engine is stopped or market is closed.
         if (snap.status === 'success') {
-          if (snap.data?.niftySpot != null) {
-            setNiftyPrice(snap.data.niftySpot);
-            setNiftyChangePercent(snap.data.niftyChangePercent ?? null);
-          }
           setBankNiftyPrice(snap.data?.bankNiftySpot ?? null);
           setBankNiftyChangePercent(snap.data?.bankNiftyChangePercent ?? null);
           setVixPrice(snap.data?.vixPrice ?? null);
@@ -407,7 +450,7 @@ export default function Home() {
   const [qtpResult, setQtpResult] = useState<string | null>(null);
 
   const _qtpSelectedGroups = () => {
-    const groups = strikesByIndex[qtpIndex] ?? [];
+    const groups = qtpConfigStrikes[qtpIndex] ?? [];
     const selected = new Set<string>();
     for (const group of groups) {
       if (group.strikes.some(s => qtpSelectedStrikes[s])) selected.add(group.group);
@@ -660,15 +703,18 @@ export default function Home() {
         {/* Auto Action Buttons - Desktop (below header) */}
         <div className="hidden lg:flex flex-wrap gap-2 mb-2 items-center">
           {/* Index Selector */}
-          <div className="flex gap-1 bg-gray-800 rounded-lg p-1">
+          <div className="seg-dark">
             {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
               <button
                 key={index}
                 onClick={() => setSelectedIndex(index)}
                 className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
-                    ? 'bg-blue-600 text-white'
-                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
+                    ? 'text-white'
+                    : ''
                   }`}
+                style={selectedIndex === index
+                  ? { background: 'var(--accent)' }
+                  : { color: 'var(--text-mid)' }}
               >
                 {index}
               </button>
@@ -680,13 +726,13 @@ export default function Home() {
           <button
             disabled
             title="Paper square-off backend ownership pending. No broker orders are placed."
-            className="px-4 py-2 bg-orange-600/40 text-orange-300/60 rounded text-sm flex items-center gap-2 cursor-not-allowed opacity-50"
+            className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center gap-2"
           >
             ⚡ Square Off All
           </button>
 
           {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined */}
-          <div className="px-3 py-2 bg-gray-700 rounded text-xs min-w-0">
+          <div className="tmtm-pill min-w-0">
             {/* Row 1: label + display values + toggle */}
             <div className="flex items-center gap-2 mb-1.5 flex-wrap">
               <div className="flex flex-col">
@@ -724,6 +770,16 @@ export default function Home() {
                 <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
               )}
             </div>
+            {/* Row 1.5: saved protection config */}
+            {mtmSummary?.account?.savedConfig && (
+              <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
+                <span className="text-gray-600">Saved:</span>
+                <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
+                <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.account.savedConfig.trailTrigger != null ? '₹' + mtmSummary.account.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
+                <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.account.savedConfig.trailJump != null ? '₹' + mtmSummary.account.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
+                <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
+              </div>
+            )}
             {/* Row 2: editable config inputs + save/reset */}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <div className="flex items-center gap-1">
@@ -753,18 +809,21 @@ export default function Home() {
               <button
                 onClick={saveAccountMtm}
                 disabled={savingAccount}
-                className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
+                className="btn-save disabled:opacity-50"
               >
                 {savingAccount ? '…' : 'SAVE'}
               </button>
               <button
                 onClick={resetAccountMtm}
                 disabled={resettingAccount}
-                className="px-2 py-0.5 bg-gray-600 hover:bg-gray-500 text-gray-300 rounded text-[9px] disabled:opacity-50"
+                className="btn-reset disabled:opacity-50"
                 title="Reset ACCOUNT MTM state (clears halt, peak, stop)"
               >
                 {resettingAccount ? '…' : 'RESET'}
               </button>
+              {saveAccountError && (
+                <span className="text-[9px] text-red-400">{saveAccountError}</span>
+              )}
             </div>
           </div>
 
@@ -775,7 +834,7 @@ export default function Home() {
               setShowQTPPopup(true);
             }}
             title="Future PAPER manual entry panel. LIVE orders are not supported yet."
-            className="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded text-sm transition-colors flex items-center gap-2"
+            className="qtp-cta flex items-center gap-2"
           >
             🎯 QTP
           </button>
@@ -783,9 +842,37 @@ export default function Home() {
           <button
             disabled
             title="Future action: requests fresh backend market-data snapshot. Does not restart engine or change trades."
-            className="px-4 py-2 bg-gray-600/40 text-gray-400/60 rounded text-sm flex items-center gap-2 cursor-not-allowed opacity-50"
+            className="ghostbtn cursor-not-allowed opacity-50 flex items-center gap-2"
           >
             🔄 Refresh Market Data
+          </button>
+        </div>
+
+        {/* Mobile / Tablet Action Bar — index selector + QTP only */}
+        <div className="flex lg:hidden flex-wrap gap-2 mb-3 items-center">
+          <div className="seg-dark">
+            {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
+              <button
+                key={index}
+                onClick={() => setSelectedIndex(index)}
+                className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
+                style={selectedIndex === index
+                  ? { background: 'var(--accent)', color: '#fff' }
+                  : { color: 'var(--text-mid)' }}
+              >
+                {index}
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={() => {
+              setQtpPosition({ x: Math.max(8, window.innerWidth / 2 - 350), y: 80 });
+              setShowQTPPopup(true);
+            }}
+            title="Quick Trade Panel — PAPER mode only"
+            className="qtp-cta flex items-center gap-2"
+          >
+            🎯 QTP
           </button>
         </div>
 
@@ -808,13 +895,14 @@ export default function Home() {
                   {/* Account Summary - Right (40%) */}
                   <div className="w-[40%]">
                     <AccountSummary
+                      index={selectedIndex}
                       mtmSummary={mtmSummary}
                       refreshMtmSummary={refreshMtmSummary}
                     />
                   </div>
                 </div>
 
-                {/* Ongoing Trades Table */}
+                {/* Full-width below grid: Manual PAPER Trades */}
                 <OngoingTradesTable
                   engineRunning={strategyStatus?.engineRunning || false}
                   index={selectedIndex}
@@ -850,93 +938,131 @@ export default function Home() {
         {showQTPPopup && (
           <div
             ref={qtpRef}
-            className="fixed bg-gray-800 border border-gray-600 rounded-lg w-full max-w-3xl max-h-[90vh] overflow-y-auto z-50 shadow-2xl"
+            className="fixed w-full max-w-3xl max-h-[90vh] overflow-y-auto shadow-2xl rounded-xl"
             style={{
               left: qtpPosition.x,
               top: qtpPosition.y,
-              cursor: qtpDragging ? 'grabbing' : 'default'
+              cursor: qtpDragging ? 'grabbing' : 'default',
+              background: 'var(--bg-1)',
+              border: '1px solid var(--line)',
+              zIndex: qtpPinned ? 200 : 50,
             }}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Draggable Header */}
             <div
-              className="flex justify-between items-center p-4 border-b border-gray-600 cursor-grab active:cursor-grabbing bg-gray-700 rounded-t-lg"
+              className="flex justify-between items-center px-4 py-3 cursor-grab active:cursor-grabbing rounded-t-xl"
+              style={{ background: 'var(--bg-2)', borderBottom: '1px solid var(--line)' }}
               onMouseDown={handleQtpMouseDown}
             >
-              <h3 className="text-white font-bold text-lg">🎯 Quick Trade Panel (QTP)</h3>
-              <div className="flex gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold" style={{ color: 'var(--text-hi)', letterSpacing: '0.02em' }}>
+                  Quick Trade Panel (QTP)
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded font-bold uppercase tracking-wider"
+                  style={{ background: 'color-mix(in oklch, var(--amber) 15%, var(--bg-2))', color: 'var(--amber)', border: '1px solid color-mix(in oklch, var(--amber) 30%, var(--line))' }}>
+                  PAPER
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
                 <button
                   onClick={() => setActiveTab('validation')}
-                  className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${activeTab === 'validation' ? 'bg-orange-600 text-white shadow-lg shadow-orange-900/20' : 'text-gray-400 hover:text-white'}`}
+                  className="px-3 py-1 rounded text-xs font-semibold transition-all"
+                  style={activeTab === 'validation'
+                    ? { background: 'var(--amber)', color: '#000' }
+                    : { color: 'var(--text-mid)', background: 'transparent' }}
                 >
                   Validation
                 </button>
+                {/* Pin / Always-on-top (app-level only) */}
+                <button
+                  onClick={() => setQtpPinned(p => !p)}
+                  title={qtpPinned ? 'Unpin (app-level pin only)' : 'Pin on top (app-level z-index only — not OS always-on-top)'}
+                  className="px-2 py-1 rounded text-xs font-bold transition-all"
+                  style={qtpPinned
+                    ? { background: 'color-mix(in oklch, var(--accent) 22%, var(--bg-2))', color: 'var(--accent)', border: '1px solid color-mix(in oklch, var(--accent) 40%, var(--line))' }
+                    : { color: 'var(--text-lo)', background: 'transparent', border: '1px solid var(--line-soft)' }}
+                >
+                  📌 {qtpPinned ? 'Pinned' : 'Pin'}
+                </button>
                 <button
                   onClick={() => setShowQTPPopup(false)}
-                  className="text-gray-400 hover:text-white text-2xl font-bold px-2 py-1 hover:bg-gray-600 rounded"
+                  className="px-2 py-1 rounded text-lg font-bold leading-none transition-all"
+                  style={{ color: 'var(--text-mid)', background: 'transparent' }}
                 >
                   ✕
                 </button>
               </div>
             </div>
 
-            <div className="p-6">
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* Left Column: Strategy Configuration */}
+            <div className="p-5">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* Left Column: Actions + Config */}
                 <div className="space-y-4">
                   {/* Action Buttons - LE/LX/SE/SX */}
                   <div>
-                    <label className="block text-sm text-gray-300 mb-2 font-bold">Select Entry/Exit Action</label>
-                    <p className="text-xs text-amber-400/80 mb-2">PAPER entry — no broker order is placed.</p>
+                    <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: 'var(--text-mid)' }}>
+                      Entry / Exit Action
+                    </div>
                     {qtpResult && (
-                      <p className="text-xs font-semibold mb-2 whitespace-pre-line">{qtpResult}</p>
+                      <div className="text-xs font-semibold mb-2 whitespace-pre-line px-3 py-1.5 rounded"
+                        style={{ background: 'var(--bg-2)', color: 'var(--amber)', border: '1px solid var(--line)' }}>
+                        {qtpResult}
+                      </div>
                     )}
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         onClick={() => handleQTPEntry('LONG')}
                         disabled={qtpSubmitting}
                         title="Creates a PAPER manual long entry. No broker order is placed."
-                        className="bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
+                        className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                        style={{ background: 'var(--bull)', color: '#001a06', border: 'none' }}
                       >
-                        🟢 LE (Long Entry)
+                        LE — Long Entry
                       </button>
                       <button
                         onClick={() => handleQTPExit('LONG')}
                         disabled={qtpSubmitting}
                         title="Closes active PAPER long trade at current backend LTP. No broker order is placed."
-                        className="bg-green-700/60 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
+                        className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                        style={{ background: 'color-mix(in oklch, var(--bull) 18%, var(--bg-2))', color: 'var(--bull)', border: '1px solid color-mix(in oklch, var(--bull) 35%, var(--line))' }}
                       >
-                        🟢 LX (Long Exit)
+                        LX — Long Exit
                       </button>
                       <button
                         onClick={() => handleQTPEntry('SHORT')}
                         disabled={qtpSubmitting}
                         title="Creates a PAPER manual short entry. No broker order is placed."
-                        className="bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
+                        className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                        style={{ background: 'var(--bear)', color: '#1a0002', border: 'none' }}
                       >
-                        🔴 SE (Short Entry)
+                        SE — Short Entry
                       </button>
                       <button
                         onClick={() => handleQTPExit('SHORT')}
                         disabled={qtpSubmitting}
                         title="Closes active PAPER short trade at current backend LTP. No broker order is placed."
-                        className="bg-red-700/60 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded font-bold text-sm transition-colors"
+                        className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                        style={{ background: 'color-mix(in oklch, var(--bear) 18%, var(--bg-2))', color: 'var(--bear)', border: '1px solid color-mix(in oklch, var(--bear) 35%, var(--line))' }}
                       >
-                        🔴 SX (Short Exit)
+                        SX — Short Exit
                       </button>
                     </div>
                   </div>
 
                   {/* Index Selection */}
                   <div>
-                    <label className="block text-sm text-gray-300 mb-2 font-bold">Select Index</label>
+                    <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: 'var(--text-mid)' }}>
+                      Index
+                    </div>
                     <select
                       value={qtpIndex}
                       onChange={(e) => {
                         setQTPIndex(e.target.value);
                         setQtpSelectedStrikes({});
                       }}
-                      className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-blue-400"
+                      className="w-full rounded-md px-3 py-2 text-sm focus:outline-none"
+                      style={{ background: 'var(--bg-3)', border: '1px solid var(--line)', color: 'var(--text-hi)' }}
                     >
                       <option value="NIFTY">NIFTY</option>
                       <option value="BANKNIFTY">BANKNIFTY</option>
@@ -947,103 +1073,146 @@ export default function Home() {
                   {/* Qty and Price Fields */}
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-sm text-gray-300 mb-2 font-bold">Lots</label>
+                      <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: 'var(--text-mid)' }}>Lots</div>
                       <input
                         type="number"
                         value={qtpQty}
                         onChange={(e) => setQtpQty(e.target.value)}
                         min="1"
-                        className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-blue-400"
+                        className="w-full rounded-md px-3 py-2 text-sm focus:outline-none"
+                        style={{ background: 'var(--bg-3)', border: '1px solid var(--line)', color: 'var(--text-hi)', fontFamily: 'var(--tk-font-mono)' }}
                         placeholder="Lots"
                       />
                     </div>
                     <div>
-                      <label className="block text-sm text-gray-300 mb-2 font-bold">Price</label>
+                      <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: 'var(--text-mid)' }}>Price</div>
                       <input
                         type="number"
                         value={qtpPrice}
                         onChange={(e) => setQtpPrice(e.target.value)}
                         disabled={qtpMarketPrice}
-                        className={`w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-blue-400 ${qtpMarketPrice ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        className={`w-full rounded-md px-3 py-2 text-sm focus:outline-none${qtpMarketPrice ? ' opacity-40 cursor-not-allowed' : ''}`}
+                        style={{ background: 'var(--bg-3)', border: '1px solid var(--line)', color: 'var(--text-hi)', fontFamily: 'var(--tk-font-mono)' }}
                         placeholder="Enter price"
                       />
                     </div>
                   </div>
 
-                  {/* Market Price & Market Protection Checkboxes */}
+                  {/* Checkboxes */}
                   <div className="flex flex-col gap-2">
-                    <label className="flex items-center space-x-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={qtpMarketPrice}
-                        onChange={(e) => setQtpMarketPrice(e.target.checked)}
-                        className="w-4 h-4 accent-blue-500"
-                      />
-                      <span className="text-sm text-gray-300">Market Price</span>
-                    </label>
-                    <label className="flex items-center space-x-2 cursor-pointer" title="Paper-only flag. Broker market protection applies only in future LIVE mode.">
-                      <input
-                        type="checkbox"
-                        checked={qtpMarketProtection}
-                        onChange={(e) => setQtpMarketProtection(e.target.checked)}
-                        className="w-4 h-4 accent-blue-500"
-                      />
-                      <span className="text-sm text-gray-300">Market Protection</span>
-                    </label>
+                    {[
+                      { label: 'Market Price', checked: qtpMarketPrice, onChange: (v: boolean) => setQtpMarketPrice(v), title: undefined },
+                      { label: 'Market Protection', checked: qtpMarketProtection, onChange: (v: boolean) => setQtpMarketProtection(v), title: 'Paper-only flag. Broker market protection applies only in future LIVE mode.' },
+                    ].map(({ label, checked, onChange, title }) => (
+                      <label key={label} className="flex items-center gap-2 cursor-pointer" title={title}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => onChange(e.target.checked)}
+                          className="w-4 h-4 rounded"
+                          style={{ accentColor: 'var(--accent)' }}
+                        />
+                        <span className="text-sm" style={{ color: 'var(--text)' }}>{label}</span>
+                      </label>
+                    ))}
                   </div>
 
-                  {/* Trigger Price Checkbox and Input */}
+                  {/* Trigger Price */}
                   <div>
-                    <label className="flex items-center space-x-2 cursor-pointer mb-2">
+                    <label className="flex items-center gap-2 cursor-pointer mb-2">
                       <input
                         type="checkbox"
                         checked={qtpTriggerEnabled}
                         onChange={(e) => setQtpTriggerEnabled(e.target.checked)}
-                        className="w-4 h-4 accent-blue-500"
+                        className="w-4 h-4 rounded"
+                        style={{ accentColor: 'var(--accent)' }}
                       />
-                      <span className="text-sm text-gray-300 font-bold">Trigger Price</span>
+                      <span className="text-sm font-bold" style={{ color: 'var(--text)' }}>Trigger Price</span>
                     </label>
                     {qtpTriggerEnabled && (
                       <input
                         type="number"
                         value={qtpTriggerPrice}
                         onChange={(e) => setQtpTriggerPrice(e.target.value)}
-                        className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-blue-400"
+                        className="w-full rounded-md px-3 py-2 text-sm focus:outline-none"
+                        style={{ background: 'var(--bg-3)', border: '1px solid var(--line)', color: 'var(--text-hi)', fontFamily: 'var(--tk-font-mono)' }}
                         placeholder="Enter trigger price"
                       />
                     )}
                   </div>
                 </div>
 
-                {/* Right Column: Strike Selection (10 strikes in S1-S5 groups) */}
+                {/* Right Column: Strike Selection — compact flat grid matching design */}
                 <div>
-                  <label className="block text-sm text-gray-300 mb-2 font-bold">Select Strike Prices ({qtpIndex}) - S1 to S5</label>
-                  <div className="bg-gray-700 p-3 rounded max-h-64 overflow-y-auto space-y-3">
-                    {strikesByIndex[qtpIndex]?.map((group) => (
-                      <div key={group.group} className="border-b border-gray-600 pb-2 last:border-b-0">
-                        <div className="text-xs text-blue-400 font-bold mb-1">{group.group}</div>
-                        <div className="grid grid-cols-2 gap-2">
-                          {group.strikes.map((strike) => (
-                            <label
-                              key={strike}
-                              className={`flex items-center space-x-2 p-2 rounded cursor-pointer transition-colors ${qtpSelectedStrikes[strike] ? 'bg-blue-600' : 'bg-gray-600 hover:bg-gray-500'
-                                }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={qtpSelectedStrikes[strike] || false}
-                                onChange={(e) => setQtpSelectedStrikes(prev => ({ ...prev, [strike]: e.target.checked }))}
-                                className="w-4 h-4 accent-blue-500"
-                              />
-                              <span className="text-sm text-white font-mono">{strike}</span>
-                            </label>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-mid)' }}>
+                      Strikes ({Object.values(qtpSelectedStrikes).filter(Boolean).length} selected)
+                    </div>
                   </div>
-                  <div className="text-xs text-gray-400 mt-2">
-                    Selected: {Object.values(qtpSelectedStrikes).filter(v => v).length} / 10 strikes
+                  <div style={{ background: 'var(--bg-1)', border: '1px solid var(--line)', borderRadius: 6, padding: 8, maxHeight: 280, overflowY: 'auto' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+                      {(() => {
+                        const TAG_MAP: Record<string, string> = { S1: 'ITM2', S2: 'ITM1', S3: 'ATM', S4: 'OTM1', S5: 'OTM2' };
+                        return (qtpConfigStrikes[qtpIndex] ?? []).flatMap((group) => {
+                          const tag = TAG_MAP[group.group] ?? group.group;
+                          const isAtm = group.group === 'S3';
+                          return group.strikes.map((strike, si) => {
+                            const leg = si === 0 ? 'CE' : 'PE';
+                            const on = !!qtpSelectedStrikes[strike];
+                            return (
+                              <div
+                                key={strike}
+                                role="button"
+                                onClick={() => setQtpSelectedStrikes(prev => ({ ...prev, [strike]: !prev[strike] }))}
+                                style={{
+                                  display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                                  padding: '6px 8px',
+                                  background: on ? 'color-mix(in oklch, var(--accent) 14%, var(--bg-2))' : 'var(--bg-2)',
+                                  border: `1px solid ${on ? 'color-mix(in oklch, var(--accent) 40%, var(--line))' : 'var(--line-soft)'}`,
+                                  borderRadius: 5,
+                                  cursor: 'pointer',
+                                  userSelect: 'none',
+                                }}
+                              >
+                                <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                  <span style={{
+                                    width: 12, height: 12, borderRadius: 3, flexShrink: 0,
+                                    border: `1.5px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
+                                    background: on ? 'var(--accent)' : 'transparent',
+                                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                                  }}>
+                                    {on && <span style={{ width: 6, height: 6, borderRadius: 1.5, background: '#fff' }} />}
+                                  </span>
+                                  <span style={{ fontFamily: 'var(--tk-font-mono)', fontSize: 11, color: on ? 'var(--accent)' : 'var(--text-hi)', lineHeight: 1 }}>
+                                    {strike}
+                                  </span>
+                                  <span style={{ fontSize: 9, fontWeight: 700, color: leg === 'CE' ? 'var(--bull)' : 'var(--bear)', lineHeight: 1 }}>{leg}</span>
+                                </span>
+                                <span style={{ fontSize: 9, color: isAtm ? 'var(--amber)' : 'var(--text-lo)', fontWeight: 600, lineHeight: 1 }}>{tag}</span>
+                              </div>
+                            );
+                          });
+                        });
+                      })()}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                    <button
+                      onClick={() => {
+                        const all: Record<string, boolean> = {};
+                        (qtpConfigStrikes[qtpIndex] ?? []).forEach(g => g.strikes.forEach(s => { all[s] = true; }));
+                        setQtpSelectedStrikes(all);
+                      }}
+                      className="ghostbtn"
+                      style={{ fontSize: 11, padding: '4px 10px' }}>
+                      Select all
+                    </button>
+                    <button
+                      onClick={() => setQtpSelectedStrikes({})}
+                      className="ghostbtn"
+                      style={{ fontSize: 11, padding: '4px 10px' }}>
+                      Clear
+                    </button>
                   </div>
                 </div>
               </div>

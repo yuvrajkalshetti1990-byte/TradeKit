@@ -81,6 +81,25 @@ logger = logging.getLogger(__name__)
 # Ordered list of strike labels — processing order matches Pine Script
 STRIKE_ORDER = [StrikeLabel.S1, StrikeLabel.S2, StrikeLabel.S3, StrikeLabel.S4, StrikeLabel.S5]
 
+# 7s grace window around configured start time; prevents late-session ignore-logic bypass entries.
+TIMED_ENTRY_WINDOW_SECONDS: int = 7
+
+
+def _is_within_timed_entry_window(
+    now: datetime,
+    start_time_str: str,
+    window_seconds: int = TIMED_ENTRY_WINDOW_SECONDS,
+) -> bool:
+    """Return True only when *now* is at-or-after start_time_str and within
+    window_seconds of it.  Used exclusively to gate the ignore_logic bypass path;
+    normal signal entries are unaffected."""
+    ist = now.astimezone(MARKET_TZ) if now.tzinfo else now
+    clean = start_time_str.replace(":", "")
+    start_h, start_m = (int(clean[:2]), int(clean[2:4])) if len(clean) >= 4 else (9, 15)
+    now_secs = ist.hour * 3600 + ist.minute * 60 + ist.second
+    start_secs = start_h * 3600 + start_m * 60
+    return start_secs <= now_secs <= start_secs + window_seconds
+
 
 def _make_mtm_default_state() -> dict[str, Any]:
     """Return a blank scoped MTM state dict for a new session."""
@@ -1230,6 +1249,11 @@ class StrategyRunner:
                         f"CE_SESSION_TICK_VALID | strike={label.value} "
                         f"| ltp={ce_ltp:.2f} | ltt={ce_ltt} | vol={ce_vol}"
                     )
+                    if not strike.pe_session_tick_valid:
+                        logger.info(
+                            f"ANCHOR_PENDING [LIVE_TICK_WAITING_BOTH_LEGS] [{label.value}]: "
+                            f"ce_seen=True pe_seen=False"
+                        )
                 strike.ce_session_tick_valid = True
             if pe_ltt > 0 and pe_ltt >= session_open_ts and pe_vol > 0:
                 if not strike.pe_session_tick_valid:
@@ -1242,7 +1266,42 @@ class StrategyRunner:
                         f"PE_SESSION_TICK_VALID | strike={label.value} "
                         f"| ltp={pe_ltp:.2f} | ltt={pe_ltt} | vol={pe_vol}"
                     )
+                    if not strike.ce_session_tick_valid:
+                        logger.info(
+                            f"ANCHOR_PENDING [LIVE_TICK_WAITING_BOTH_LEGS] [{label.value}]: "
+                            f"ce_seen=False pe_seen=True"
+                        )
                 strike.pe_session_tick_valid = True
+
+            # ── LIVE_TICK_0915_PROVISIONAL: seed day_open from first valid session ticks ──
+            # PROVISIONAL only — REST exact 09:15 candle always confirms or corrects this.
+            # Both legs must arrive within 5 seconds of 09:15:00 IST to qualify.
+            # Outside tolerance: leave pending — REST candle fallback will recover.
+            if strike.day_open is None:
+                _ce_tick_ready = strike.ce_first_session_ltp is not None and strike.ce_first_session_ltp > 0
+                _pe_tick_ready = strike.pe_first_session_ltp is not None and strike.pe_first_session_ltp > 0
+                if _ce_tick_ready and _pe_tick_ready:
+                    _TICK_TOL_S = 5
+                    _ce_off = (strike.ce_first_session_ltt - session_open_ts) if strike.ce_first_session_ltt > 0 else 9999
+                    _pe_off = (strike.pe_first_session_ltt - session_open_ts) if strike.pe_first_session_ltt > 0 else 9999
+                    if 0 <= _ce_off <= _TICK_TOL_S and 0 <= _pe_off <= _TICK_TOL_S:
+                        strike.ce_day_open = strike.ce_first_session_ltp
+                        strike.pe_day_open = strike.pe_first_session_ltp
+                        strike.day_open = strike.ce_day_open + strike.pe_day_open
+                        strike.day_open_source = "LIVE_TICK_0915_PROVISIONAL"
+                        strike.day_open_confirmed = False
+                        strike.day_open_mismatch = False
+                        strike.day_open_timestamp = max(
+                            strike.ce_first_session_seen_at or "",
+                            strike.pe_first_session_seen_at or "",
+                        ) or now.isoformat()
+                        logger.info(
+                            f"ANCHOR_ACQUIRED [LIVE_TICK_0915_PROVISIONAL] [{label.value}]: "
+                            f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
+                            f"day_open={strike.day_open:.2f} "
+                            f"ce_ltt={strike.ce_first_session_ltt} pe_ltt={strike.pe_first_session_ltt} "
+                            f"— REST will confirm or correct at 09:18"
+                        )
 
             # Update LTP (tick authority)
             strike.ce_close = ce_ltp
@@ -1431,26 +1490,43 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if reason_short == "short_entry_ignore_logic":
-                    strike.forced_entry_used = True
-                    dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
-                    logger.info(
-                        f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                    )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
-                    continue
+                    if not _is_within_timed_entry_window(now, self.config.short.start_time):
+                        # Window expired: mark used so this fires once only, not every tick.
+                        strike.forced_entry_used = True
+                        logger.info(
+                            f"TIMED_ENTRY_SKIPPED [SHORT] | strike={label.value} "
+                            f"| reason=start_window_expired "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.short.start_time} "
+                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
+                        )
+                    else:
+                        logger.info(
+                            f"TIMED_ENTRY_ALLOWED [SHORT] | strike={label.value} "
+                            f"| reason=ignore_logic_start_time "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.short.start_time}"
+                        )
+                        strike.forced_entry_used = True
+                        dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
+                        forced_open_price = (
+                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
+                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
+                            else None
+                        )
+                        logger.info(
+                            f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
+                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
+                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
+                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
+                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
+                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
+                            f"forced_open_entry_price={forced_open_price} | "
+                            f"latest_cache_entry_price={tick_price:.2f} | "
+                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        )
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                        continue
 
                 # Long forced entry: reuses frozen can_enter_long()
                 allowed_long, reason_long = can_enter_long(
@@ -1479,25 +1555,41 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if reason_long == "long_entry_ignore_logic":
-                    strike.forced_entry_used = True
-                    dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
-                    logger.info(
-                        f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                    )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                    if not _is_within_timed_entry_window(now, self.config.long.start_time):
+                        strike.forced_entry_used = True
+                        logger.info(
+                            f"TIMED_ENTRY_SKIPPED [LONG] | strike={label.value} "
+                            f"| reason=start_window_expired "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.long.start_time} "
+                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
+                        )
+                    else:
+                        logger.info(
+                            f"TIMED_ENTRY_ALLOWED [LONG] | strike={label.value} "
+                            f"| reason=ignore_logic_start_time "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.long.start_time}"
+                        )
+                        strike.forced_entry_used = True
+                        dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
+                        forced_open_price = (
+                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
+                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
+                            else None
+                        )
+                        logger.info(
+                            f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
+                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
+                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
+                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
+                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
+                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
+                            f"forced_open_entry_price={forced_open_price} | "
+                            f"latest_cache_entry_price={tick_price:.2f} | "
+                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        )
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
 
         # Persist tick-updated floating P&L for all active trades to DB
         date_str = now.strftime("%Y-%m-%d")
@@ -1564,10 +1656,59 @@ class StrategyRunner:
             # Store the full candle buffer
             self._strike_buffers[label] = buf.copy()
 
-            # Set day opens
-            strike.day_open = candle_set.str_day_open
-            strike.ce_day_open = candle_set.ce_day_open
-            strike.pe_day_open = candle_set.pe_day_open
+            # Seed day_open only from today's exact 09:15 candle.
+            # The 3-day buffer starts 3 days ago — straddle[0] is NOT today's open.
+            _today_anchor = next(
+                (c for c in buf if today_str in c.get("date", "") and "09:15:00" in c.get("date", "")),
+                None,
+            )
+            if _today_anchor:
+                _bf_open = _today_anchor["open"]
+                _bf_ce   = _today_anchor.get("ce_open", _bf_open)
+                _bf_pe   = _today_anchor.get("pe_open", _bf_open)
+                if strike.day_open_confirmed:
+                    pass  # already confirmed by REST — backfill cannot overwrite
+                else:
+                    _prov_open = strike.day_open
+                    _prov_source = strike.day_open_source
+                    strike.day_open = _bf_open
+                    strike.ce_day_open = _bf_ce
+                    strike.pe_day_open = _bf_pe
+                    strike.day_open_confirmed = True
+                    strike.day_open_timestamp = f"{today_str}T09:15:00"
+                    if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                        _diff = abs(_bf_open - _prov_open)
+                        if _diff > 10.0:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = True
+                            logger.warning(
+                                f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                f"tick_open={_prov_open:.2f} rest_open={_bf_open:.2f} "
+                                f"diff={_diff:.2f} tolerance=10.0 site=backfill — REST wins"
+                            )
+                        else:
+                            strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                f"tick={_prov_open:.2f} rest={_bf_open:.2f} diff={_diff:.2f} "
+                                f"site=backfill — REST canonical"
+                            )
+                    else:
+                        strike.day_open_source = "REST_CANDLE_0915"
+                        strike.day_open_mismatch = False
+                        logger.info(
+                            f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                            f"ce={_bf_ce:.2f} pe={_bf_pe:.2f} day_open={_bf_open:.2f} (backfill)"
+                        )
+            else:
+                strike.day_open = None
+                strike.ce_day_open = None
+                strike.pe_day_open = None
+                logger.warning(
+                    f"BACKFILL_ANCHOR_MISSING [{label.value}]: "
+                    f"today's 09:15 candle not in buffer — Tier1/Tier2/early anchor will recover"
+                )
             strike.strike_price = candle_set.strike_price
 
             # Populate candle buffer
@@ -1615,15 +1756,10 @@ class StrategyRunner:
                 )
             # ── END FORENSIC ─────────────────────────────────────────────────────────
 
-            # Restore latest baselines (Already correctly populated by fetch_all_strikes)
-            strike.day_open = candle_set.str_day_open
-            strike.ce_day_open = candle_set.ce_day_open
-            strike.pe_day_open = candle_set.pe_day_open
-
             logger.info(
                 f"Backfill [{label.value}]: {len(buf)} candles bootstrapped. "
                 f"indicators={strike.indicators.has_values()} "
-                f"dayOpen={strike.day_open:.2f}"
+                f"dayOpen={'PENDING' if strike.day_open is None else f'{strike.day_open:.2f}'}"
             )
 
         # Now replay the full bar sequence for trade decisions
@@ -1960,21 +2096,48 @@ class StrategyRunner:
                     # Scans the full Fyers response for a 09:15 candle — it appears once Fyers
                     # finalises the bar, typically within the next candle fetch (09:21:03+).
                     # No-op once day_open is set; no-op on replay path (else block only).
-                    if strike.day_open is None:
+                    if not strike.day_open_confirmed:
                         _t2_anchor = next(
                             (c for c in strike_data.straddle_candles if "09:15:00" in c.get("date", "")),
                             None,
                         )
                         if _t2_anchor:
-                            strike.day_open = _t2_anchor["open"]
-                            strike.ce_day_open = _t2_anchor.get("ce_open", _t2_anchor["open"])
-                            strike.pe_day_open = _t2_anchor.get("pe_open", _t2_anchor["open"])
-                            logger.info(
-                                f"ANCHOR_ACQUIRED [TIER 2 RECOVERY] [{label.value}]: "
-                                f"day_open={strike.day_open:.2f} "
-                                f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
-                                f"locked from 09:15 candle in {target_iso} response"
-                            )
+                            _t2_open = _t2_anchor["open"]
+                            _t2_ce   = _t2_anchor.get("ce_open", _t2_open)
+                            _t2_pe   = _t2_anchor.get("pe_open", _t2_open)
+                            _prov_open = strike.day_open
+                            _prov_source = strike.day_open_source
+                            strike.day_open = _t2_open
+                            strike.ce_day_open = _t2_ce
+                            strike.pe_day_open = _t2_pe
+                            strike.day_open_confirmed = True
+                            strike.day_open_timestamp = now.isoformat()
+                            if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                                _diff = abs(_t2_open - _prov_open)
+                                if _diff > 10.0:
+                                    strike.day_open_source = "REST_CANDLE_0915"
+                                    strike.day_open_mismatch = True
+                                    logger.warning(
+                                        f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                        f"tick_open={_prov_open:.2f} rest_open={_t2_open:.2f} "
+                                        f"diff={_diff:.2f} tolerance=10.0 site=Tier2 — REST wins"
+                                    )
+                                else:
+                                    strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                                    strike.day_open_mismatch = False
+                                    logger.info(
+                                        f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                        f"tick={_prov_open:.2f} rest={_t2_open:.2f} diff={_diff:.2f} "
+                                        f"site=Tier2 — REST canonical"
+                                    )
+                            else:
+                                strike.day_open_source = "REST_CANDLE_0915"
+                                strike.day_open_mismatch = False
+                                logger.info(
+                                    f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                                    f"ce={_t2_ce:.2f} pe={_t2_pe:.2f} day_open={_t2_open:.2f} "
+                                    f"(Tier 2 recovery from {target_iso})"
+                                )
 
                 # --- CANDLE FINALIZATION POLICY (Drift Detection) ---
                 key = (label, target_iso)
@@ -2015,11 +2178,44 @@ class StrategyRunner:
                 # --- SESSION ANCHOR AUTHORITY (Tiered Fallback) ---
                 is_0915 = "09:15:00" in target_iso
                 if is_0915:
-                    # Tier 1: Exact exchange anchor
-                    strike.day_open = new_candle["open"]
-                    strike.ce_day_open = new_candle["ce_open"]
-                    strike.pe_day_open = new_candle["pe_open"]
-                    logger.info(f"ANCHOR_ACQUIRED [TIER 1] [{label.value}]: 09:15 open captured.")
+                    _t1_open = new_candle["open"]
+                    _t1_ce   = new_candle["ce_open"]
+                    _t1_pe   = new_candle["pe_open"]
+                    if strike.day_open_confirmed:
+                        pass  # already confirmed by REST — Tier 1 cannot overwrite
+                    else:
+                        _prov_open = strike.day_open
+                        _prov_source = strike.day_open_source
+                        strike.day_open = _t1_open
+                        strike.ce_day_open = _t1_ce
+                        strike.pe_day_open = _t1_pe
+                        strike.day_open_confirmed = True
+                        strike.day_open_timestamp = now.isoformat()
+                        if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                            _diff = abs(_t1_open - _prov_open)
+                            if _diff > 10.0:
+                                strike.day_open_source = "REST_CANDLE_0915"
+                                strike.day_open_mismatch = True
+                                logger.warning(
+                                    f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                    f"tick_open={_prov_open:.2f} rest_open={_t1_open:.2f} "
+                                    f"diff={_diff:.2f} tolerance=10.0 site=Tier1 — REST wins"
+                                )
+                            else:
+                                strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                                strike.day_open_mismatch = False
+                                logger.info(
+                                    f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                    f"tick={_prov_open:.2f} rest={_t1_open:.2f} diff={_diff:.2f} "
+                                    f"site=Tier1 — REST canonical"
+                                )
+                        else:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                                f"ce={_t1_ce:.2f} pe={_t1_pe:.2f} day_open={_t1_open:.2f} (Tier 1)"
+                            )
                 elif strike.day_open is None:
                     # If still None, we are in FAIL CLOSED state until rehydration or 09:15
                     if "09:15:00" not in target_iso and target_candle_time.hour >= 9 and target_candle_time.minute >= 16:
@@ -2454,6 +2650,32 @@ class StrategyRunner:
 
             # CLEAN_START: skip position rehydration — no active positions to restore
             if getattr(self, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
+                # DB does not expose FORCED_TICK as a top-level field; any same-direction
+                # trade today with ignore_logic enabled conservatively consumes the bypass.
+                for _t in today_trades:
+                    _lbl_str = _t.get("strike_label", "")
+                    try:
+                        _lbl = StrikeLabel(_lbl_str)
+                        _s = self.strikes.get(_lbl)
+                        if _s is None:
+                            continue
+                        if _t.get("direction") == "SHORT":
+                            _s.cnt_short += 1
+                            if self.config.short.ignore_logic:
+                                _s.forced_entry_used = True
+                        else:
+                            _s.cnt_long += 1
+                            if self.config.long.ignore_logic:
+                                _s.forced_entry_used = True
+                    except ValueError:
+                        pass
+                logger.info(
+                    "CLEAN_START_COUNTERS_SEEDED: "
+                    + ", ".join(
+                        f"{_lbl.value}=S{_s.cnt_short}/L{_s.cnt_long}/forced={_s.forced_entry_used}"
+                        for _lbl, _s in self.strikes.items()
+                    )
+                )
                 logger.info("CLEAN_START: position rehydration skipped.")
                 return
 
@@ -2488,7 +2710,15 @@ class StrategyRunner:
                         strike.day_open = rehydrated.day_open
                         strike.ce_day_open = rehydrated.ce_day_open
                         strike.pe_day_open = rehydrated.pe_day_open
-                        logger.info(f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: day_open={strike.day_open}")
+                        strike.day_open_source = rehydrated.day_open_source
+                        strike.day_open_timestamp = rehydrated.day_open_timestamp
+                        strike.day_open_confirmed = rehydrated.day_open_confirmed
+                        strike.day_open_mismatch = rehydrated.day_open_mismatch
+                        logger.info(
+                            f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: "
+                            f"day_open={strike.day_open} source={strike.day_open_source} "
+                            f"confirmed={strike.day_open_confirmed}"
+                        )
 
                     if rehydrated.indicators.recursive_state.rsi_avg_gain:
                         strike.indicators = rehydrated.indicators
@@ -3237,16 +3467,45 @@ class StrategyRunner:
                     )
                     continue
 
-                strike.day_open = anchor_candle["open"]
-                strike.ce_day_open = anchor_candle.get("ce_open", anchor_candle["open"])
-                strike.pe_day_open = anchor_candle.get("pe_open", anchor_candle["open"])
-                logger.info(
-                    f"ANCHOR_ACQUIRED [EARLY] [{label.value}]: "
-                    f"day_open={strike.day_open:.2f} "
-                    f"ce={strike.ce_day_open:.2f} "
-                    f"pe={strike.pe_day_open:.2f} "
-                    f"captured at {now.strftime('%H:%M:%S')}"
-                )
+                _early_open = anchor_candle["open"]
+                _early_ce   = anchor_candle.get("ce_open", _early_open)
+                _early_pe   = anchor_candle.get("pe_open", _early_open)
+                if strike.day_open_confirmed:
+                    pass  # already confirmed by REST — early anchor cannot overwrite
+                else:
+                    _prov_open = strike.day_open
+                    _prov_source = strike.day_open_source
+                    strike.day_open = _early_open
+                    strike.ce_day_open = _early_ce
+                    strike.pe_day_open = _early_pe
+                    strike.day_open_confirmed = True
+                    strike.day_open_timestamp = now.isoformat()
+                    if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                        _diff = abs(_early_open - _prov_open)
+                        if _diff > 10.0:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = True
+                            logger.warning(
+                                f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                f"tick_open={_prov_open:.2f} rest_open={_early_open:.2f} "
+                                f"diff={_diff:.2f} tolerance=10.0 site=early — REST wins"
+                            )
+                        else:
+                            strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                f"tick={_prov_open:.2f} rest={_early_open:.2f} diff={_diff:.2f} "
+                                f"site=early at {now.strftime('%H:%M:%S')} — REST canonical"
+                            )
+                    else:
+                        strike.day_open_source = "REST_CANDLE_0915"
+                        strike.day_open_mismatch = False
+                        logger.info(
+                            f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                            f"ce={_early_ce:.2f} pe={_early_pe:.2f} day_open={_early_open:.2f} "
+                            f"captured at {now.strftime('%H:%M:%S')} (early)"
+                        )
             except Exception as e:
                 logger.warning(f"SESSION_ANCHOR_FETCH_ERROR [{label.value}]: {e}")
 

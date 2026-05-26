@@ -76,10 +76,10 @@ class StrikeCandleSet:
     straddle_candles: list[dict[str, Any]]
     alignment_failures: list[str] = field(default_factory=list)
 
-    # Day open values (set from first candle of the day)
-    ce_day_open: float = 0.0
-    pe_day_open: float = 0.0
-    str_day_open: float = 0.0
+    # Day open values — None until explicitly set from a validated session-open candle.
+    ce_day_open: float | None = None
+    pe_day_open: float | None = None
+    str_day_open: float | None = None
 
 
 def _is_monthly_expiry(year: int, month: int, day: int) -> bool:

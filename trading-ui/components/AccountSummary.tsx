@@ -72,6 +72,7 @@ interface MtmStrategyBucket {
   activeCount: number;
   priceReliable: boolean;
   protection: ScopedProtection;
+  savedConfig: MtmSavedConfig;
 }
 
 interface MtmManualBucket {
@@ -102,6 +103,14 @@ interface MtmSummary {
   manual: MtmManualBucket;
   account: MtmAccountBucket;
   warnings: string[];
+}
+
+interface MtmSavedConfig {
+  enabled: boolean;
+  mtmTarget: number | null;
+  trailTrigger: number | null;
+  trailJump: number | null;
+  mtmSl: number | null;
 }
 
 interface ScopedMtmCfg {
@@ -139,10 +148,12 @@ function formatTrig(raw: string | null | undefined): string {
 
 const AccountSummary = ({
   className = "",
+  index = "NIFTY",
   mtmSummary = null,
   refreshMtmSummary = () => {},
 }: {
   className?: string;
+  index?: string;
   mtmSummary?: MtmSummary | null;
   refreshMtmSummary?: () => void;
 }) => {
@@ -150,6 +161,7 @@ const AccountSummary = ({
   const [strategyCfg, setStrategyCfg] = useState<ScopedMtmCfg>(defaultScopeCfg());
   const [savingScope, setSavingScope] = useState<string | null>(null);
   const [resettingScope, setResettingScope] = useState<string | null>(null);
+  const [saveStrategyError, setSaveStrategyError] = useState<string | null>(null);
   const dirtyStrategyRef = useRef(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [newAccountName, setNewAccountName] = useState('');
@@ -258,21 +270,29 @@ const AccountSummary = ({
   const [engineRunning, setEngineRunning] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  // Sync strategy enabled toggle from parent-provided snapshot — skip if user has unsaved changes
+  // Hydrate all strategy MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmSummary) return;
     if (dirtyStrategyRef.current) return;
-    setStrategyCfg(c => ({ ...c, enabled: mtmSummary.strategy.protection.enabled }));
+    const sc = mtmSummary.strategy.savedConfig;
+    setStrategyCfg({
+      enabled: sc?.enabled ?? mtmSummary.strategy.protection.enabled,
+      mtmTarget: sc?.mtmTarget ?? null,
+      trailTrigger: sc?.trailTrigger ?? null,
+      trailJump: sc?.trailJump ?? null,
+      mtmSl: sc?.mtmSl ?? 0,
+    });
   }, [mtmSummary]);
 
   const saveMtmConfig = async (scope: string, cfg: ScopedMtmCfg) => {
     setSavingScope(scope);
+    setSaveStrategyError(null);
     try {
-      await fetch('/api/v1/mtm/config', {
+      const res = await fetch('/api/v1/mtm/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          index: 'NIFTY',
+          index,
           scope,
           enabled: cfg.enabled,
           mtm_target: cfg.mtmTarget,
@@ -281,8 +301,16 @@ const AccountSummary = ({
           mtm_sl: cfg.mtmSl,
         }),
       });
+      let data: Record<string, unknown> | null = null;
+      try { data = await res.json(); } catch { /* non-JSON */ }
+      if (!res.ok) {
+        setSaveStrategyError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
+        return;
+      }
       dirtyStrategyRef.current = false;
       refreshMtmSummary();
+    } catch {
+      setSaveStrategyError('Network error — backend unreachable');
     } finally {
       setSavingScope(null);
     }
@@ -291,8 +319,13 @@ const AccountSummary = ({
   const resetMtm = async (scope: string) => {
     setResettingScope(scope);
     try {
-      await fetch(`/api/v1/mtm/reset?index=NIFTY&scope=${scope}`, { method: 'POST' });
-      refreshMtmSummary();
+      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=${scope}`, { method: 'POST' });
+      if (res.ok) {
+        dirtyStrategyRef.current = false;
+        setSaveStrategyError(null);
+        setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
+        refreshMtmSummary();
+      }
     } finally {
       setResettingScope(null);
     }
@@ -470,7 +503,7 @@ const AccountSummary = ({
   const activeAccount = accounts.find(acc => acc.id === activeAccountId) || accounts[0];
 
   return (
-    <div className={`border border-gray-700 bg-[#111827] rounded-md overflow-hidden ${className}`}>
+    <div className={`tk-table-wrap ${className}`}>
       {/* Account Selector Section */}
       <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
         <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
@@ -699,6 +732,17 @@ const AccountSummary = ({
             </span>
           </div>
 
+          {/* Saved Protection Config */}
+          {mtmSummary?.strategy?.savedConfig && (
+            <div className="px-3 py-1 flex flex-wrap gap-x-3 border-b border-gray-800 bg-[#080d17] text-[9px]">
+              <span className="text-gray-600">Saved:</span>
+              <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.strategy.savedConfig.mtmTarget != null ? '₹' + mtmSummary.strategy.savedConfig.mtmTarget.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.strategy.savedConfig.trailTrigger != null ? '₹' + mtmSummary.strategy.savedConfig.trailTrigger.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.strategy.savedConfig.trailJump != null ? '₹' + mtmSummary.strategy.savedConfig.trailJump.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.strategy.savedConfig.mtmSl ? '₹' + mtmSummary.strategy.savedConfig.mtmSl.toLocaleString() : '—'}</span></span>
+            </div>
+          )}
+
           {/* Strategy editable controls */}
           <div className="px-3 py-2 text-[10px]">
             <div className="flex items-center gap-2 mb-1.5 flex-wrap">
@@ -726,6 +770,9 @@ const AccountSummary = ({
                 >
                   {resettingScope === 'strategy' ? '…' : 'RESET'}
                 </button>
+                {saveStrategyError && (
+                  <span className="text-[9px] text-red-400">{saveStrategyError}</span>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap gap-x-2 gap-y-1 items-center">
@@ -758,33 +805,33 @@ const AccountSummary = ({
         </div>
 
         {/* Account Summary Footer */}
-        <div className="border-t border-gray-700 bg-[#020617] text-[11px]">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 px-3 py-2">
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">CAPITAL</span>
-              <span className="text-green-400 font-bold">₹{parseFloat(stats.capital).toLocaleString()}</span>
+        <div className="border-t" style={{ borderColor: 'var(--tk-border-1)' }}>
+          <div className="acct-kpi-row">
+            <div className="acct-kpi-cell">
+              <span className="k">CAPITAL</span>
+              <span className="v">₹{parseFloat(stats.capital).toLocaleString()}</span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">DAY P&L</span>
-              <span className={`font-bold ${parseFloat(stats.dayPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+            <div className="acct-kpi-cell">
+              <span className="k">DAY P&amp;L</span>
+              <span className={`v${parseFloat(stats.dayPnl) >= 0 ? ' bull' : ' bear'}`}>
                 ₹{parseFloat(stats.dayPnl).toLocaleString()}
               </span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">TOTAL P&L</span>
-              <span className={`font-bold ${parseFloat(stats.totalPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+            <div className="acct-kpi-cell">
+              <span className="k">TOTAL P&amp;L</span>
+              <span className={`v${parseFloat(stats.totalPnl) >= 0 ? ' bull' : ' bear'}`}>
                 ₹{parseFloat(stats.totalPnl).toLocaleString()}
               </span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">AVAILABLE MARGIN</span>
-              <span className="text-blue-400 font-bold">₹{parseFloat(stats.margin).toLocaleString()}</span>
+            <div className="acct-kpi-cell">
+              <span className="k">AVAILABLE MARGIN</span>
+              <span className="v accent">₹{parseFloat(stats.margin).toLocaleString()}</span>
             </div>
           </div>
 
-          <div className="px-3 py-2 text-gray-500 border-t border-gray-800">
-            <span className="text-[10px]">HIST:</span>
-            <span className="ml-1">{stats.hist.length > 0 ? stats.hist.map(v => `₹${v}`).join(' | ') : 'No history'}</span>
+          <div className="pnl-hist">
+            <span className="l">HIST</span>
+            <span style={{ color: 'var(--text-mid)' }}>{stats.hist.length > 0 ? stats.hist.map(v => `₹${v}`).join(' | ') : 'No history'}</span>
           </div>
         </div>
       </div>

@@ -611,6 +611,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 pe_day_open = d.get("peDayOpen") or 0
                 ltp_val     = d.get("close") or 0
                 day_open_val = d.get("dayOpen") or 0
+                open_reliable = bool(day_open_val)
                 ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
                 pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
                 _dom = "CE" if ce_gain >= pe_gain else "PE"
@@ -620,13 +621,18 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 regime_val  = classify_price_regime(ltp_val, day_open_val, ce_gain, pe_gain).value
                 ttype_str   = classify_trade_type(ind_regime, ind.get("chop"), ltp_val, day_open_val, ce_gain, pe_gain, chop_threshold=runner.config.logic.chop_threshold if runner else 61.8)
                 rows.append({
-                    "label":   label,
-                    "strike":  r["strike_price"],
-                    "ltp":     _r(ltp_val),
-                    "ce":      _r(ce_close),
-                    "pe":      _r(pe_close),
-                    "open":    _r(day_open_val),
-                    "change":  round(ltp_val - day_open_val, 2) if ltp_val and day_open_val else 0,
+                    "label":        label,
+                    "strike":       r["strike_price"],
+                    "ltp":          _r(ltp_val),
+                    "ce":           _r(ce_close),
+                    "pe":           _r(pe_close),
+                    "open":             _r(day_open_val) if open_reliable else None,
+                    "openReliable":     open_reliable,
+                    "dayOpenSource":    d.get("dayOpenSource"),
+                    "dayOpenTimestamp": d.get("dayOpenTimestamp"),
+                    "dayOpenConfirmed": d.get("dayOpenConfirmed", False),
+                    "dayOpenMismatch":  d.get("dayOpenMismatch", False),
+                    "change":           round(ltp_val - day_open_val, 2) if ltp_val and open_reliable else None,
                     "lead":    lead_str,
                     "regime":  regime_val,
                     "indReg":  ind_reg_str,
@@ -667,8 +673,9 @@ async def get_table_snapshot(index: str = "NIFTY"):
         ltp    = strike.close
         ce_ltp = strike.ce_close
         pe_ltp = strike.pe_close
-        day_open = strike.day_open or 0.0
-        change = round(ltp - day_open, 2) if day_open else 0.0
+        open_reliable = strike.day_open is not None
+        day_open = strike.day_open if open_reliable else 0.0
+        change = round(ltp - day_open, 2) if open_reliable else None
 
         ce_gain = round(ce_ltp - (strike.ce_day_open or 0.0), 2)
         pe_gain = round(pe_ltp - (strike.pe_day_open or 0.0), 2)
@@ -687,13 +694,18 @@ async def get_table_snapshot(index: str = "NIFTY"):
         is_atm = (label.value == "S3")
 
         rows.append({
-            "label":    label.value,
-            "strike":   sp,
-            "ltp":      _r(ltp),
-            "ce":       _r(ce_ltp),
-            "pe":       _r(pe_ltp),
-            "open":     _r(day_open),
-            "change":   change,
+            "label":        label.value,
+            "strike":       sp,
+            "ltp":          _r(ltp),
+            "ce":           _r(ce_ltp),
+            "pe":           _r(pe_ltp),
+            "open":              _r(strike.day_open),
+            "openReliable":      open_reliable,
+            "dayOpenSource":     strike.day_open_source,
+            "dayOpenTimestamp":  strike.day_open_timestamp,
+            "dayOpenConfirmed":  strike.day_open_confirmed,
+            "dayOpenMismatch":   strike.day_open_mismatch,
+            "change":            change,
             "lead":     lead_str,
             "regime":   regime_state.value,
             "indReg":   ind_reg_str,
