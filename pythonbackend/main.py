@@ -12,6 +12,8 @@ from app.routes.strategy_routes import router as strategy_router
 from app.routes.ai_analysis_routes import router as ai_analysis_router
 from app.routes.manual_trade_routes import router as manual_trade_router
 from app.routes.mtm_routes import router as mtm_router
+from app.routes.market_data_health_routes import router as market_data_health_router
+from app.routes.broker_readiness_routes import router as broker_readiness_router
 
 
 from db.database import init_db
@@ -58,6 +60,8 @@ app.include_router(strategy_router)
 app.include_router(ai_analysis_router, prefix="/api/v1/ai-analysis", tags=["AI Analysis"])
 app.include_router(manual_trade_router)
 app.include_router(mtm_router)
+app.include_router(market_data_health_router)
+app.include_router(broker_readiness_router)
 
 
 @app.get("/")

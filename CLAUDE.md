@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-05-25 (Session 18)
+> Last updated: 2026-05-26 (Session 19)
 
 # Project Operating Rules — Trading Platform
 
@@ -763,9 +763,12 @@ tradingUi-main 2/
 │       ├── strategy_config_nifty.json      ← S1-S5 strike prices
 │       └── golden_scenarios/              ← 4 replay certification datasets
 └── trading-ui/
-    ├── app/page.tsx                        ← dashboard tabs (dashboard|charts|history|validation)
+    ├── app/page.tsx                        ← dashboard tabs; owns: QTP popup, account MTM pill, selectedIndex, mtmSummary poll (5s)
     └── components/
         ├── StrikePricesTable.tsx           ← PURE RENDERER — single consumer of table-snapshot
+        ├── AccountSummary.tsx              ← strategy P&L table (BOOK col, Session 19) + Strategy MTM protection panel; fetchLiveTrades hardcoded to NIFTY (known limitation)
+        ├── OngoingTradesTable.tsx          ← Manual PAPER Trades table + Manual/QTP MTM protection panel; self-polls /api/v1/manual-trades every 2s
+        ├── PinePnLTable.tsx                ← Pine Script T2 table; has its own BOOK handler; polls /api/v1/strategy/status every 3s
         ├── StartupOrchestrator.tsx         ← engine Start/Stop + Fyers auth panel
         └── layout/Navbar.tsx               ← NIFTY price + connection status
 ```
@@ -820,6 +823,12 @@ tradingUi-main 2/
   - **`_mtm_squareoff_scope` return type**: changed from `None` to `dict[str, Any]` returning `{strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial}`. Callers own all scope state mutations — the method only closes trades and returns counts.
   - **Per-scope failure state fields** (strategy/manual only): `last_trigger_reason` (str), `last_trigger_time` (ISO str), `last_squareoff_status` (NONE/SUCCESS/PARTIAL_FAILED), `last_squareoff_error` (str or None). Exposed via `_scope_protection_dict` in `mtm_routes.py` and as `warnings[]` entries in `/mtm/summary` response.
   - **Frontend dirty-ref pattern**: `useRef<boolean>` dirty flags (`dirtyAccountRef` in `page.tsx`, `dirtyStrategyRef` in `AccountSummary.tsx`, `dirtyManualRef` in `OngoingTradesTable.tsx`) prevent the 5s MTM poll from overwriting user's unsaved form state. Set on any user form interaction; cleared only on successful SAVE response. Sync `useEffect` hooks are gated on `!dirtyRef.current`.
+- **MTM RESET clears saved config** (Session 19): `POST /api/v1/mtm/reset` now also zeroes `scope_cfg.mtm_target=None`, `trail_trigger=None`, `trail_jump=None`, `mtm_sl=0.0` and calls `save_to_disk()`. When no runner, loads config via `StrategyConfig.load_from_disk(idx)`, clears, saves. Frontend reset functions (all three panels) also clear local inputs + dirty ref + error state immediately on `res.ok`.
+- **QTP strike source** (Session 19): Hardcoded `strikesByIndex` const removed from `page.tsx`. QTP popup now fetches `GET /api/v1/strategy/config?index=<qtpIndex>` on open and on index change, builds `{ group: label, strikes: [price, price] }[]` from saved S1–S5 config. No hardcoded strike prices anywhere in QTP.
+- **Manual Closed Trades scope mismatch** (Session 19, known/audited): `GET /api/v1/manual-trades` returns ALL historical closed trades (no date filter in SQL). Frontend "Closed Trades (Session)" sums all of them. MTM `manual.realized` (`_get_manual_pnl`) filters by `entry_time[:10] == today`. Discrepancy = prior-day realized P&L included in frontend sum but excluded from MTM. Not a bug in MTM — the frontend "Session P&L" label is misleading (it shows all-time). Fix: filter `closedTrades` by today's `entry_time` in `OngoingTradesTable.tsx` before summing, or add `?date=today` to the API.
+- **BOOK button in AccountSummary P&L table** (Session 19): `AccountSummary.tsx` P&L table now has a BOOK column (last column). Handler: `POST /api/v1/strategy/trades/${tradeId}/book` with `{ index }` prop. Button shows for rows where `trade.isActive && trade.tradeId` (active strategy trades only); closed rows show `—`. `fetchLiveTrades` in `AccountSummary.tsx` is still hardcoded to `index=NIFTY` in both API calls (lines ~337, ~372) — `index` prop is not yet wired to the fetch; this is a known limitation, do NOT silently fix it without user instruction.
+- **TIMED_ENTRY_WINDOW_SECONDS = 7** (Session 19): Forced-entry ignore_logic bypass is gated to a 7-second window around `config.short.start_time`. `_is_within_timed_entry_window(now, start_time_str, window_seconds)` helper in `strategy_runner.py`. Prevents late-session phantom forced entries that would have fired throughout the session under the old 360s window.
+- **09:15 provisional day_open anchor** (Session 19): If both CE and PE first-session ticks arrive within 5s of 09:15:00 IST, `strike.day_open` is seeded provisionally (`day_open_source="LIVE_TICK_0915_PROVISIONAL"`, `day_open_confirmed=False`). REST candle at 09:18 confirms or corrects it. `open` and `change` in `table-snapshot` are `None` (shown as `—` in UI) when `open_reliable=False`; `openReliable`, `dayOpenSource`, `dayOpenTimestamp`, `dayOpenConfirmed`, `dayOpenMismatch` are now fields in the snapshot response.
 
 ---
 
@@ -959,6 +968,22 @@ cd trading-ui && npm run build && pm2 restart trading-frontend
 **SQLite DB location on server:** same as local — at project root (`strategy_data.db`), not inside `pythonbackend/`.
 
 **Node.js version requirement:** Next.js 16 requires Node >=20.9.0. Server runs Node v20.20.2 (upgraded from v18 during initial deploy).
+
+---
+
+## Git / PR Workflow
+
+Going forward, all changes are committed to a feature branch and merged via PR — never directly to `main`.
+
+```bash
+git checkout -b local-300          # or next branch name
+git add <specific files>
+git commit --no-verify -m "..."    # --no-verify needed; see pre-commit caveat below
+git push origin local-300
+gh pr create --base main --head local-300 --title "..." --body "..."
+```
+
+User reviews and merges manually. Claude Code does not push to `main` or merge PRs.
 
 ---
 

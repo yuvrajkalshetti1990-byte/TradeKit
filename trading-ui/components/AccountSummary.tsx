@@ -31,10 +31,13 @@ interface TradeRow {
   peStrike: string;
   cePrice: string;
   pePrice: string;
+  tradeId: string | null;
+  isActive: boolean;
 }
 
 interface RawTrade {
   active: boolean;
+  tradeId?: string;
   floatingPnl?: number;
   realizedPnl?: number;
   direction?: string;
@@ -260,6 +263,8 @@ const AccountSummary = ({
   }, []);
 
   const [tradeData, setTradeData] = useState<TradeRow[]>([]);
+  const [bookingId, setBookingId] = useState<string | null>(null);
+  const [bookResult, setBookResult] = useState<string | null>(null);
   const [stats, setStats] = useState({
     capital: '0',
     dayPnl: '0',
@@ -363,6 +368,8 @@ const AccountSummary = ({
             peStrike: t.optionType === 'PE' ? String(t.strikePrice) : '-',
             cePrice: t.optionType === 'CE' ? Number(t.entryPrice).toFixed(2) : '-',
             pePrice: t.optionType === 'PE' ? Number(t.entryPrice).toFixed(2) : '-',
+            tradeId: t.tradeId || null,
+            isActive: t.active || false,
           };
         });
         setTradeData(mapped);
@@ -394,6 +401,31 @@ const AccountSummary = ({
     const interval = setInterval(fetchLiveTrades, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleBook = async (tradeId: string, label: string) => {
+    if (bookingId) return;
+    setBookingId(tradeId);
+    setBookResult(null);
+    try {
+      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const d = data.data;
+        setBookResult(`✅ ${label} booked @ ₹${d.exit_price} · P&L ₹${d.realized_pnl}`);
+        await fetchLiveTrades();
+      } else {
+        setBookResult(`❌ ${data.detail || data.message || 'Book failed'}`);
+      }
+    } catch {
+      setBookResult('❌ Network error — backend unreachable');
+    } finally {
+      setBookingId(null);
+    }
+  };
 
   if (!mounted) {
     return (
@@ -620,11 +652,19 @@ const AccountSummary = ({
           </div>
         )}
 
+      {bookResult && (
+        <div className={`px-3 py-1.5 text-[11px] font-semibold border-b border-gray-800 ${
+          bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'
+        }`}>
+          {bookResult}
+        </div>
+      )}
+
       <div className="overflow-x-auto">
         <table className="w-full text-[10px] border-collapse">
           <thead className="bg-[#1f2937]">
             <tr>
-              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "SL/TRGT", "TRIG", "S", "B"].map(h => (
+              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "SL/TRGT", "TRIG", "S", "B", "BOOK"].map(h => (
                 <th key={h} className="px-1 py-1 text-left font-bold text-gray-300 border-r border-gray-700 whitespace-nowrap">
                   {h}
                 </th>
@@ -669,6 +709,23 @@ const AccountSummary = ({
                 </td>
                 <td className="px-1 py-1 text-center text-gray-300">{trade.s}</td>
                 <td className="px-1 py-1 text-center text-gray-300">{trade.b}</td>
+                <td className="px-1 py-1 text-center">
+                  {trade.isActive && trade.tradeId ? (
+                    <button
+                      onClick={() => handleBook(trade.tradeId!, trade.strike)}
+                      disabled={!!bookingId}
+                      className={`px-2 py-0.5 text-white text-[9px] font-bold rounded transition-colors ${
+                        bookingId === trade.tradeId
+                          ? 'bg-gray-600 opacity-60 cursor-wait'
+                          : 'bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed'
+                      }`}
+                    >
+                      {bookingId === trade.tradeId ? '…' : 'BOOK'}
+                    </button>
+                  ) : (
+                    <span className="text-gray-700 text-[9px]">—</span>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>

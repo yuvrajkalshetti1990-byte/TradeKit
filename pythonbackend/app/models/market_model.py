@@ -126,27 +126,46 @@ def _to_float(value: Any) -> float | None:
     return numeric if numeric == numeric and numeric not in {float("inf"), float("-inf")} else None
 
 
-def is_trading_session(dt: datetime) -> bool:
-    """Check if a specific datetime is within NSE market hours (9:15 AM - 3:30 PM IST, Mon-Fri)"""
+def is_market_open_at(dt_ist: datetime) -> bool:
+    """Return True if *dt_ist* falls within an active NSE trading session.
+
+    Checks in order:
+      1. Weekend (Sat/Sun) → False
+      2. NSE declared holiday → False
+      3. Outside 09:15–15:31 IST → False  (15:31 allows final-candle processing)
+      4. Otherwise → True
+
+    Accepts tz-aware or tz-naive datetimes; naive treated as IST.
+    This is the injectable helper for unit tests — pass any datetime.
+    is_market_open() and is_trading_session() both delegate here.
+    """
+    from app.models.nse_holidays import is_nse_holiday
     IST = ZoneInfo("Asia/Kolkata")
-    # Ensure dt is in IST
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=IST)
+    if dt_ist.tzinfo is None:
+        dt_ist = dt_ist.replace(tzinfo=IST)
     else:
-        dt = dt.astimezone(IST)
-    
-    # Monday = 0, Friday = 4
-    if dt.weekday() > 4:
+        dt_ist = dt_ist.astimezone(IST)
+
+    if dt_ist.weekday() > 4:          # Saturday=5, Sunday=6
         return False
-        
-    start_time = dt.replace(hour=9, minute=15, second=0, microsecond=0)
-    # Market closes at 15:30. Allowing processing until 15:31 for final candle.
-    end_time = dt.replace(hour=15, minute=31, second=0, microsecond=0)
-    
-    return start_time <= dt <= end_time
+    if is_nse_holiday(dt_ist):
+        return False
+
+    start_time = dt_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+    end_time = dt_ist.replace(hour=15, minute=31, second=0, microsecond=0)
+    return start_time <= dt_ist <= end_time
+
+
+def is_trading_session(dt: datetime) -> bool:
+    """Check if a specific datetime is within an active NSE trading session (holiday-aware).
+
+    Delegates to is_market_open_at(). Preserves the original signature used across the
+    codebase (strategy_runner, trade_state, etc.).
+    """
+    return is_market_open_at(dt)
 
 
 def is_market_open() -> bool:
-    """Check if current system time is within NSE market hours."""
+    """Check if current system time is within NSE market hours (holiday-aware)."""
     IST = ZoneInfo("Asia/Kolkata")
-    return is_trading_session(datetime.now(IST))
+    return is_market_open_at(datetime.now(IST))

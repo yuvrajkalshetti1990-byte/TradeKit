@@ -137,6 +137,15 @@ class StrategyRunner:
         self._tick_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=100)  # WS → asyncio bridge; bounded so latest tick wins
         self._dropped_tick_count: int = 0
         self._time_exit_latencies: list[float] = []
+
+        # Health tracking (read-only; no behavior change)
+        self._ws_last_connect_at: datetime | None = None
+        self._ws_last_disconnect_at: datetime | None = None
+        self._ws_last_error: str | None = None
+        self._ws_subscribed_count: int = 0
+        self._ws_subscribed_symbols: list[str] = []
+        self._tick_last_received_at: datetime | None = None
+        self._tick_received_at_cache: dict[str, datetime] = {}
         self._index_config = get_index_config(config.index)
         self.broker_adapter = get_broker_adapter(self.config.broker, self.config)
         self.alert_engine = AlertEngine()
@@ -1022,6 +1031,7 @@ class StrategyRunner:
                     pass  # loop may be closing; silently discard
 
         def _on_ws_error(err) -> None:
+            self._ws_last_error = str(err)
             logger.warning(f"WS_ERROR | {err}")
 
         symbols: list[str] = []
@@ -1061,6 +1071,9 @@ class StrategyRunner:
             self._ws = create_ws_socket(_access_token, _on_ws_message, _on_ws_error, litemode=False)
             self._ws.connect()
             self._ws.subscribe(symbols, data_type="SymbolUpdate")
+            self._ws_last_connect_at = datetime.now(MARKET_TZ)
+            self._ws_subscribed_count = len(symbols)
+            self._ws_subscribed_symbols = list(symbols)
             logger.info(f"WS_STARTED | symbols={len(symbols)}")
         except Exception as e:
             logger.error(f"WS_START_ERROR | {e}", exc_info=True)
@@ -1070,6 +1083,7 @@ class StrategyRunner:
         """Close the active WebSocket connection, if any."""
         from app.models.fyers_model import close_ws_socket
         if self._ws is not None:
+            self._ws_last_disconnect_at = datetime.now(MARKET_TZ)
             close_ws_socket()
             self._ws = None
             logger.info("WS_STOPPED")
@@ -1125,6 +1139,9 @@ class StrategyRunner:
                     self._ltp_cache[tick["symbol"]] = tick["ltp"]
                     self._ltt_cache[tick["symbol"]] = tick.get("ltt", 0)
                     self._vol_cache[tick["symbol"]] = tick.get("vol", 0)
+                    _now_tick = datetime.now(MARKET_TZ)
+                    self._tick_last_received_at = _now_tick
+                    self._tick_received_at_cache[tick["symbol"]] = _now_tick
                     got_tick = True
                 except asyncio.TimeoutError:
                     pass  # no tick in 1s — existing cache used for clock-driven checks
@@ -1944,6 +1961,17 @@ class StrategyRunner:
                         )
                         if _bf_allowed:
                             if _bf_reason == "short_entry_ignore_logic":
+                                if self.config.trading_mode != "replay":
+                                    # Safety gate: backfill today-bars must not fire forced entry.
+                                    # Tick loop is the sole authority for ignore_logic entry at 09:15.
+                                    # On a valid market day the tick loop fires with ce/pe_session_tick_valid.
+                                    # On a market holiday the tick loop blocks (session_tick_valid stays False).
+                                    logger.warning(
+                                        f"FORCED_ENTRY_BLOCKED_PRIOR_DAY_TICK [SHORT] | strike={label.value} "
+                                        f"| bar_time={bar_time.isoformat()} "
+                                        f"| reason=backfill_today_bar_deferred_to_tick_loop"
+                                    )
+                                    continue
                                 strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
 
@@ -1986,6 +2014,13 @@ class StrategyRunner:
                         )
                         if _bf_long_allowed:
                             if _bf_long_reason == "long_entry_ignore_logic":
+                                if self.config.trading_mode != "replay":
+                                    logger.warning(
+                                        f"FORCED_ENTRY_BLOCKED_PRIOR_DAY_TICK [LONG] | strike={label.value} "
+                                        f"| bar_time={bar_time.isoformat()} "
+                                        f"| reason=backfill_today_bar_deferred_to_tick_loop"
+                                    )
+                                    continue
                                 strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
         
@@ -2937,7 +2972,19 @@ class StrategyRunner:
         return "NoTrade"
 
     async def _square_off_all(self) -> None:
-        """Square off all active positions."""
+        """Square off all active PAPER positions on engine stop.
+
+        LIVE mode is rejected — broker position reconciliation requires place_order(),
+        get_order_status(), and fill confirmation, none of which exist yet. LIVE restart
+        must be reconciled manually via broker order book, not auto-closed here.
+        """
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                "LIVE_SQUAREOFF_REJECTED | reason=LIVE_SQUAREOFF_REQUIRES_EXECUTION_ADAPTER"
+                " | LIVE restart must reconcile broker positions — no auto-close performed."
+            )
+            return
+
         now = datetime.now(MARKET_TZ)
         date_str = now.strftime("%Y-%m-%d")
         from app.strategy.types import ExitReason
