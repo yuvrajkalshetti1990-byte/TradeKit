@@ -39,7 +39,10 @@ pythonbackend/data/access-token.json
 pythonbackend/data/security-master.json
 pythonbackend/data/security-master.zip
 pythonbackend/data/straddle-history.json
-pythonbackend/data/sm-extract/
+# Ignore generated sm-extract contents, but TRACK the Fyers symbol master CSV
+# (deploys need it; loader searches data/sm-extract/CompactScrip.csv).
+pythonbackend/data/sm-extract/*
+!pythonbackend/data/sm-extract/CompactScrip.csv
 pythonbackend/data/security-master-temp/
 
 
