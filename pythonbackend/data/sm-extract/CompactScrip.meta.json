@@ -1,0 +1,11 @@
+{
+  "source": "FYERS",
+  "generatedAt": "2026-06-03T15:02:53.617974+00:00",
+  "replacedAt": "2026-06-03T15:02:54.093790+00:00",
+  "sourceUrls": [
+    "https://public.fyers.in/sym_details/NSE_FO.csv",
+    "https://public.fyers.in/sym_details/BSE_FO.csv"
+  ],
+  "rowCount": 16714,
+  "checksum": "b7e5a5adcd9047d3ab36fc1256ddf5e46a12410e00eec08702c8d626a25a3ebf"
+}

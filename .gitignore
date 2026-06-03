@@ -39,11 +39,16 @@ pythonbackend/data/access-token.json
 pythonbackend/data/security-master.json
 pythonbackend/data/security-master.zip
 pythonbackend/data/straddle-history.json
-# Ignore generated sm-extract contents, but TRACK the Fyers symbol master CSV
-# (deploys need it; loader searches data/sm-extract/CompactScrip.csv).
+# Ignore generated sm-extract contents, but TRACK the active Symbol Master CSV
+# and its provenance sidecar (deploys need both; loader searches
+# data/sm-extract/CompactScrip.csv, health endpoint reads CompactScrip.meta.json).
 pythonbackend/data/sm-extract/*
 !pythonbackend/data/sm-extract/CompactScrip.csv
+!pythonbackend/data/sm-extract/CompactScrip.meta.json
 pythonbackend/data/security-master-temp/
+# SM2A/SM2B local artifacts — generated output + timestamped backups (not tracked).
+pythonbackend/data/sm-generated/
+pythonbackend/data/sm-backups/
 
 
 # ── OS / Editor ───────────────────────────────────────────────

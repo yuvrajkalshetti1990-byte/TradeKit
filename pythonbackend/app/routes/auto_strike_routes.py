@@ -357,6 +357,96 @@ def _resolve_expiry(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# MC3 — Session/holiday eligibility (reuses MC1/MC2 market_session; no duplication)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _session_eligibility(
+    idx: str, reference_mode: str, at_dt: datetime | None
+) -> tuple[dict[str, Any], str | None]:
+    """Build the read-only sessionEligibility block + a LIVE_QUOTE block code.
+
+    Returns (eligibility_dict, live_block_code). live_block_code is non-None only
+    when referenceMode=LIVE_QUOTE must be hard-blocked (session/holiday/source).
+    MANUAL is never hard-blocked here — it only accrues advisory warnings.
+    """
+    import app.models.market_session as msession
+
+    ses = msession.compute_session_state(idx, at_dt)  # index already validated
+    state = ses["sessionState"]
+    caps = ses["capabilities"]
+    is_holiday = ses["isHoliday"]
+    hss = ses["holidaySourceStatus"]
+    mode = (reference_mode or "").strip().upper()
+    warnings: list[str] = list(ses["warnings"])  # carries BSE_HOLIDAY_CALENDAR_MISSING
+
+    in_ref_window = state in ("PRE_OPEN_REFERENCE", "NORMAL_OPEN")
+    session_eligible = (
+        in_ref_window
+        and is_holiday is not True
+        and hss == "AVAILABLE"
+        and bool(caps["autoStrikeReferenceAllowed"])
+    )
+
+    # Reason code (also drives advisory warnings + LIVE block).
+    if is_holiday is True:
+        reason = "EXCHANGE_HOLIDAY"
+    elif hss != "AVAILABLE":
+        reason = "HOLIDAY_SOURCE_UNAVAILABLE"
+    elif state == "CLOSED":
+        reason = "MARKET_CLOSED_FOR_REFERENCE"
+    elif state == "PRE_OPEN_COLLECTION":
+        reason = "PRE_OPEN_REFERENCE_NOT_STARTED"
+    elif state == "POST_CLOSE":
+        reason = "POST_CLOSE_REFERENCE_BLOCKED"
+    elif state == "PRE_OPEN_REFERENCE":
+        reason = "PRE_OPEN_REFERENCE_WINDOW"
+    elif state == "NORMAL_OPEN":
+        reason = "NORMAL_OPEN"
+    else:
+        reason = state
+
+    # Advisory warnings (informational for both modes; MANUAL is not blocked).
+    if is_holiday is True:
+        warnings.append("EXCHANGE_HOLIDAY")
+    if hss != "AVAILABLE":
+        warnings.append("HOLIDAY_SOURCE_UNAVAILABLE")
+    if state == "CLOSED":
+        warnings.append("MARKET_CLOSED_FOR_REFERENCE")
+    elif state == "PRE_OPEN_COLLECTION":
+        warnings.append("PRE_OPEN_REFERENCE_NOT_STARTED")
+    elif state == "POST_CLOSE":
+        warnings.append("POST_CLOSE_REFERENCE_BLOCKED")
+    if not session_eligible:
+        warnings.append("MANUAL_REFERENCE_OUTSIDE_REFERENCE_WINDOW")
+
+    # LIVE_QUOTE hard-block code (None = proceed to quote fetch).
+    live_block: str | None = None
+    if mode == "LIVE_QUOTE":
+        if is_holiday is True:
+            live_block = "EXCHANGE_HOLIDAY"
+        elif hss != "AVAILABLE":
+            live_block = "HOLIDAY_SOURCE_UNAVAILABLE"
+        elif not session_eligible:
+            live_block = "AUTO_STRIKE_REFERENCE_NOT_ALLOWED"
+
+    elig = {
+        "index": idx,
+        "exchange": ses["exchange"],
+        "sessionState": state,
+        "isHoliday": is_holiday,
+        "holidaySourceStatus": hss,
+        "autoStrikeReferenceAllowed": caps["autoStrikeReferenceAllowed"],
+        "strategyEntryAllowed": caps["strategyEntryAllowed"],
+        "openAnchorAllowed": caps["openAnchorAllowed"],
+        "referenceMode": mode,
+        "referenceAllowed": session_eligible,
+        "reason": reason,
+        "warnings": sorted(set(warnings)),
+    }
+    return elig, live_block
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # PART B — Auto strike resolver preview
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -370,10 +460,22 @@ async def auto_strikes_preview(
     referenceTime: str = "09:08",
     atmStep: int | None = None,
     ladderMode: str = "NIFTY_50_ATM_100_LADDER",
+    at: str | None = None,
 ) -> dict[str, Any]:
     idx = (index or "").strip().upper()
     if idx not in _SUPPORTED_INDICES:
         return _err("UNSUPPORTED_INDEX", f"Unsupported index: {index}", supported=sorted(_SUPPORTED_INDICES))
+
+    # ── Optional dry-test timestamp (affects session eligibility ONLY) ────────
+    at_dt: datetime | None = None
+    if at:
+        try:
+            at_dt = datetime.fromisoformat(at)
+        except ValueError:
+            return _err("INVALID_AT_TIMESTAMP", f"`at` is not a valid ISO-8601 timestamp: {at}")
+
+    # ── Session/holiday eligibility (MC3, read-only) ──────────────────────────
+    session_elig, live_block = _session_eligibility(idx, referenceMode, at_dt)
 
     # ── Master must be loaded for symbol validation + expiry resolution ───────
     ok, load_err = sm.ensure_loaded()
@@ -385,6 +487,7 @@ async def auto_strikes_preview(
             f"Symbol master not available: {load_err}",
             masterStatus=master_status,
             masterInfo=info,
+            sessionEligibility=session_elig,
         )
 
     warnings: list[str] = []
@@ -393,13 +496,31 @@ async def auto_strikes_preview(
     expiry_date, expiry_err = _resolve_expiry(idx, expiryMode, customExpiry)
     if expiry_err is not None:
         expiry_err["masterStatus"] = master_status
+        expiry_err["sessionEligibility"] = session_elig
         return expiry_err
+
+    # ── LIVE_QUOTE session/holiday hard-block (MC3, before quote fetch) ───────
+    if live_block is not None:
+        _msg = {
+            "EXCHANGE_HOLIDAY": "Exchange holiday — LIVE_QUOTE auto-strike reference is not allowed.",
+            "HOLIDAY_SOURCE_UNAVAILABLE": "Holiday calendar unavailable for this exchange — "
+                                          "LIVE_QUOTE reference cannot be confirmed safe.",
+            "AUTO_STRIKE_REFERENCE_NOT_ALLOWED": "Auto-strike reference is not allowed in the current "
+                                                 "session window (LIVE_QUOTE).",
+        }.get(live_block, "LIVE_QUOTE reference not allowed in the current session.")
+        return _err(
+            live_block, _msg,
+            masterStatus=master_status,
+            expiry=expiry_date.isoformat() if expiry_date else None,
+            sessionEligibility=session_elig,
+        )
 
     # ── Resolve reference price ───────────────────────────────────────────────
     reference, ref_err = _resolve_reference_price(idx, referenceMode, manualReferencePrice, referenceTime)
     if ref_err is not None:
         ref_err["masterStatus"] = master_status
         ref_err["expiry"] = expiry_date.isoformat() if expiry_date else None
+        ref_err["sessionEligibility"] = session_elig
         return ref_err
 
     # ── ATM + ladder ──────────────────────────────────────────────────────────
@@ -488,6 +609,7 @@ async def auto_strikes_preview(
                 "status": overall,
             },
             "masterStatus": master_status,
+            "sessionEligibility": session_elig,
             "warnings": warnings,
         },
     }

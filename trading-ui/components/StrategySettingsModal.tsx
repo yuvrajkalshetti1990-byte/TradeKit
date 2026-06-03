@@ -50,6 +50,22 @@ interface ResolvedStrikeRow {
   validationStatus: 'PASS' | 'FAIL';
 }
 
+// MC3 — read-only session/holiday eligibility attached to preview responses.
+interface SessionEligibility {
+  index: string;
+  exchange: string;
+  sessionState: string;
+  isHoliday: boolean | null;
+  holidaySourceStatus: string;
+  autoStrikeReferenceAllowed: boolean;
+  strategyEntryAllowed: boolean;
+  openAnchorAllowed: boolean;
+  referenceMode: string;
+  referenceAllowed: boolean;
+  reason: string;
+  warnings: string[];
+}
+
 interface AutoStrikePreviewData {
   index: string;
   mode: string;
@@ -72,6 +88,7 @@ interface AutoStrikePreviewData {
     status: 'PASS' | 'FAIL';
   };
   masterStatus: string;
+  sessionEligibility?: SessionEligibility;
   warnings: string[];
 }
 
@@ -82,7 +99,7 @@ type ExpiriesResponse =
 
 type AutoStrikePreviewResponse =
   | { status: 'success'; data: AutoStrikePreviewData }
-  | { status: 'error'; errorCode: string; message: string };
+  | { status: 'error'; errorCode: string; message: string; sessionEligibility?: SessionEligibility };
 
 const TradeExecutionPopup = ({ isOpen, onClose, tradeType, selectedStrike }: TradeExecutionPopupProps) => {
   const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT' | 'SL' | 'SL-M'>('MARKET');
@@ -313,6 +330,7 @@ export default function StrategySettingsModal({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewData, setPreviewData] = useState<AutoStrikePreviewData | null>(null);
   const [previewError, setPreviewError] = useState<{ code: string; message: string } | null>(null);
+  const [sessionElig, setSessionElig] = useState<SessionEligibility | null>(null);
   const [appliedMsg, setAppliedMsg] = useState<string | null>(null);
 
   // Logic Settings
@@ -380,6 +398,7 @@ export default function StrategySettingsModal({
     // Reset any prior preview when index changes — stale strikes would mislead.
     setPreviewData(null);
     setPreviewError(null);
+    setSessionElig(null);
     setAppliedMsg(null);
     (async () => {
       setExpiriesError(null);
@@ -410,6 +429,7 @@ export default function StrategySettingsModal({
     setPreviewLoading(true);
     setPreviewError(null);
     setPreviewData(null);
+    setSessionElig(null);
     setAppliedMsg(null); // stale "applied" confirmation must not linger across previews
     try {
       const params = new URLSearchParams({
@@ -429,8 +449,10 @@ export default function StrategySettingsModal({
       const json: AutoStrikePreviewResponse = await res.json();
       if (json.status === 'success') {
         setPreviewData(json.data);
+        setSessionElig(json.data.sessionEligibility ?? null);
       } else {
         setPreviewError({ code: json.errorCode, message: json.message });
+        setSessionElig(json.sessionEligibility ?? null);
       }
     } catch (err) {
       setPreviewError({
@@ -1230,10 +1252,63 @@ export default function StrategySettingsModal({
                         </button>
                       </div>
 
+                      {/* MC3 — Session/holiday eligibility status block */}
+                      {sessionElig && (
+                        <div
+                          className={`text-[11px] rounded px-3 py-2 border ${
+                            sessionElig.referenceAllowed
+                              ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                              : 'text-amber-300 bg-amber-500/10 border-amber-500/30'
+                          }`}
+                        >
+                          <div className="font-medium mb-1">
+                            {(() => {
+                              switch (sessionElig.sessionState) {
+                                case 'PRE_OPEN_REFERENCE':
+                                  return 'Reference window open. Auto-strike reference is allowed.';
+                                case 'PRE_OPEN_COLLECTION':
+                                  return 'Waiting for reference window. Preview is manual/test only until 09:08.';
+                                case 'NORMAL_OPEN':
+                                  return 'Normal market session. Reference capture is allowed, but engine may already be running.';
+                                case 'HOLIDAY':
+                                  return 'Exchange holiday. Auto-strike reference should not be used for live workflow.';
+                                case 'CLOSED':
+                                case 'POST_CLOSE':
+                                  return 'Market session is closed. Manual preview is allowed for testing only.';
+                                default:
+                                  return `Session: ${sessionElig.sessionState}`;
+                              }
+                            })()}
+                          </div>
+                          <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[#9aa0aa]">
+                            <span>Session: <strong className="text-[#d1d4dc]">{sessionElig.sessionState}</strong></span>
+                            <span>Exchange: {sessionElig.exchange}</span>
+                            <span>Ref allowed: <strong>{sessionElig.referenceAllowed ? 'YES' : 'NO'}</strong></span>
+                            <span>Holiday src: {sessionElig.holidaySourceStatus}</span>
+                            <span>Reason: {sessionElig.reason}</span>
+                          </div>
+                          {sessionElig.holidaySourceStatus !== 'AVAILABLE' && (
+                            <div className="mt-1 text-amber-400">
+                              BSE holiday calendar missing. {sessionElig.index} session eligibility is incomplete.
+                            </div>
+                          )}
+                          {sessionElig.warnings.length > 0 && (
+                            <div className="mt-1 text-[10px] text-amber-400/90">
+                              {sessionElig.warnings.join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {/* Apply confirmation — form-only, NOT saved */}
                       {appliedMsg && (
                         <div className="text-[12px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded px-3 py-2">
                           {appliedMsg}
+                          {sessionElig && !sessionElig.referenceAllowed && (
+                            <div className="mt-1 text-amber-300">
+                              Applied strikes are from manual/test preview. Review before Save.
+                            </div>
+                          )}
                         </div>
                       )}
 

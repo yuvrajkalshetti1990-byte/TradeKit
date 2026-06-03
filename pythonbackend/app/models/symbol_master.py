@@ -172,6 +172,75 @@ def find_master_file() -> tuple[bool, str | None]:
     return False, None
 
 
+# Columns the parser (_load_from_file) depends on. Used by the read-only
+# health endpoint to verify the CSV shape without re-parsing.
+REQUIRED_COLUMNS: tuple[str, ...] = (
+    "trading_symbol",
+    "company_name",
+    "expiry",
+    "strike",
+    "tick_size",
+    "lot_size",
+    "instrument_name",
+    "option_type",
+    "exchange",
+)
+
+
+def resolved_path() -> Path | None:
+    """Public read-only accessor for the resolved master file path (or None)."""
+    return _resolve_path()
+
+
+def header_columns() -> list[str]:
+    """Read ONLY the CSV header row from disk (no full parse, no cache).
+
+    Returns [] if the file is missing or unreadable. Read-only.
+    """
+    path = _resolve_path()
+    if path is None:
+        return []
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            return next(csv.reader(fh), [])
+    except Exception:  # noqa: BLE001 — health endpoint must never raise
+        return []
+
+
+def raw_data_row_count() -> int:
+    """Count CSV data rows on disk (excludes header). -1 if file missing/unreadable.
+
+    Disk read — independent of the module cache. Used for file-health row count.
+    """
+    path = _resolve_path()
+    if path is None:
+        return -1
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            n = sum(1 for _ in fh)
+        return max(n - 1, 0)  # minus header
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def index_option_rows(index_root: str) -> list[tuple["date | None", float, str]]:
+    """Read-only: (expiry_date, strike, option_type) tuples for an index.
+
+    Matched case-insensitively against the CSV company_name column. Uses the
+    module cache — call ensure_loaded() first. Returns [] if not loaded.
+    Does NOT trigger loading and does NOT mutate anything.
+    """
+    if _master_cache is None:
+        return []
+    root = (index_root or "").strip().upper()
+    out: list[tuple[date | None, float, str]] = []
+    for row in _master_cache.values():
+        if (row.company_name or "").strip().upper() != root:
+            continue
+        out.append((parse_expiry(row.expiry), row.strike, (row.option_type or "").strip().upper()))
+    return out
+
+
 def parse_expiry(expiry_str: str) -> date | None:
     """Parse a CSV expiry string ("09-Jun-2026") into a date. Returns None on failure."""
     s = (expiry_str or "").strip()
