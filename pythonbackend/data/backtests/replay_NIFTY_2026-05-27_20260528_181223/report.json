@@ -1,0 +1,42 @@
+{
+  "run_id": "replay_NIFTY_2026-05-27_20260528_181223",
+  "index": "NIFTY",
+  "date": "2026-05-27",
+  "simulated": true,
+  "trades": [],
+  "headline_pnl": null,
+  "trade_simulation_trusted": false,
+  "data_quality_status": "FAIL",
+  "warmup_status": "FAIL",
+  "parity_status": "PARTIAL",
+  "parity_validated": false,
+  "indicator_parity_status": "NOT_ENOUGH_DATA",
+  "orchestration_parity_status": "PARTIAL",
+  "signal_parity_status": "NOT_ENOUGH_DATA",
+  "candleSource": "REST",
+  "candleSourceMode": "exploratory",
+  "sourceMismatchRisk": "HIGH",
+  "replayMatchesLiveRecorded": null,
+  "reconciliationRunId": null,
+  "strikes_loaded": 0,
+  "indicator_bars_total": 0,
+  "warmup_bars_total": 0,
+  "warnings": [
+    "NO_USABLE_STRIKE_DATA"
+  ],
+  "next_required_fixtures": [
+    "live DB closed trades for NIFTY 2026-05-27 (entry/exit timestamps, exit reasons)",
+    "trade-orchestration loop with entry/exit/no-reentry steps (Phase 5.3)"
+  ],
+  "files_generated": [
+    "config_snapshot.json",
+    "data_quality.json",
+    "indicator_replay.json",
+    "parity_report.json",
+    "signal_parity.json",
+    "run_metadata.json",
+    "report.json",
+    "golden_fixture_used.json"
+  ],
+  "note": "Phase 5.2: data + warmup + indicator parity (strict) + orchestration parity + signal parity. No trade simulation. trade_simulation_trusted=false; headline_pnl=null until candle source reconciliation and orchestration parity (entry/exit) close. Historical REST candles are labeled exploratory until they are reconciled against live-recorded candles."
+}

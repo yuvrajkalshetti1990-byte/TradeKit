@@ -14,6 +14,8 @@ from app.routes.manual_trade_routes import router as manual_trade_router
 from app.routes.mtm_routes import router as mtm_router
 from app.routes.market_data_health_routes import router as market_data_health_router
 from app.routes.broker_readiness_routes import router as broker_readiness_router
+from app.routes.symbol_validate_routes import router as symbol_validate_router
+from app.routes.backtest_routes import router as backtest_router
 
 
 from db.database import init_db
@@ -62,6 +64,8 @@ app.include_router(manual_trade_router)
 app.include_router(mtm_router)
 app.include_router(market_data_health_router)
 app.include_router(broker_readiness_router)
+app.include_router(symbol_validate_router)
+app.include_router(backtest_router)
 
 
 @app.get("/")

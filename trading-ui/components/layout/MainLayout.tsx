@@ -98,11 +98,11 @@ const MainLayout: React.FC<Props> = ({ children }) => {
         onClose={() => setIsSettingsOpen(false)}
       />
 
-      {/* Strategy Settings Modal with Trading Tab */}
-      <StrategySettingsModal 
+      {/* Strategy Settings Modal — opens on the Inputs tab by default */}
+      <StrategySettingsModal
         isOpen={isStrategyOpen}
         onClose={() => setIsStrategyOpen(false)}
-        defaultTab="trading"
+        defaultTab="inputs"
       />
     </div>
   );

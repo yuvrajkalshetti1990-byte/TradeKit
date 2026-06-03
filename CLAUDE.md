@@ -1,567 +1,231 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-05-26 (Session 19)
-
-# Project Operating Rules — Trading Platform
-
-You are working on a trading platform. Do not treat this repo as isolated code cleanup.
-
-Your job is to protect trading correctness, live-data ownership, Pine parity, P&L truth, and future broker-safety.
-
-Do not broaden scope. Do not refactor casually. Do not modify working logic unless explicitly requested.
+> Last updated: 2026-05-28 (Session 19 content; structure-optimized pass)
 
 ---
 
-## 1. Business Priority Order
+## Mission
 
-The priority order is fixed:
+This is a production trading platform, not a collection of isolated components — never treat it as isolated code cleanup. Your job is to protect this chain, in this order of importance:
 
-1. Live option feed into the main table
+`valid market data → valid strategy state → valid trade decision → valid entry/exit record → valid P&L → safe user-facing UI`
+
+Truth of live data and P&L correctness outweighs UI cosmetics. Do not broaden scope or modify working logic unless explicitly requested. Do not refactor unless required for the requested fix; explain necessity before changing.
+
+---
+
+## 1. Priority Ladder & Stop-Work Rule
+
+Fixed priority (highest first):
+
+1. Live option feed into the main table **(P0)**
 2. Valid strategy state
 3. Valid entry/exit creation into the P&L table
 4. QTP/manual PAPER validation
 5. MTM / account-level P&L controls and display correctness
-6. Chart/settings/UI polish
+6. Chart / settings / UI polish
 7. Broker auth / LIVE execution roadmap
 
-If a higher-priority layer is broken, do not spend time on lower-priority work.
+**Rule:** if a higher-priority layer is broken, STOP all lower-priority work and fix the higher layer first. If asked to work on a lower layer while a higher one is broken, call it out and hold.
 
 Examples:
 
-- If the main table live feed is broken, do not work on QTP, chart, settings, MTM, broker auth, or UI polish.
-- If P&L ownership is broken, do not work on chart polish.
-- If QTP/manual trade ownership is not proven, do not start LIVE execution work.
+- Main table live feed broken → do not touch QTP, chart, settings, MTM, broker auth, or UI polish. Fix the live-feed ownership chain first.
+- P&L ownership broken → do not touch chart polish.
+- QTP/manual ownership not proven → do not start LIVE execution work.
+- Say: "HOLD chart/settings work. Main table live feed is broken."
+
+MTM (layer 5) must not be built on unreliable trade/P&L state — layers 1–4 must be valid first.
 
 ---
 
 ## 2. Ownership-Chain Audit Methodology
 
-Always audit using:
-
-```text
-source → transformation → consumer
-
-For trading-data issues, trace:
-
-Config
-→ Runtime state
-→ Subscription
-→ Fyers REST/WS source
-→ Cache
-→ Transform
-→ API
-→ UI
-→ Safety / P&L
-Required Layer Checks
-Config
-
-Verify:
-
-selected index
-expiry
-strikes
-lots
-mode
-calcMode
-enabled scopes
-trading windows
-Runtime State
-
-Verify:
-
-StrikeState.strike_price
-CE/PE symbols
-CE/PE/LTP values
-lSig
-lSigLong
-banked
-pnlPoints
-forcedEntryUsed
-indicator readiness
-Subscription
-
-Verify:
-
-exact Fyers CE/PE symbols subscribed
-symbol count
-rejected symbols
-invalid_symbols errors
-WS_STARTED logs
-Fyers Source
-
-Verify:
-
-REST quote result
-WS raw payload
-symbol master if symbol validity is in question
-last traded time
-volume
-LTP
-Cache
-
-Verify:
+Always audit along **source → transformation → consumer**.
 
-_ltp_cache
-_ltt_cache
-_vol_cache
-raw WS symbol key equals cache key
-cache key equals _tick_update() lookup key
-Transform
+For trading-data issues, trace the full chain:
 
-Verify:
+`Config → Runtime state → Subscription → Fyers REST/WS source → Cache → Transform → API → UI → Safety/P&L`
 
-_tick_update() writes:
-strike.ce_close
-strike.pe_close
-strike.close
-candle processing writes:
-day_open
-OHLC
-indicators
-API
+Per-layer checks:
 
-Verify:
+- **Config**: selected index, expiry, strikes, lots, mode, calcMode, enabled scopes, trading windows.
+- **Runtime state**: `StrikeState.strike_price`, CE/PE symbols, CE/PE/LTP values, `lSig`, `lSigLong`, `banked`, `pnlPoints`, `forcedEntryUsed`, indicator readiness.
+- **Subscription**: exact Fyers CE/PE symbols subscribed, symbol count, rejected symbols, `invalid_symbols` errors, `WS_STARTED` logs.
+- **Fyers source**: REST quote result, WS raw payload, symbol master (if validity in question), last traded time, volume, LTP.
+- **Cache**: `_ltp_cache`, `_ltt_cache`, `_vol_cache`; raw WS symbol key == cache key == `_tick_update()` lookup key.
+- **Transform**: `_tick_update()` writes `strike.ce_close / pe_close / close`; candle processing writes `day_open`, OHLC, indicators.
+- **API**: `/api/v1/strategy/table-snapshot` and `/api/v1/strategy/status` values match backend runtime truth.
+- **UI**: frontend reads correct API fields; no hardcoded/fallback zero rows hiding backend failures; no frontend-calculated strategy indicators; no frontend price used for strategy entries.
+- **Safety/P&L**: no entries from zero/missing live data; no invalid-symbol entries; QTP/manual trades do not mix into auto P&L table; P&L row matches backend truth; DB trade truth and runtime/API/UI state agree.
 
-/api/v1/strategy/table-snapshot
-/api/v1/strategy/status
-values match backend runtime truth
-UI
+---
 
-Verify:
+## 3. Runtime Path Separation
 
-frontend reads correct API fields
-no hardcoded/fallback zero rows hiding backend failures
-no frontend-calculated strategy indicators
-no frontend price used for strategy entries
-Safety / P&L
+Do not assume one runtime path proves another. Separate, and validate each relevant path:
 
-Verify:
+- Live tick path
+- Bootstrap/backfill path
+- Restart/rehydration path
+- Same-session exit/update path
+- Startup/session-open path (especially 09:15–09:35)
 
-no entries from zero/missing live data
-no invalid symbol entries
-no frontend price used for strategy entries
-QTP/manual trades do not mix into auto P&L table
-P&L row matches backend truth
-DB trade truth and runtime/API/UI state agree
-3. Separate Runtime Paths
+Path-specific failure examples:
 
-Do not assume one runtime path proves another.
+- A P&L bug masked after restart: DB trades rehydrate banked P&L correctly while same-session exit fails to update `StrikeState.banked`.
+- A symbol passes config validation but fails REST/WS because Fyers weekly vs monthly format differs.
+- A chart/API value is correct while runtime strategy state is stale (or vice versa).
 
-Always separate these paths when relevant:
+---
 
-Live tick path
-Bootstrap/backfill path
-Restart/rehydration path
-Same-session exit/update path
-Startup/session-open path, especially 09:15–09:35
+## 4. Evidence & Source Freshness
 
-Examples:
+Separate old findings from current proof. Do not act on stale screenshots, stale DB rows, or old logs without same-minute source comparison.
 
-A P&L bug can be masked after restart if DB trades rehydrate banked P&L correctly while same-session exit fails to update StrikeState.banked.
-A symbol can pass config validation but fail REST/WS because Fyers symbol format differs for weekly vs monthly expiry.
-A chart/API value can be correct while runtime strategy state is stale, or vice versa.
-4. Source Freshness Rules
+When evidence conflicts, reconcile across: DB trades vs DB `strike_state` vs live `/status` API vs `/table-snapshot` API vs actual UI row. Do not guess — identify which source is authoritative for the current question.
 
-Separate old findings from current proof.
+---
 
-Do not act on stale screenshots, stale DB rows, or old logs without same-minute source comparison.
+## 5. Fyers Symbol / Expiry Rules
 
-When evidence conflicts, reconcile:
+A valid expiry date does NOT guarantee a valid compact weekly Fyers symbol. Symbol generation must distinguish weekly vs monthly:
 
-DB trades
-vs
-DB strike_state
-vs
-live /status API
-vs
-/table-snapshot API
-vs
-actual UI row
+- **Monthly**: `{YY}{MON}` → e.g. `NSE:NIFTY26MAY23450CE`
+- **Weekly-only**: compact `{YY}{M}{DD}` → e.g. `NSE:NIFTY2660223450CE`
 
-If reports conflict, do not guess. Identify which source is authoritative for the current question.
+For zero option rows or Fyers `-300 Invalid symbol`: (1) check the generated symbol, (2) validate against Fyers symbol master or REST quote, (3) only then debug WS/cache/UI. Do not blame WebSocket or frontend before proving symbol validity.
 
-5. Fyers Symbol / Expiry Rules
+---
 
-A valid expiry date does not guarantee the compact weekly Fyers symbol format.
+## 6. Strike Initialization Rule
 
-Fyers option symbol generation must distinguish weekly vs monthly expiries.
+`StrikeState.strike_price` must be seeded from config after `reset_state()`. Do not rely on backfill success to set it.
 
-Monthly Expiry
+Ownership: `config.strikes[label].price` → `StrikeState.strike_price` → `build_fyers_symbol()` → WS subscription → tick cache → main table.
 
-Monthly contracts use:
+Failure pattern to avoid: `strike_price = 0` → `_start_ws()` skips the strike → no CE/PE subscription → no tick cache → main table shows 0.
 
-{YY}{MON}
+---
 
-Example:
+## 7. Main Table Live Feed (P0)
 
-NSE:NIFTY26MAY23450CE
-Weekly-Only Expiry
+The main table must show backend-owned live option values: configured strike, CE LTP, PE LTP, combined LTP, open/day-open when available, indicator values when ready.
 
-Weekly-only contracts use compact:
+If CE/PE/LTP is zero or missing, this is a P0 break — fix the live-feed ownership chain first (see §1 stop-work rule, §2 audit chain, §6 strike init).
 
-{YY}{M}{DD}
+---
 
-Example:
+## 8. P&L Ownership Rules
 
-NSE:NIFTY2660223450CE
-Required Validation
+DB trade truth and runtime/API/UI P&L can diverge — validate all layers.
 
-For zero option rows or Fyers -300 Invalid symbol:
+Chain: `entry/exit decision → trade record → DB trades.realized_pnl → StrikeState.banked / pnlPoints → /status API → P&L table UI`.
 
-Check generated symbol.
-Validate against Fyers symbol master or REST quote.
-Only then debug WS/cache/UI.
+**Same-session exit** (trade closes in a running session): DB trade closes; `realized_pnl` correct; `StrikeState.banked` updates immediately; `pnlPoints` reflects banked when flat; UI row updates without restart.
 
-Do not blame WebSocket or frontend before proving symbol validity.
+**Restart/rehydration**: same-day closed strategy trades reseed per-strike banked points; do not double-count; do not include QTP/manual PAPER trades in auto strategy P&L.
 
-6. Strike Initialization Rule
+A bug can be masked by restart/rehydration — always validate BOTH immediate post-exit state AND after-restart rehydrated state.
 
-StrikeState.strike_price must be seeded from config after reset_state().
+---
 
-Do not rely on backfill success to set strike_price.
+## 9. Pine-to-Python Parity Rules
 
-Failure pattern to avoid:
+Pine Script behavior is authoritative (see Architecture Law #3 and Parity Certification Gates). Do not invent Pine behavior.
 
-StrikeState.strike_price = 0
-↓
-_start_ws() skips strike
-↓
-no CE/PE subscription
-↓
-no tick cache
-↓
-main table shows 0
+If Pine has an input with no consumer: keep the UI control visible, do not implement fake behavior, mark it held/future unless the user approves a SYSTEM_ENHANCEMENT spec. Example: "Show Mom. Labels" is a Pine input with no proven label consumer — do not invent momentum labels without exact approved rules.
 
-Expected ownership:
+Label open parity items explicitly. Example (OPEN): auto volume source mismatch — Pine uses chart built-in volume, Python uses synthetic CE+PE straddle volume; needs TradingView/export evidence.
 
-config.strikes[label].price
-↓
-StrikeState.strike_price
-↓
-build_fyers_symbol()
-↓
-WS subscription
-↓
-tick cache
-↓
-main table
-7. Main Table Live Feed Rules
+---
 
-Main table live feed is P0.
+## 10. UI / Product Honesty Rules
 
-The main table must show backend-owned live option values:
+Do not remove existing UI elements unless explicitly asked. Do not silently fake behavior.
 
-configured strike
-CE LTP
-PE LTP
-combined LTP
-open/day-open when available
-indicator values when ready
+If a control is not backend-owned yet: keep it visible, disable if unsafe, add a tooltip, mark future-ready, explain the expected ownership path.
 
-If main table CE/PE/LTP is zero or missing:
+- QTP/manual trades are PAPER-only (see §11).
+- "Add Account / Remove" must not imply real broker auth until implemented.
+- AI Assistant must be marked preview if it uses mock/random content.
+- "PAPER / Live Data" must be used honestly — never imply true LIVE broker execution (see §13).
 
-Do not work on:
+---
 
-P&L entries
-QTP/manual trades
-chart
-settings polish
-MTM
-broker auth
+## 11. QTP / Manual Trade Rules
 
-Fix the live feed ownership chain first.
+QTP/manual trading is PAPER-only until broker fill ownership exists. Manual trades stay isolated from auto strategy trades:
 
-8. P&L Ownership Rules
+- No DB writes to the auto strategy trades table unless explicitly approved.
+- No broker orders.
+- No mutation of auto strategy state: `lSig`, `lSigLong`, `cnt_long`, `cnt_short`, `forcedEntryUsed`, `banked`, `pnlPoints`, strategy trade state.
+- Manual trades shown only in the Manual PAPER Trades section.
+- Preserve existing QTP popup UI unless user explicitly approves a UI redesign.
 
-DB trade truth and runtime/API/UI P&L can diverge. Validate all layers.
+CE/PE manual trades:
 
-Required chain:
+- QTP shows live configured strikes from table-snapshot — never hardcoded strikes.
+- User selects CE or PE leg; CE trade uses CE LTP, PE trade uses PE LTP. Never use synthetic straddle LTP for a CE/PE leg trade.
+- Row-level Trade uses the selected/current index — never hardcoded NIFTY.
 
-entry/exit decision
-↓
-trade record
-↓
-DB trades.realized_pnl
-↓
-StrikeState.banked / pnlPoints
-↓
-/status API
-↓
-P&L table UI
-Same-Session Exit Path
+---
 
-When a strategy trade closes in the same running session:
+## 12. MTM / Account-Level P&L Rules
 
-DB trade must close.
-realized_pnl must be correct.
-StrikeState.banked must update immediately.
-pnlPoints must reflect banked when flat.
-UI row must update without requiring restart.
-Restart/Rehydration Path
+MTM is layer 5 — see §1; it must not be built on unreliable trade/P&L state.
 
-After restart:
+MTM/account views must reconcile: active-trade floating P&L + closed-trade realized P&L + manual-PAPER separation + strategy P&L table truth. Do not mix manual/QTP trades into auto strategy P&L unless explicitly designed.
 
-same-day closed strategy trades must reseed per-strike banked points.
-do not double-count.
-do not include QTP/manual PAPER trades in auto strategy P&L.
-Important Lesson
+For scope semantics (ACCOUNT / STRATEGY / MANUAL), see **MTM scope semantics** under Constants & Candle Facts.
 
-A bug can be masked by restart/rehydration.
+---
 
-Always validate:
+## 13. Broker / LIVE Execution Rules
 
-immediate post-exit runtime/API state
-after-restart rehydrated state
-9. Pine-to-Python Parity Rules
+Current system is **PAPER / Live Data** — NOT true LIVE broker execution. Do not label anything as real LIVE execution until ALL of these exist: broker authentication, broker account model, `place_order()`, `get_order_status()`, `cancel_order()`, positions reconciliation, order book / trade book, CE/PE actual fill storage, partial-fill handling, restart reconciliation, fill-based P&L.
 
-Pine Script behavior is authoritative.
+Broker-specific logic lives in broker adapters. The strategy runner must NOT call broker APIs directly. Future live execution must be broker-agnostic.
 
-Do not invent Pine behavior.
+---
 
-If Pine has an input but no consumer:
+## 14. Token Discipline
 
-keep the UI control visible
-do not implement fake behavior
-mark it as held/future unless user approves a SYSTEM_ENHANCEMENT spec
+Do not re-audit already-proven areas. For every audit/task: reuse known proven facts, state what is already proven, investigate only the unresolved ownership layer, do not expand scope, do not recommend unrelated improvements. Use narrow owner-focused searches first; broaden only if the owner is unknown. Keep narrow output for narrow targets.
 
-Example:
+Example — Bad: re-audit full entry/exit logic when only P&L display is wrong. Good: compare DB trades vs DB strike_state vs /status API vs UI for the affected row only.
 
-Show Mom. Labels exists in Pine input but had no proven Pine label consumer.
-Do not invent momentum labels unless user approves exact rules.
+---
 
-Open parity items must be explicitly labeled.
+## 15. Output Templates
 
-Example:
+**Audits** — return: Current target / Known proven facts reused / Ownership chain checked / Exact failing layer / Evidence / Required fix or no fix / Files involved / Blast radius / Regression risk. No broad commentary. Never say PASS unless current evidence proves it.
 
-Auto volume source mismatch:
-Pine uses chart built-in volume.
-Python uses synthetic CE+PE straddle volume.
-Status: OPEN, needs TradingView/export evidence.
-10. UI/Product Rules
+**Implementation reports** — return: Files changed / Before → After / Ownership chain / Validation / What was not touched / Blast radius / Regression risk.
 
-Do not remove existing UI elements unless explicitly asked.
+**Conflicting evidence** — return: Conflict / Source A / Source B / Current same-minute source of truth / Decision / Next action.
 
-If a control is not backend-owned yet:
+---
 
-keep it visible
-disable it if unsafe
-add tooltip
-mark future-ready
-explain expected ownership path
+## 16. Do-Not-Touch / Frozen Boundaries
 
-Do not silently fake behavior.
+Three tiers — respect all:
 
-Examples:
+**(a) FROZEN (Session 8 — do not modify without explicit user instruction):**
 
-QTP/manual trades are PAPER-only until broker fill ownership exists.
-Add Account / Remove should not imply real broker auth until implemented.
-AI Assistant must be marked preview if using mock/random content.
-PAPER / Live Data must be used honestly. Do not imply true LIVE broker execution.
-11. QTP / Manual Trade Rules
+- Execution guard logic (`entry_engine.py`).
+- DB persistence logic (`db/models.py`, `db/database.py`).
+- `strategy_runner.py` rehydration block — *position* rehydration (lSig, banked, active_trades) is frozen. The P&L seeding block was intentionally restructured in Sessions 13–14 and is NOT frozen.
 
-QTP/manual trading is PAPER-only until broker fill ownership exists.
+**(b) Do not modify unless the task explicitly requires it:** strategy entry logic, strategy exit logic, indicator formulas, candle construction, DB schema, broker adapters, LIVE execution logic, auto strategy P&L formula, Pine parity logic, QTP/manual trade path (when out of scope), chart logic (when out of scope).
 
-Manual trades must remain isolated from auto strategy trades.
+**(c) High-risk — run BlastContext first** (see BlastContext Rules): `strategy_runner.py`, `entry_engine.py`, `indicator_model.py`, `incremental_engine.py`, `regime_engine.py`, `trade_state.py`.
 
-Manual trade rules:
-
-no DB writes to auto strategy trades table unless explicitly approved
-no broker orders
-no mutation to auto strategy state:
-lSig
-lSigLong
-cnt_long
-cnt_short
-forcedEntryUsed
-banked
-pnlPoints
-strategy trade state
-manual trades must be shown only in Manual PAPER Trades section
-
-Future QTP work must preserve existing popup UI where possible.
-
-For CE/PE manual trades:
-
-QTP must show live configured strikes from table-snapshot, not hardcoded strikes.
-User must select CE or PE leg.
-CE trade uses CE LTP.
-PE trade uses PE LTP.
-Do not use synthetic straddle LTP for CE/PE leg trade.
-Row-level Trade must use selected/current index, not hardcoded NIFTY.
-12. MTM / Account-Level P&L Rules
-
-MTM comes after:
-
-main table live feed is valid
-strategy state is valid
-P&L entry/exit ownership is correct
-QTP/manual PAPER validation is done
-
-MTM must not be built on unreliable trade/P&L state.
-
-MTM/account-level views must reconcile:
-
-active trade floating P&L
-+
-closed trade realized P&L
-+
-manual PAPER trade separation
-+
-strategy P&L table truth
-
-Do not mix manual/QTP trades into auto strategy P&L unless explicitly designed.
-
-13. Broker / LIVE Execution Rules
-
-Current system is:
-
-PAPER / Live Data
-
-It is not true LIVE broker execution.
-
-Do not label anything as real LIVE execution until all of this exists:
-
-broker authentication
-broker account model
-place_order()
-get_order_status()
-cancel_order()
-positions reconciliation
-order book / trade book
-CE/PE actual fill storage
-partial-fill handling
-restart reconciliation
-fill-based P&L
-
-Broker-specific logic belongs in broker adapters.
-
-Strategy runner must not call broker APIs directly.
-
-Future live execution must be broker-agnostic.
-
-14. Token Discipline
-
-Avoid wasting tokens.
-
-Do not re-audit already proven areas.
-
-For every audit/task:
-
-reuse known proven facts
-state what is already proven
-investigate only unresolved ownership layer
-avoid broad grep chains unless needed
-do not expand scope
-do not recommend unrelated improvements
-
-If current target is narrow, keep output narrow.
-
-Example:
-
-Bad:
-
-Re-audit full entry/exit logic when only P&L display is wrong.
-
-Good:
-
-Compare DB trades vs DB strike_state vs /status API vs UI for the affected row only.
-15. Output Rules
-For Audits
-
-Return:
-
-Current target:
-Known proven facts reused:
-Ownership chain checked:
-Exact failing layer:
-Evidence:
-Required fix or no fix:
-Files involved:
-Blast radius:
-Regression risk:
-
-Do not write broad commentary.
-
-Do not say PASS unless current evidence proves it.
-
-For Implementation Reports
-
-Return:
-
-Files changed:
-Before → After:
-Ownership chain:
-Validation:
-What was not touched:
-Blast radius:
-Regression risk:
-For Conflicting Evidence
-
-Return:
-
-Conflict:
-Source A:
-Source B:
-Current same-minute source of truth:
-Decision:
-Next action:
-16. Default Decision Rule
-
-If live feed or P&L ownership is broken:
-
-STOP lower-priority work.
-Fix ownership chain first.
-
-If asked to work on lower-priority work while higher-priority issue is broken, call it out.
-
-Example:
-
-HOLD chart/settings work. Main table live feed is broken.
-17. Do-Not-Touch Boundary Unless Explicitly Requested
-
-Do not modify these unless the task explicitly requires it:
-
-strategy entry logic
-strategy exit logic
-indicator formulas
-candle construction
-DB schema
-broker adapters
-LIVE execution logic
-auto strategy P&L formula
-Pine parity logic
-QTP/manual trade path when not in scope
-chart logic when not in scope
-
-If a fix requires touching a high-risk area, stop and report:
-
-Required file:
-Why it must be touched:
-Risk:
-Minimal change plan:
-18. Core Product Objective
-
-This is a trading platform, not a collection of isolated components.
-
-Truth of live data and P&L correctness matters more than UI cosmetics.
-
-Always protect this chain:
-
-valid market data
-↓
-valid strategy state
-↓
-valid trade decision
-↓
-valid entry/exit record
-↓
-valid P&L
-↓
-safe user-facing UI
+If a fix requires touching any of the above, STOP and report: Required file / Why it must be touched / Risk / Minimal change plan.
 
 ---
 
@@ -628,10 +292,10 @@ cd pythonbackend && python scratch/monitor_pnl.py        # tails trades every 30
 
 ## Architecture Law (DO NOT VIOLATE)
 
-1. **Frontend is VIEW ONLY.** It consumes `GET /api/v1/strategy/table-snapshot` — nothing else.
+1. **Frontend is VIEW ONLY; the strike table is single-sourced.** The frontend never computes strategy state. The strike table's sole data source is `GET /api/v1/strategy/table-snapshot`. (Other read-only panels poll their own endpoints — `/strategy/status`, `/manual-trades`, `/mtm/summary`, `/strategy/config`; see Key Files — but none compute strategy logic.)
 2. **No dual pipelines.** One data path. Hard-remove the old path when replacing anything.
 3. **Pine parity is authoritative.** Python must match Pine Script exactly. Pine never changes to fit Python. Baseline: `pythonbackend/docs/pinescript_row.pine` (1207 lines, read-only).
-4. **No fallback logic.** No silent retries, no stale cache replay, no mock defaults.
+4. **No undocumented fallback logic.** No silent retries, no stale cache replay, no mock defaults. Existing documented fallback exceptions must not be expanded without approval. (The one documented, intentional exception — the unreachable `tick_high or tick_price` type-guard — is noted in Constants & Candle Facts.)
 5. **Engine must be deterministic.** Replay-safe, restart-safe, order-consistent.
 6. **ATM is always S3.** `is_atm = (label.value == "S3")` — never infer ATM from spot price rounding.
 
@@ -777,17 +441,17 @@ tradingUi-main 2/
 
 ## Non-negotiable Rules
 
-- Never compute indicators in the frontend.
-- Never create fallback/recovery paths.
+- Never compute indicators in the frontend (no frontend-calculated strategy indicators).
+- Never create fallback/recovery paths (see Architecture Law #4).
 - Never keep deprecated endpoints alive.
 - Any engine change requires: replay cert + restart parity + warmup verification.
-- `get_table_snapshot` is the ONLY data source for the strike table.
 - `connected` / `broker` must come from `/auth/status` — never from a broker-specific endpoint.
 - Loose audit scripts at `pythonbackend/` root (`audit_*.py`, `test_*.py`, `verify_*.py`) are not runtime — never import them from app code.
-- **FROZEN (Session 8 — do not modify without explicit user instruction):** execution guard logic (`entry_engine.py`), DB persistence logic (`db/models.py`, `db/database.py`). **`strategy_runner.py` rehydration block** — position rehydration (lSig, banked, active_trades) is frozen; P&L seeding block was intentionally restructured in Sessions 13–14 and is NOT frozen.
 - **No frontend market-hours gate.** `StartupOrchestrator` Start Engine button is enabled whenever `!isProcessing && !isStarting && !isLoading`. Do not re-add `!marketOpen` — early startup at 07:00 IST for warmup is intentional. Backend `POST /api/v1/strategy/start` has no market-hours check either.
 - **One timestamp source.** `lastDataReceivedAt` (from `/strategy/status`) is the sole data-activity timestamp displayed in the UI ("Last Data: HH:MM:SS"). Never substitute a wall-clock `new Date()` call as a proxy for real data arrival.
 - **HALTED vs STOPPED badge.** `invariant_breach: true` → `● HALTED` (red badge). `engineRunning: false && invariant_breach: false` → `■ STOPPED` (gray badge). Never show `● HALTED` for an intentional user-initiated stop.
+
+> Frozen-file boundaries (formerly listed here) now live in §16. Do-Not-Touch / Frozen Boundaries.
 
 ---
 
@@ -836,92 +500,23 @@ tradingUi-main 2/
 
 BlastContext is mandatory before any code modification.
 
-Commands:
-
 ```bash
+python3 -m blast_context.cli scan pythonbackend      # refresh graph first — not auto-updated
 python3 -m blast_context.cli radius <target_file>
 python3 -m blast_context.cli context <target_file>
 ```
 
-> **Note (Session 10):** `blast_context` depends on `tree_sitter`, which is not installed in the venv (`ModuleNotFoundError: No module named 'tree_sitter'`). If BlastContext fails, perform manual blast radius analysis: read both target files, grep all callers, enumerate signature/return-type changes, confirm no frozen files are touched.
+> **Note (Session 10):** `blast_context` depends on `tree_sitter`, which is not installed in the venv (`ModuleNotFoundError: No module named 'tree_sitter'`). If BlastContext fails, perform manual blast-radius analysis: read both target files, grep all callers, enumerate signature/return-type changes, confirm no frozen files are touched.
 
-Required output before implementation:
+Required output before implementation: change classification, affected files, impact scores, shared symbols/functions, regression risk.
 
-* Change classification
-* Affected files
-* Impact scores
-* Shared symbols/functions
-* Regression risk
+Change classification: **A** = config wiring only · **B** = bug fix · **C** = strategy behavior change · **D** = Pine parity change · **E** = infrastructure only.
 
-Change classification values:
+High-risk files (run BlastContext first, explain blast radius before modifying, do not edit unrelated files): `strategy_runner.py`, `entry_engine.py`, `indicator_model.py`, `incremental_engine.py`, `regime_engine.py`, `trade_state.py`.
 
-A = Config wiring only
-B = Bug fix
-C = Strategy behavior change
-D = Pine parity change
-E = Infrastructure only
+**Config-wiring rule** — Allowed: hardcoded value → config value (e.g. `if adx < 20` → `if adx < config.long.adx_threshold`). NOT allowed: no behavior → new behavior (e.g. adding an ADX gate where none existed).
 
-High-risk files:
-
-* strategy_runner.py
-* entry_engine.py
-* indicator_model.py
-* incremental_engine.py
-* regime_engine.py
-* trade_state.py
-
-For high-risk files:
-
-1. Run BlastContext first
-2. Explain blast radius before modifying
-3. Do not edit unrelated files
-
-Config wiring rule:
-
-Allowed:
-
-hardcoded value
-→ config value
-
-Not allowed:
-
-no behavior
-→ new behavior
-
-Example:
-
-Allowed:
-
-if adx < 20
-→
-if adx < config.long.adx_threshold
-
-Not allowed:
-
-(no ADX check exists)
-→
-add ADX gate
-
-Never claim:
-
-* fully resolved
-* production ready
-* operationally certified
-
-without evidence.
-BlastContext Refresh Rule
-
-Dependency graphs are not automatically updated.
-
-Before impact analysis:
-
-python3 -m blast_context.cli scan pythonbackend
-
-Then run:
-
-python3 -m blast_context.cli radius <target_file>
-
-python3 -m blast_context.cli context <target_file>
+Never claim "fully resolved", "production ready", or "operationally certified" without evidence.
 
 ---
 

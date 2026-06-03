@@ -6,6 +6,7 @@ import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
 import AccountSummary from "@/components/AccountSummary";
 import ValidationDashboard from '@/components/ValidationDashboard';
+import SystemHealthPanel from '@/components/SystemHealthPanel';
 import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
 import TradingHistory from "@/components/TradingHistory";
@@ -926,8 +927,11 @@ export default function Home() {
               )}
 
               {activeTab === 'validation' && (
-                <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
+                <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 space-y-6">
                   <ValidationDashboard indexName={selectedIndex} />
+                  {/* System Health panel — read-only observability, polls /api/v1/market-data/health
+                      and /api/v1/broker/readiness every 5s. Does not affect trading behavior. */}
+                  <SystemHealthPanel indexName={selectedIndex} />
                 </div>
               )}
             </>

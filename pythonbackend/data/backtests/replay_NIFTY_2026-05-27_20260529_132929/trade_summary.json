@@ -1,0 +1,51 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-27",
+  "fill_model": "SIGNAL_CLOSE",
+  "total_trades": 4,
+  "open_trades": 0,
+  "closed_trades": 4,
+  "wins": 2,
+  "losses": 2,
+  "gross_pnl": 10783.5,
+  "net_pnl": 10783.5,
+  "total_points": 27.65,
+  "by_strike": {
+    "S2": {
+      "trades": 1,
+      "closed": 1,
+      "net_pnl": -3334.5,
+      "points": -8.55
+    },
+    "S3": {
+      "trades": 3,
+      "closed": 3,
+      "net_pnl": 14118.0,
+      "points": 36.2
+    }
+  },
+  "by_direction": {
+    "LONG": {
+      "trades": 1,
+      "closed": 1,
+      "net_pnl": -3334.5,
+      "points": -8.55
+    },
+    "SHORT": {
+      "trades": 3,
+      "closed": 3,
+      "net_pnl": 14118.0,
+      "points": 36.2
+    }
+  },
+  "trade_simulation_trusted": false,
+  "limitations": [
+    "Fill model = SIGNAL_CLOSE: entry/exit priced at the finalized candle close, not a broker/tick fill. NOT realistic execution.",
+    "Tick-authority exits EXCLUDED: Fixed SL, Fixed Target, Trailing SL, Smart-SL-disable are disabled (cannot be modelled honestly from candle OHLC without tick data).",
+    "Candle-authority exits INCLUDED: SIGNAL_EXIT, TIME_EXIT (short); STRUCTURE_BREAK, TIME_EXIT, PANIC_EXIT (long).",
+    "Forced/timed (ignore_logic) entry uses the CANDLE-path gate at start_time; the live tick-path exact-second forced entry and its 7s window are NOT modelled.",
+    "No slippage modelled. charges = 0 (placeholder field for later).",
+    "End-of-day open positions are only auto-closed if config time-exit fired; otherwise left status=OPEN (no synthetic EOD close).",
+    "trade_simulation_trusted = False. Diagnostic P&L only \u2014 pending TradingView cross-validation."
+  ]
+}

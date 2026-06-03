@@ -1,0 +1,472 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-29",
+  "warmup_days": 5,
+  "generated_at": "2026-06-02T23:19:56.289742+05:30",
+  "run_id": "fetch_compare_NIFTY_2026-05-29_20260602_231956",
+  "expiry_used": "2026-06-02",
+  "timeframe_minutes": 3,
+  "safety": {
+    "REPLAY_MODE": true,
+    "ALLOW_PRODUCTION_DB_WRITE": false,
+    "ALLOW_BROKER_ORDER": false,
+    "ALLOW_LIVE_WS": false
+  },
+  "preflight_path_summary": {
+    "path": "preflight",
+    "symbols": [
+      "NSE:NIFTY2660223100CE",
+      "NSE:NIFTY2660223100PE",
+      "NSE:NIFTY2660223200CE",
+      "NSE:NIFTY2660223200PE",
+      "NSE:NIFTY2660223250CE",
+      "NSE:NIFTY2660223250PE",
+      "NSE:NIFTY2660223300CE",
+      "NSE:NIFTY2660223300PE",
+      "NSE:NIFTY2660223400CE",
+      "NSE:NIFTY2660223400PE"
+    ],
+    "date_ranges": [
+      {
+        "range_from": "2026-05-21",
+        "range_to": "2026-05-29"
+      }
+    ],
+    "adapter_methods": [
+      "FyersHistoricalDataAdapter.fetch_raw_candles"
+    ],
+    "cache_modes": [
+      "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)"
+    ],
+    "success_count": 10,
+    "fail_count": 0,
+    "successful_symbols": [
+      "NSE:NIFTY2660223100CE",
+      "NSE:NIFTY2660223100PE",
+      "NSE:NIFTY2660223200CE",
+      "NSE:NIFTY2660223200PE",
+      "NSE:NIFTY2660223250CE",
+      "NSE:NIFTY2660223250PE",
+      "NSE:NIFTY2660223300CE",
+      "NSE:NIFTY2660223300PE",
+      "NSE:NIFTY2660223400CE",
+      "NSE:NIFTY2660223400PE"
+    ],
+    "failed_symbols": []
+  },
+  "replay_path_summary": {
+    "path": "replay",
+    "symbols": [
+      "NSE:NIFTY2660223100CE",
+      "NSE:NIFTY2660223100PE",
+      "NSE:NIFTY2660223200CE",
+      "NSE:NIFTY2660223200PE",
+      "NSE:NIFTY2660223250CE",
+      "NSE:NIFTY2660223250PE",
+      "NSE:NIFTY2660223300CE",
+      "NSE:NIFTY2660223300PE",
+      "NSE:NIFTY2660223400CE",
+      "NSE:NIFTY2660223400PE"
+    ],
+    "date_ranges": [
+      {
+        "range_from": "2026-05-21",
+        "range_to": "2026-05-29"
+      }
+    ],
+    "adapter_methods": [
+      "FyersHistoricalDataAdapter.fetch_raw_candles"
+    ],
+    "cache_modes": [
+      "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)"
+    ],
+    "success_count": 10,
+    "fail_count": 0,
+    "successful_symbols": [
+      "NSE:NIFTY2660223100CE",
+      "NSE:NIFTY2660223100PE",
+      "NSE:NIFTY2660223200CE",
+      "NSE:NIFTY2660223200PE",
+      "NSE:NIFTY2660223250CE",
+      "NSE:NIFTY2660223250PE",
+      "NSE:NIFTY2660223300CE",
+      "NSE:NIFTY2660223300PE",
+      "NSE:NIFTY2660223400CE",
+      "NSE:NIFTY2660223400PE"
+    ],
+    "failed_symbols": []
+  },
+  "per_symbol_comparison": [
+    {
+      "label": "S1",
+      "leg": "CE",
+      "preflight_symbol": "NSE:NIFTY2660223100CE",
+      "replay_symbol": "NSE:NIFTY2660223100CE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 747,
+      "replay_rows": 747,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 404.1,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S1",
+      "leg": "PE",
+      "preflight_symbol": "NSE:NIFTY2660223100PE",
+      "replay_symbol": "NSE:NIFTY2660223100PE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 397.9,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S2",
+      "leg": "CE",
+      "preflight_symbol": "NSE:NIFTY2660223200CE",
+      "replay_symbol": "NSE:NIFTY2660223200CE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 749,
+      "replay_rows": 749,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:18:00+05:30",
+      "replay_first_ts": "2026-05-21T09:18:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 402.7,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S2",
+      "leg": "PE",
+      "preflight_symbol": "NSE:NIFTY2660223200PE",
+      "replay_symbol": "NSE:NIFTY2660223200PE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 387.0,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S3",
+      "leg": "CE",
+      "preflight_symbol": "NSE:NIFTY2660223250CE",
+      "replay_symbol": "NSE:NIFTY2660223250CE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 748,
+      "replay_rows": 748,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 398.2,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S3",
+      "leg": "PE",
+      "preflight_symbol": "NSE:NIFTY2660223250PE",
+      "replay_symbol": "NSE:NIFTY2660223250PE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 386.0,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S4",
+      "leg": "CE",
+      "preflight_symbol": "NSE:NIFTY2660223300CE",
+      "replay_symbol": "NSE:NIFTY2660223300CE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 386.6,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S4",
+      "leg": "PE",
+      "preflight_symbol": "NSE:NIFTY2660223300PE",
+      "replay_symbol": "NSE:NIFTY2660223300PE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 378.9,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S5",
+      "leg": "CE",
+      "preflight_symbol": "NSE:NIFTY2660223400CE",
+      "replay_symbol": "NSE:NIFTY2660223400CE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 382.2,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    },
+    {
+      "label": "S5",
+      "leg": "PE",
+      "preflight_symbol": "NSE:NIFTY2660223400PE",
+      "replay_symbol": "NSE:NIFTY2660223400PE",
+      "symbols_match": true,
+      "preflight_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "replay_range": {
+        "from": "2026-05-21",
+        "to": "2026-05-29"
+      },
+      "ranges_match": true,
+      "preflight_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "replay_adapter": "FyersHistoricalDataAdapter.fetch_raw_candles",
+      "adapter_methods_match": true,
+      "preflight_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "replay_cache_mode": "none (fetch_raw_candles is a no-cache passthrough to fetch_symbol_history)",
+      "preflight_rows": 750,
+      "replay_rows": 750,
+      "preflight_rows_target_date": 125,
+      "replay_rows_target_date": 125,
+      "preflight_first_ts": "2026-05-21T09:15:00+05:30",
+      "replay_first_ts": "2026-05-21T09:15:00+05:30",
+      "preflight_last_ts": "2026-05-29T15:27:00+05:30",
+      "replay_last_ts": "2026-05-29T15:27:00+05:30",
+      "preflight_0915_present": true,
+      "replay_0915_present": true,
+      "preflight_error": null,
+      "replay_error": null,
+      "preflight_elapsed_ms": 400.6,
+      "replay_elapsed_ms": 0.0,
+      "result": "MATCH_OK"
+    }
+  ],
+  "root_cause_classification": "SAME_REQUEST_TRANSIENT_FYERS_FAILURE",
+  "recommended_next_action": "Identical request shape; both paths succeeded this run. The earlier replay failure was transient (FYERS REST recovered). Re-run the Phase 5.4 simulator now.",
+  "notes": [
+    "Both paths call FyersHistoricalDataAdapter.fetch_raw_candles, which is a no-cache pass-through to fyers_model.fetch_symbol_history. Any difference is at the FYERS REST layer, not in the local request shape.",
+    "Symbol generation uses build_fyers_symbol with the same StrategyConfig in both paths.",
+    "Date-range walk-back is the same _warmup_start logic in both paths.",
+    "This diagnostic only proves request shape and current response \u2014 it does not retry."
+  ],
+  "files_generated": [
+    "fetch_compare_report.json"
+  ]
+}

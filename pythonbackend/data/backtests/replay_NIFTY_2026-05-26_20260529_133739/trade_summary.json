@@ -1,0 +1,25 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-26",
+  "fill_model": "SIGNAL_CLOSE",
+  "total_trades": 0,
+  "open_trades": 0,
+  "closed_trades": 0,
+  "wins": 0,
+  "losses": 0,
+  "gross_pnl": 0,
+  "net_pnl": 0,
+  "total_points": 0,
+  "by_strike": {},
+  "by_direction": {},
+  "trade_simulation_trusted": false,
+  "limitations": [
+    "Fill model = SIGNAL_CLOSE: entry/exit priced at the finalized candle close, not a broker/tick fill. NOT realistic execution.",
+    "Tick-authority exits EXCLUDED: Fixed SL, Fixed Target, Trailing SL, Smart-SL-disable are disabled (cannot be modelled honestly from candle OHLC without tick data).",
+    "Candle-authority exits INCLUDED: SIGNAL_EXIT, TIME_EXIT (short); STRUCTURE_BREAK, TIME_EXIT, PANIC_EXIT (long).",
+    "Forced/timed (ignore_logic) entry uses the CANDLE-path gate at start_time; the live tick-path exact-second forced entry and its 7s window are NOT modelled.",
+    "No slippage modelled. charges = 0 (placeholder field for later).",
+    "End-of-day open positions are only auto-closed if config time-exit fired; otherwise left status=OPEN (no synthetic EOD close).",
+    "trade_simulation_trusted = False. Diagnostic P&L only \u2014 pending TradingView cross-validation."
+  ]
+}

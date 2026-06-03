@@ -1,0 +1,204 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-27",
+  "parity_validated": false,
+  "parity_status": "PARTIAL",
+  "tolerance": 1e-06,
+  "checks": [
+    {
+      "name": "candle_count",
+      "status": "PASS",
+      "detail": "expected 125 bars/strike; loaded=[125, 125, 125, 125, 125]",
+      "compared": 5,
+      "mismatched": 0
+    },
+    {
+      "name": "0915_candle",
+      "status": "PASS",
+      "detail": "09:15 IST candle presence per strike",
+      "compared": 5,
+      "mismatched": 0
+    },
+    {
+      "name": "offgrid",
+      "status": "PASS",
+      "detail": "off-grid timestamp count must be 0",
+      "compared": 5,
+      "mismatched": 0
+    },
+    {
+      "name": "duplicates",
+      "status": "PASS",
+      "detail": "duplicate timestamp count must be 0",
+      "compared": 5,
+      "mismatched": 0
+    },
+    {
+      "name": "indicator_reference",
+      "status": "PARTIAL",
+      "detail": "replay (seed_recursive_state + incremental) vs reference_pine, post-warmup (bar>=20); exact_seed fields PASS=5/5 @tol=1e-06; recursive_seed converging=6/6",
+      "compared": 5740,
+      "mismatched": 0
+    },
+    {
+      "name": "signal_timestamps",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "no signal generation in Phase 5.1 (orchestration not replicated yet)",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "trade_lifecycle",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "no trade simulation in Phase 5.1",
+      "compared": 0,
+      "mismatched": 0
+    }
+  ],
+  "indicator_fields": [
+    {
+      "field": "rsi",
+      "field_class": "exact_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": null,
+      "late_max_delta": null,
+      "converging": null,
+      "detail": "exact tol=1e-06; 0/525 bars exceed tol"
+    },
+    {
+      "field": "roc",
+      "field_class": "exact_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": null,
+      "late_max_delta": null,
+      "converging": null,
+      "detail": "exact tol=1e-06; 0/525 bars exceed tol"
+    },
+    {
+      "field": "ema",
+      "field_class": "recursive_seed",
+      "status": "PARTIAL",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": 3.63664096,
+      "late_max_delta": 0.00148039,
+      "converging": true,
+      "detail": "CONVERGING seed difference: early_max=3.64 -> late_max=0.00148 (decaying); live seed_recursive_state vs Pine batch seed"
+    },
+    {
+      "field": "vwma",
+      "field_class": "exact_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": null,
+      "late_max_delta": null,
+      "converging": null,
+      "detail": "exact tol=1e-06; 0/525 bars exceed tol"
+    },
+    {
+      "field": "vwap",
+      "field_class": "exact_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": null,
+      "late_max_delta": null,
+      "converging": null,
+      "detail": "exact tol=1e-06; 0/525 bars exceed tol"
+    },
+    {
+      "field": "chop",
+      "field_class": "exact_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": null,
+      "late_max_delta": null,
+      "converging": null,
+      "detail": "exact tol=1e-06; 0/525 bars exceed tol"
+    },
+    {
+      "field": "plus_di",
+      "field_class": "recursive_seed",
+      "status": "PARTIAL",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": 3.79319947,
+      "late_max_delta": 0.04046281,
+      "converging": true,
+      "detail": "CONVERGING seed difference: early_max=3.79 -> late_max=0.0405 (decaying); live seed_recursive_state vs Pine batch seed"
+    },
+    {
+      "field": "minus_di",
+      "field_class": "recursive_seed",
+      "status": "PARTIAL",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": 15.88195028,
+      "late_max_delta": 0.08487931,
+      "converging": true,
+      "detail": "CONVERGING seed difference: early_max=15.9 -> late_max=0.0849 (decaying); live seed_recursive_state vs Pine batch seed"
+    },
+    {
+      "field": "adx",
+      "field_class": "recursive_seed",
+      "status": "PARTIAL",
+      "strikes_compared": 5,
+      "total_compared": 490,
+      "exact_mismatched": 0,
+      "early_max_delta": 14.61442051,
+      "late_max_delta": 0.06068971,
+      "converging": true,
+      "detail": "CONVERGING seed difference: early_max=14.6 -> late_max=0.0607 (decaying); live seed_recursive_state vs Pine batch seed"
+    },
+    {
+      "field": "supertrend",
+      "field_class": "recursive_seed",
+      "status": "PARTIAL",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": 15.22235212,
+      "late_max_delta": 0.00069123,
+      "converging": true,
+      "detail": "CONVERGING seed difference: early_max=15.2 -> late_max=0.000691 (decaying); live seed_recursive_state vs Pine batch seed"
+    },
+    {
+      "field": "supertrend_direction",
+      "field_class": "recursive_seed",
+      "status": "PASS",
+      "strikes_compared": 5,
+      "total_compared": 525,
+      "exact_mismatched": 0,
+      "early_max_delta": 2.0,
+      "late_max_delta": 0.0,
+      "converging": true,
+      "detail": "converged to <= 1e-06 (late_max=0.00e+00)"
+    }
+  ],
+  "mismatches": [],
+  "next_required_fixtures": [
+    "golden signal timestamps for NIFTY 2026-05-27",
+    "live DB closed trades for NIFTY 2026-05-27 (entry/exit timestamps, exit reasons)",
+    "known no-reentry-same-bar cases",
+    "replay trade-orchestration loop (Phase 5.2)",
+    "longer warmup window (multi-day lookback) to drive recursive seed delta below exact tol within-session, OR reconcile seed_recursive_state EMA/DMI/ADX seed anchor with reference_pine batch seed"
+  ],
+  "notes": [
+    "parity_validated is intentionally False in Phase 5.1: indicator parity alone does not certify strategy orchestration or P&L parity.",
+    "indicator_reference PARTIAL: exact-seeded fields (rsi/roc/vwap/vwma/chop) match at 1e-6; recursive-seeded fields (ema/dmi/adx/supertrend) show a CONVERGING seed difference (decaying geometrically) between the live engine's seed_recursive_state and reference_pine's batch seed \u2014 expected, not a divergence bug."
+  ]
+}

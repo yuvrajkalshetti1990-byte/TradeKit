@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useRef, useEffect } from "react";
-import { BarChart3, TrendingUp, Settings, User, ShieldX, FileText } from "lucide-react";
+import { BarChart3, TrendingUp, Settings, User, ShieldX, FileText, FlaskConical } from "lucide-react";
 
 interface ChatMessage {
   id: number;
@@ -297,6 +297,18 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
               <Settings size={18} className="w-[18px] h-[18px]" />
               <span>Settings</span>
             </button>
+          </li>
+
+          {/* Backtest Lab — below Settings, above AI Analysis */}
+          <li>
+            <a
+              href="/backtest"
+              onClick={() => handleMenuClick()}
+              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+            >
+              <FlaskConical size={18} className="w-[18px] h-[18px]" />
+              <span>Backtest Lab</span>
+            </a>
           </li>
 
           {/* AI Analysis (Isolated Module) */}

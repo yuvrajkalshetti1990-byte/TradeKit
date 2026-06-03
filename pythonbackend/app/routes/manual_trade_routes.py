@@ -11,7 +11,6 @@ Manual PAPER trade routes — fully isolated from the auto strategy engine.
 from __future__ import annotations
 
 import logging
-import uuid
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -19,6 +18,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.adapters.paper_adapter import PaperExecutionAdapter
 from app.strategy.constants import get_index_config
 from app.strategy.strategy_runner import get_runner
 from app.strategy.types import IndexType, StrikeLabel
@@ -26,6 +26,11 @@ from app.strategy.types import IndexType, StrikeLabel
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/manual-trades", tags=["manual-trades"])
+
+# Runner-independent PAPER adapter for the manual-trade close path. The manual
+# adapter methods are DB-owned and do NOT touch self._runner, so this instance is
+# safe to use even when no runner exists (e.g. LIMIT exit with the engine stopped).
+_paper_adapter = PaperExecutionAdapter()
 
 _VALID_LABELS = {sl.value for sl in StrikeLabel}
 _VALID_DIRECTIONS = {"LONG", "SHORT"}
@@ -173,30 +178,28 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
     lot_size = idx_cfg.lot_size
     qty = lots * lot_size
 
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    trade: dict[str, Any] = {
-        "manual_trade_id": str(uuid.uuid4()),
-        "index": idx.value,
-        "label": label_str,
-        "strike_price": strike_price,
-        "direction": direction,
-        "source": source,
-        "lots": lots,
-        "lot_size": lot_size,
-        "qty": qty,
-        "entry_price": round(entry_price, 2),
-        "current_price": round(entry_price, 2),
-        "unrealized_pnl": 0.0,
-        "entry_time": now.isoformat(),
-        "status": "ACTIVE",
-        "execution_mode": "PAPER",
-        "price_mode": price_mode,
-        "market_protection": request.market_protection,
-        "session_date": now.strftime("%Y-%m-%d"),
-    }
-
-    from db.manual_models import save_manual_trade
-    await save_manual_trade(trade)
+    # Persistence + manual_trade_id generation + DB insert are owned by the
+    # PaperExecutionAdapter (Phase 5A). The route keeps validation, price
+    # selection, the account-MTM halt check, and the response contract.
+    adapter_result = await runner.paper_execution_adapter.open_manual_trade(
+        index=idx.value,
+        label=label_str,
+        strike_price=strike_price,
+        direction=direction,
+        source=source,
+        price_mode=price_mode,
+        entry_price=entry_price,
+        lots=lots,
+        lot_size=lot_size,
+        qty=qty,
+        market_protection=request.market_protection,
+    )
+    if not adapter_result.accepted:
+        raise HTTPException(
+            status_code=400,
+            detail=adapter_result.message or "Manual PAPER entry rejected.",
+        )
+    trade = adapter_result.raw
 
     logger.info(
         "MANUAL_ENTRY | %s | %s | label=%s | price_mode=%s | entry=%.2f | qty=%d | source=%s",
@@ -229,20 +232,21 @@ async def exit_manual_trade(request: ManualExitRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
         exit_price = request.price
 
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
     exit_reason = "MANUAL_LX" if direction == "LONG" else "MANUAL_SX"
 
-    from db.manual_models import close_matching_manual_trades
-    closed = await close_matching_manual_trades(
-        index_name=idx.value,
-        strike_label=label_str,
+    # Exit timestamp + DB close delegation are owned by the PaperExecutionAdapter
+    # (Phase 5B). The route keeps validation, exit-price selection, and exit-reason
+    # selection. close-all-matching semantics are preserved by the DB helper.
+    adapter_result = await _paper_adapter.close_matching_manual_trades(
+        index=idx.value,
+        label=label_str,
         direction=direction,
         exit_price=exit_price,
-        exit_time=now.isoformat(),
         exit_reason=exit_reason,
     )
+    closed = adapter_result.raw.get("closed_trades", [])
 
-    if not closed:
+    if not adapter_result.accepted or not closed:
         raise HTTPException(
             status_code=404,
             detail=f"No active {direction} trade found for {label_str}. Nothing to exit.",

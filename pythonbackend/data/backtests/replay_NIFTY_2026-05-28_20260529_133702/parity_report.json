@@ -1,0 +1,440 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-28",
+  "parity_validated": false,
+  "parity_status": "PARTIAL",
+  "tolerance": 1e-06,
+  "checks": [
+    {
+      "name": "candle_count",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "expected 125; loaded=[]",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "0915_candle",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "target-day 09:15 IST presence",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "offgrid",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "off-grid timestamp count must be 0",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "duplicates",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "duplicate timestamp count must be 0",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "indicator_reference",
+      "status": "NOT_ENOUGH_DATA",
+      "detail": "strict tol=1e-06 on target bars; 0/11 fields PASS",
+      "compared": 0,
+      "mismatched": 0
+    },
+    {
+      "name": "orchestration",
+      "status": "PARTIAL",
+      "detail": "live _process_bar order vs replay; 5/10 steps MATCH",
+      "compared": 0,
+      "mismatched": 0
+    }
+  ],
+  "indicator_parity": {
+    "rsi": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "exact_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "roc": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "exact_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "ema": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "vwma": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "exact_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "vwap": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "exact_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "chop": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "exact_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "plus_di": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "minus_di": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "adx": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    "supertrend": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "false",
+      "notes": "no comparable target bars"
+    },
+    "supertrend_direction": {
+      "status": "NOT_AVAILABLE",
+      "field_class": "recursive_seed",
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "affects_signal": "false",
+      "notes": "no comparable target bars"
+    }
+  },
+  "indicator_fields": [
+    {
+      "field": "rsi",
+      "field_class": "exact_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "roc",
+      "field_class": "exact_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "ema",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "vwma",
+      "field_class": "exact_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "vwap",
+      "field_class": "exact_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "chop",
+      "field_class": "exact_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "plus_di",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "minus_di",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "adx",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "true",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "supertrend",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "false",
+      "notes": "no comparable target bars"
+    },
+    {
+      "field": "supertrend_direction",
+      "field_class": "recursive_seed",
+      "status": "NOT_AVAILABLE",
+      "strikes_compared": 0,
+      "bars_compared": 0,
+      "bars_failed_tolerance": 0,
+      "max_abs_delta": null,
+      "first_bar_delta": null,
+      "last_bar_delta": null,
+      "decay_ratio": null,
+      "converging": null,
+      "affects_signal": "false",
+      "notes": "no comparable target bars"
+    }
+  ],
+  "orchestration_parity": {
+    "live_source": "strategy_runner._process_bar",
+    "replay_source": "app/replay/orchestration.compute_strike_signals",
+    "steps": [
+      {
+        "step": "regime",
+        "live_order": 1,
+        "replay_order": 1,
+        "status": "MATCH",
+        "reason": "calc_regime_str replicated"
+      },
+      {
+        "step": "mode",
+        "live_order": 2,
+        "replay_order": 2,
+        "status": "MATCH",
+        "reason": "calc_mode_str replicated"
+      },
+      {
+        "step": "trade_type",
+        "live_order": 3,
+        "replay_order": 3,
+        "status": "MATCH",
+        "reason": "calc_trade_type replicated"
+      },
+      {
+        "step": "signal",
+        "live_order": 4,
+        "replay_order": 4,
+        "status": "MATCH",
+        "reason": "proc_signal reused (same pure function)"
+      },
+      {
+        "step": "bars_since_cross",
+        "live_order": 5,
+        "replay_order": 5,
+        "status": "MATCH",
+        "reason": "cross_event -> 0 else +1 replicated"
+      },
+      {
+        "step": "short_exit",
+        "live_order": 6,
+        "replay_order": null,
+        "status": "MISSING",
+        "reason": "no trade simulation in Phase 5.2"
+      },
+      {
+        "step": "short_entry",
+        "live_order": 7,
+        "replay_order": null,
+        "status": "MISSING",
+        "reason": "no trade simulation in Phase 5.2"
+      },
+      {
+        "step": "long_exit",
+        "live_order": 8,
+        "replay_order": null,
+        "status": "MISSING",
+        "reason": "no trade simulation in Phase 5.2"
+      },
+      {
+        "step": "long_entry",
+        "live_order": 9,
+        "replay_order": null,
+        "status": "MISSING",
+        "reason": "no trade simulation in Phase 5.2"
+      },
+      {
+        "step": "no_reentry_same_bar",
+        "live_order": 10,
+        "replay_order": null,
+        "status": "MISSING",
+        "reason": "DIV-013 guard; depends on entry/exit steps (Phase 5.3)"
+      }
+    ],
+    "status": "PARTIAL",
+    "notes": [
+      "Signal sub-sequence (regime/mode/trade_type/signal/bars_since_cross) reproduced and verified MATCH. Entry/exit/no-reentry steps are intentionally not reproduced in Phase 5.2 \u2014 they require trade simulation (Phase 5.3). Overall PARTIAL by design."
+    ]
+  },
+  "mismatches": [],
+  "next_required_fixtures": [
+    "live DB closed trades for NIFTY 2026-05-28 (entry/exit timestamps, exit reasons)",
+    "trade-orchestration loop with entry/exit/no-reentry steps (Phase 5.3)"
+  ],
+  "notes": [
+    "orchestration_parity PARTIAL: entry/exit/no-reentry steps not reproduced in replay (no trade simulation in 5.2). parity_validated stays False until Phase 5.3."
+  ]
+}

@@ -207,7 +207,19 @@ const OngoingTradesTable = ({
   if (!mounted) return <div className="h-40 bg-gray-900 animate-pulse rounded-md" />;
 
   const totalMTM = trades.reduce((sum, t) => sum + t.unrealized_pnl, 0);
-  const totalRealizedPnl = closedTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
+
+  // Session view: show today's closed manual/QTP trades only.
+  // closedTrades (from /api/v1/manual-trades) returns ALL historical closed rows;
+  // filter to today's calendar date via the entry_time prefix (matches the backend
+  // manual-MTM `entry_time[:10] == today` scope). Original closedTrades state is untouched.
+  const _todayStr = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  const sessionClosedTrades = closedTrades.filter(
+    (t) => typeof t.entry_time === 'string' && t.entry_time.slice(0, 10) === _todayStr
+  );
+  const totalRealizedPnl = sessionClosedTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
 
   return (
     <div className={`tk-table-wrap overflow-hidden ${className}`}>
@@ -227,7 +239,7 @@ const OngoingTradesTable = ({
                 ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
               </span>
             </span>
-            {closedTrades.length > 0 && (
+            {sessionClosedTrades.length > 0 && (
               <span>
                 Session P&L:{' '}
                 <span className="font-semibold" style={{ color: totalRealizedPnl >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
@@ -456,11 +468,11 @@ const OngoingTradesTable = ({
           <span className="font-semibold" style={{ fontSize: 11, color: 'var(--tk-fg-2)', fontFamily: 'var(--tk-font-sans)' }}>
             Closed Trades (Session)
           </span>
-          {closedTrades.length > 0 && (
-            <span className="tk-pill tk-pill-dim">{closedTrades.length}</span>
+          {sessionClosedTrades.length > 0 && (
+            <span className="tk-pill tk-pill-dim">{sessionClosedTrades.length}</span>
           )}
         </div>
-        {closedTrades.length === 0 ? (
+        {sessionClosedTrades.length === 0 ? (
           <div className="px-4 py-6 text-center">
             <div className="manual-empty">
               <div className="m1">No closed trades this session.</div>
@@ -477,7 +489,7 @@ const OngoingTradesTable = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {closedTrades.map((trade) => {
+                  {sessionClosedTrades.map((trade) => {
                     const pts = trade.direction === 'LONG'
                       ? (trade.exit_price ?? 0) - trade.entry_price
                       : trade.entry_price - (trade.exit_price ?? 0);
@@ -527,9 +539,9 @@ const OngoingTradesTable = ({
         <span className="font-semibold" style={{ color: totalMTM >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
           Live MTM: ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
         </span>
-        {closedTrades.length > 0 && (
+        {sessionClosedTrades.length > 0 && (
           <span className="font-semibold" style={{ color: totalRealizedPnl >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
-            Closed: {closedTrades.length} · P&amp;L ₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            Closed: {sessionClosedTrades.length} · P&amp;L ₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
           </span>
         )}
         <span style={{ color: 'var(--text-lo)', fontSize: 10 }}>Auto strategy trades are in the P&amp;L table above.</span>

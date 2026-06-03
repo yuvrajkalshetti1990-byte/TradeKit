@@ -1,0 +1,248 @@
+{
+  "input": {
+    "index": "NIFTY",
+    "date": "2026-05-29",
+    "expiry": "2026-06-02",
+    "timeframe_minutes": 3,
+    "initial_capital": 100000.0,
+    "ema_length": 20,
+    "vwma_length": 15,
+    "expected_bars": 125,
+    "warmup_days": 5,
+    "warmup_start": "2026-05-21",
+    "warmup_trading_days": [
+      "2026-05-21",
+      "2026-05-22",
+      "2026-05-25",
+      "2026-05-26",
+      "2026-05-27"
+    ],
+    "strikes": [
+      {
+        "label": "S1",
+        "price": 23100.0,
+        "enabled": true
+      },
+      {
+        "label": "S2",
+        "price": 23200.0,
+        "enabled": true
+      },
+      {
+        "label": "S3",
+        "price": 23250.0,
+        "enabled": true
+      },
+      {
+        "label": "S4",
+        "price": 23300.0,
+        "enabled": true
+      },
+      {
+        "label": "S5",
+        "price": 23400.0,
+        "enabled": true
+      }
+    ]
+  },
+  "config": {
+    "index": "NIFTY",
+    "broker": "FYERS",
+    "lotSize": 65,
+    "expiry_dd": 2,
+    "expiry_mm": 6,
+    "expiry_yy": 2026,
+    "start_dd": 30,
+    "start_mm": 12,
+    "start_yy": 2025,
+    "end_dd": 31,
+    "end_mm": 12,
+    "end_yy": 2099,
+    "strikes": [
+      {
+        "label": "S1",
+        "enabled": true,
+        "chart": false,
+        "show_index": true,
+        "price": 23100.0
+      },
+      {
+        "label": "S2",
+        "enabled": true,
+        "chart": false,
+        "show_index": true,
+        "price": 23200.0
+      },
+      {
+        "label": "S3",
+        "enabled": true,
+        "chart": true,
+        "show_index": true,
+        "price": 23250.0
+      },
+      {
+        "label": "S4",
+        "enabled": true,
+        "chart": false,
+        "show_index": true,
+        "price": 23300.0
+      },
+      {
+        "label": "S5",
+        "enabled": true,
+        "chart": false,
+        "show_index": true,
+        "price": 23400.0
+      }
+    ],
+    "strategyTag": "Yuvi-N-Short/Long",
+    "tradingMode": "live",
+    "executionMode": "PAPER",
+    "timeframeMinutes": 3,
+    "initialCapital": 100000.0,
+    "logic": {
+      "calcMode": "Auto",
+      "filterChop": true,
+      "chopThreshold": 61.8,
+      "breakdownWindow": 0,
+      "useMomentum": true,
+      "useTrend": false,
+      "useVwapRev": false,
+      "minReversalSize": 5.0,
+      "restrictVwapScope": false,
+      "vwapScope": {
+        "s1": false,
+        "s2": false,
+        "s3": false,
+        "s4": false,
+        "s5": false
+      }
+    },
+    "short": {
+      "enabled": true,
+      "lots": 6,
+      "days": {
+        "mon": true,
+        "tue": true,
+        "wed": true,
+        "thu": true,
+        "fri": true
+      },
+      "maxTrades": 0,
+      "startTime": "09:15",
+      "ignoreLogic": false,
+      "restrictScope": true,
+      "scope": {
+        "s1": false,
+        "s2": false,
+        "s3": true,
+        "s4": false,
+        "s5": false
+      },
+      "fixedSL": 0.0,
+      "fixedTarget": 0.0,
+      "smartSlDisable": true,
+      "smartSlPoints": 10.0,
+      "trailingSL": {
+        "enabled": false,
+        "activation": 20.0,
+        "distance": 10.0
+      },
+      "timeExit": {
+        "enabled": true,
+        "hour": 15,
+        "minute": 20
+      }
+    },
+    "long": {
+      "enabled": false,
+      "lots": 6,
+      "days": {
+        "mon": true,
+        "tue": true,
+        "wed": true,
+        "thu": true,
+        "fri": true
+      },
+      "maxTrades": 1,
+      "startTime": "11:07",
+      "ignoreLogic": false,
+      "adxThreshold": 20.0,
+      "strictEntry": true,
+      "restrictScope": true,
+      "scope": {
+        "s1": false,
+        "s2": true,
+        "s3": false,
+        "s4": true,
+        "s5": false
+      },
+      "fixedSL": 0.0,
+      "fixedTarget": 0.0,
+      "trailingSL": {
+        "enabled": true,
+        "activation": 15.0,
+        "distance": 10.0
+      },
+      "timeExit": {
+        "enabled": true,
+        "hour": 15,
+        "minute": 20
+      }
+    },
+    "visuals": {
+      "mainTable": "Hide",
+      "pnlTable": "Bottom",
+      "showRegime": true,
+      "showIndReg": true,
+      "showTMode": true,
+      "showTType": true,
+      "showSupertrend": false,
+      "supertrendFactor": 3.0,
+      "supertrendPeriod": 10,
+      "showEma20": true,
+      "emaPeriod": 20,
+      "showVwap": true,
+      "showVwma": true,
+      "vwmaLength": 15,
+      "showMomentumLabels": false,
+      "showDirectionalLabels": false
+    },
+    "risk": {
+      "maxDailyLoss": 50000.0,
+      "maxConsecutiveLosses": 5,
+      "staleDataHaltSec": 300,
+      "maxRevisionsHalt": 10,
+      "apiStabilityHalt": true
+    },
+    "slippage": {
+      "mode": "fixed",
+      "fixedPoints": 0.0,
+      "percentage": 0.0,
+      "volMultiplier": 0.0
+    },
+    "mtm": {
+      "account": {
+        "enabled": false,
+        "mtmTarget": 50000.0,
+        "trailTrigger": 50000.0,
+        "trailJump": 10000.0,
+        "mtmSl": 20000.0
+      },
+      "strategy": {
+        "enabled": false,
+        "mtmTarget": null,
+        "trailTrigger": null,
+        "trailJump": null,
+        "mtmSl": 0.0
+      },
+      "manual": {
+        "enabled": false,
+        "mtmTarget": null,
+        "trailTrigger": null,
+        "trailJump": null,
+        "mtmSl": 0.0
+      }
+    }
+  }
+}

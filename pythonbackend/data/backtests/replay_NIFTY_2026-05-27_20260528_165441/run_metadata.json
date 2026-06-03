@@ -1,0 +1,22 @@
+{
+  "run_id": "replay_NIFTY_2026-05-27_20260528_165441",
+  "created_at": "2026-05-28T16:54:41.405401+05:30",
+  "index": "NIFTY",
+  "date": "2026-05-27",
+  "cli_args": {
+    "index": "NIFTY",
+    "date": "2026-05-27",
+    "warmup_days": 5,
+    "golden": null
+  },
+  "safety": {
+    "REPLAY_MODE": true,
+    "ALLOW_PRODUCTION_DB_WRITE": false,
+    "ALLOW_BROKER_ORDER": false,
+    "ALLOW_LIVE_WS": false
+  },
+  "versions": {
+    "python": "3.12.1",
+    "phase": "5.2"
+  }
+}

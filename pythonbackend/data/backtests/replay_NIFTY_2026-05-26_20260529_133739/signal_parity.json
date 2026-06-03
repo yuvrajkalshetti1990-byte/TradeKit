@@ -1,0 +1,36 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-26",
+  "status": "NOT_ENOUGH_DATA",
+  "reference_source": "audit_logs",
+  "reference_rows": 610,
+  "replay_signals": [],
+  "field_comparisons": [
+    {
+      "field": "regime",
+      "compared": 0,
+      "matched": 0,
+      "mismatched": 0,
+      "status": "NOT_ENOUGH_DATA"
+    },
+    {
+      "field": "trade_type",
+      "compared": 0,
+      "matched": 0,
+      "mismatched": 0,
+      "status": "NOT_ENOUGH_DATA"
+    },
+    {
+      "field": "signal",
+      "compared": 0,
+      "matched": 0,
+      "mismatched": 0,
+      "status": "NOT_ENOUGH_DATA"
+    }
+  ],
+  "mismatches": [],
+  "notes": [
+    "Reference = live engine audit_logs (regime/trade_type/signal=trig). Replay computed via pure regime/mode/trade_type/proc_signal; experimental only."
+  ],
+  "trusted": false
+}

@@ -1,0 +1,137 @@
+{
+  "index": "NIFTY",
+  "date": "2026-06-02",
+  "timeframe_minutes": 3,
+  "expected_bars": 125,
+  "warmup_days": 5,
+  "warmup_start": "2026-05-25",
+  "warmup_trading_days": [
+    "2026-05-25",
+    "2026-05-26",
+    "2026-05-27",
+    "2026-05-29",
+    "2026-06-01"
+  ],
+  "symbols_requested": [
+    "NSE:NIFTY2660223100CE",
+    "NSE:NIFTY2660223100PE",
+    "NSE:NIFTY2660223200CE",
+    "NSE:NIFTY2660223200PE",
+    "NSE:NIFTY2660223250CE",
+    "NSE:NIFTY2660223250PE",
+    "NSE:NIFTY2660223300CE",
+    "NSE:NIFTY2660223300PE",
+    "NSE:NIFTY2660223400CE",
+    "NSE:NIFTY2660223400PE"
+  ],
+  "strikes": [
+    {
+      "label": "S1",
+      "strike_price": 23100.0,
+      "ce_symbol": "NSE:NIFTY2660223100CE",
+      "pe_symbol": "NSE:NIFTY2660223100PE",
+      "ce_candles_loaded": 250,
+      "pe_candles_loaded": 250,
+      "straddle_candles": 125,
+      "warmup_straddle_candles": 623,
+      "has_0915_candle": true,
+      "duplicate_timestamps": [],
+      "offgrid_timestamps": [],
+      "alignment_failures": [
+        "2026-05-26T09:15:00+05:30",
+        "2026-05-26T09:18:00+05:30"
+      ],
+      "first_timestamp": "2026-06-02T09:15:00+05:30",
+      "last_timestamp": "2026-06-02T15:27:00+05:30",
+      "status": "DEGRADED",
+      "skip_reason": null,
+      "warnings": [
+        "CE_PE_ALIGNMENT_FAILURES (2)"
+      ]
+    },
+    {
+      "label": "S2",
+      "strike_price": 23200.0,
+      "ce_symbol": "NSE:NIFTY2660223200CE",
+      "pe_symbol": "NSE:NIFTY2660223200PE",
+      "ce_candles_loaded": 250,
+      "pe_candles_loaded": 250,
+      "straddle_candles": 125,
+      "warmup_straddle_candles": 625,
+      "has_0915_candle": true,
+      "duplicate_timestamps": [],
+      "offgrid_timestamps": [],
+      "alignment_failures": [],
+      "first_timestamp": "2026-06-02T09:15:00+05:30",
+      "last_timestamp": "2026-06-02T15:27:00+05:30",
+      "status": "OK",
+      "skip_reason": null,
+      "warnings": []
+    },
+    {
+      "label": "S3",
+      "strike_price": 23250.0,
+      "ce_symbol": "NSE:NIFTY2660223250CE",
+      "pe_symbol": "NSE:NIFTY2660223250PE",
+      "ce_candles_loaded": 250,
+      "pe_candles_loaded": 250,
+      "straddle_candles": 125,
+      "warmup_straddle_candles": 623,
+      "has_0915_candle": true,
+      "duplicate_timestamps": [],
+      "offgrid_timestamps": [],
+      "alignment_failures": [
+        "2026-05-26T09:15:00+05:30",
+        "2026-05-27T09:15:00+05:30"
+      ],
+      "first_timestamp": "2026-06-02T09:15:00+05:30",
+      "last_timestamp": "2026-06-02T15:27:00+05:30",
+      "status": "DEGRADED",
+      "skip_reason": null,
+      "warnings": [
+        "CE_PE_ALIGNMENT_FAILURES (2)"
+      ]
+    },
+    {
+      "label": "S4",
+      "strike_price": 23300.0,
+      "ce_symbol": "NSE:NIFTY2660223300CE",
+      "pe_symbol": "NSE:NIFTY2660223300PE",
+      "ce_candles_loaded": 250,
+      "pe_candles_loaded": 250,
+      "straddle_candles": 125,
+      "warmup_straddle_candles": 625,
+      "has_0915_candle": true,
+      "duplicate_timestamps": [],
+      "offgrid_timestamps": [],
+      "alignment_failures": [],
+      "first_timestamp": "2026-06-02T09:15:00+05:30",
+      "last_timestamp": "2026-06-02T15:27:00+05:30",
+      "status": "OK",
+      "skip_reason": null,
+      "warnings": []
+    },
+    {
+      "label": "S5",
+      "strike_price": 23400.0,
+      "ce_symbol": "NSE:NIFTY2660223400CE",
+      "pe_symbol": "NSE:NIFTY2660223400PE",
+      "ce_candles_loaded": 250,
+      "pe_candles_loaded": 250,
+      "straddle_candles": 125,
+      "warmup_straddle_candles": 625,
+      "has_0915_candle": true,
+      "duplicate_timestamps": [],
+      "offgrid_timestamps": [],
+      "alignment_failures": [],
+      "first_timestamp": "2026-06-02T09:15:00+05:30",
+      "last_timestamp": "2026-06-02T15:27:00+05:30",
+      "status": "OK",
+      "skip_reason": null,
+      "warnings": []
+    }
+  ],
+  "status": "DEGRADED",
+  "warmup_status": "OK",
+  "warnings": []
+}

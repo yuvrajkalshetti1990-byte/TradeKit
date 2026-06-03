@@ -1,0 +1,7 @@
+{
+  "index": "NIFTY",
+  "date": "2026-05-29",
+  "ema_length": 20,
+  "vwma_length": 15,
+  "strikes": []
+}

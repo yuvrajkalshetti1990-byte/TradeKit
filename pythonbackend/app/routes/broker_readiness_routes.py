@@ -138,8 +138,10 @@ async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
     live_allowed = False   # always false until live execution is fully wired
 
     # ── Symbol master ─────────────────────────────────────────────────────────
-    # Fyers symbol master not downloaded/maintained at runtime
-    warnings.append("FYERS_SYMBOL_MASTER_MISSING")
+    from app.models.symbol_master import find_master_file
+    _sm_present, _sm_path = find_master_file()
+    if not _sm_present:
+        warnings.append("FYERS_SYMBOL_MASTER_MISSING")
 
     # ── Config snapshot ───────────────────────────────────────────────────────
     config_section: dict[str, Any] = {"index": idx.value}
@@ -200,11 +202,10 @@ async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
                 "reason": exec_reason,
             },
             "symbolMaster": {
-                "fyersMasterPresent": False,
-                "lastUpdatedAt": "UNKNOWN",
-                "expiryValidation": "UNKNOWN",
-                "lotTickValidation": "UNKNOWN",
-                "status": "MISSING",
+                "fyersMasterPresent": _sm_present,
+                "masterPath": _sm_path,
+                "status": "PRESENT" if _sm_present else "MISSING",
+                "validateEndpoint": f"/api/v1/broker/symbols/validate?index={idx.value}",
             },
             "config": config_section,
             "warnings": warnings,

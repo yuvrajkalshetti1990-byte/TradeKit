@@ -1,0 +1,23 @@
+{
+  "run_id": "replay_NIFTY_2026-05-27_20260528_161950",
+  "index": "NIFTY",
+  "date": "2026-05-27",
+  "simulated": true,
+  "trades": [],
+  "headline_pnl": null,
+  "data_quality_status": "OK",
+  "parity_status": "FAIL",
+  "parity_validated": false,
+  "strikes_loaded": 5,
+  "indicator_bars_total": 625,
+  "warnings": [],
+  "files_generated": [
+    "config_snapshot.json",
+    "data_quality.json",
+    "indicator_replay.json",
+    "parity_report.json",
+    "run_metadata.json",
+    "report.json"
+  ],
+  "note": "Phase 5.1: data-quality + pure indicator replay + parity harness only. No trade simulation; headline P&L deferred until orchestration parity passes."
+}

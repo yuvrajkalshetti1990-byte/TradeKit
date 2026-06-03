@@ -58,7 +58,12 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     import app.models.fyers_model as fm
 
     runner = get_runner(idx)
-    engine_running = runner is not None
+    # engineRunning is the runner's actual engine state — NOT mere runner-object
+    # existence. This mirrors /strategy/status, which sources engineRunning from
+    # runner.get_status() → get_state_summary() → state.engine_running. A stopped
+    # runner object lingering in the registry must report engineRunning=false.
+    # WS-connected / tickFeed-usable / marketDataArmed remain separate dimensions below.
+    engine_running = bool(runner is not None and runner.state.engine_running)
     warnings: list[str] = []
 
     # ── WS section ────────────────────────────────────────────────────────────
@@ -78,6 +83,13 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
         warnings.append("WS_NOT_CONNECTED")
     if engine_running and ws_last_connect_at is None and ws_last_disconnect_at is None:
         warnings.append("WS_CONNECTION_UNKNOWN")
+    if engine_running and ws_last_error:
+        warnings.append("WS_ERROR")
+
+    # Backend-owned reconnect/watchdog evidence (Part C/D)
+    ws_reconnect_count = getattr(runner, "_ws_reconnect_count", 0) if runner else 0
+    ws_last_reconnect_at = getattr(runner, "_ws_last_reconnect_at", None) if runner else None
+    ws_last_reconnect_reason = getattr(runner, "_ws_last_reconnect_reason", None) if runner else None
 
     # ── Subscriptions: expected vs subscribed ─────────────────────────────────
     try:
@@ -146,6 +158,18 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
         or (tick_stale_sec is not None and tick_stale_sec > _TICK_STALE_SEC)
     )
 
+    # ── Backend-owned tick-feed usability truth (do NOT trust ws.connected alone) ──
+    feed = runner.tick_feed_status() if runner else None
+    tick_feed_usable = bool(feed["usable"]) if feed else False
+    worst_tick_age_sec = feed["worst_tick_age_sec"] if feed else None
+    subscribed_stale = feed["stale_symbols"] if feed else []
+    all_symbols_stale = bool(feed["all_stale"]) if feed else False
+
+    if engine_running and feed and subscribed_stale:
+        warnings.append("TICK_FEED_STALE")
+    if engine_running and all_symbols_stale:
+        warnings.append("ALL_SYMBOLS_STALE")
+
     # ── History section ───────────────────────────────────────────────────────
     if fm._history_429_count_today > 0:
         warnings.append("HISTORY_RATE_LIMITED")
@@ -208,6 +232,11 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     elif not is_session_open:
         warnings.append("MARKET_CLOSED")
 
+    # Tick feed unusable during an open session is the honest "not a live feed" signal,
+    # independent of whether the SDK socket claims connected.
+    if engine_running and is_session_open and not is_holiday and not tick_feed_usable:
+        warnings.append("TICK_FEED_UNUSABLE")
+
     # ── Overall status ────────────────────────────────────────────────────────
     if not engine_running:
         overall_status = "UNKNOWN"
@@ -215,7 +244,8 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
         overall_status = "DEGRADED"
     elif fm._history_429_exhausted_count_today > 0:
         overall_status = "BLOCKED"
-    elif stale_symbols or tick_is_stale:
+    elif stale_symbols or tick_is_stale or (is_session_open and not tick_feed_usable):
+        # Stale ticks (or a connected-but-unusable feed during an open session) is never "healthy".
         overall_status = "STALE"
     elif missing_symbols:
         overall_status = "DEGRADED"
@@ -234,10 +264,44 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
             },
             "ws": {
                 "connected": ws_connected,
+                "usable": tick_feed_usable,   # connected AND fresh ticks AND no unresolved error
                 "lastConnectAt": _iso(ws_last_connect_at),
                 "lastDisconnectAt": _iso(ws_last_disconnect_at),
                 "lastError": ws_last_error,
                 "subscribedCount": len(subscribed_symbols),
+                "reconnectCount": ws_reconnect_count,
+                "lastReconnectAt": _iso(ws_last_reconnect_at),
+                "lastReconnectReason": ws_last_reconnect_reason,
+            },
+            "tickFeed": {
+                "usable": tick_feed_usable,
+                "worstTickAgeSec": worst_tick_age_sec,
+                "allSymbolsStale": all_symbols_stale,
+                "subscribedStaleSymbols": subscribed_stale,
+            },
+            # Phase B4 — split readiness (read-only observability; no behavior change)
+            "readiness": {
+                "marketDataArmed": bool(getattr(runner, "_market_data_armed", False)) if runner else False,
+                "strategyWarmingUp": bool(runner.state.is_warming_up) if runner else False,
+                "strategyWarmupReady": bool(runner.state.is_ready_for_market) if runner else False,
+                "readyForNormalSignals": bool(
+                    runner
+                    and getattr(runner, "_market_data_armed", False)
+                    and runner.state.is_ready_for_market
+                ),
+                "readyForIgnoreLogic": bool(
+                    runner
+                    and getattr(runner, "_market_data_armed", False)
+                    and is_session_open
+                    and not is_holiday
+                ),
+                "marketSessionOpen": is_session_open,
+                "marketHoliday": is_holiday,
+                "note": (
+                    "Normal signal entries require BOTH market-data armed AND strategy warmup ready. "
+                    "Ignore Logic / 09:15 OPEN capture require market-data armed + session open + "
+                    "per-strike tick/risk gates (evaluated at tick time, not summarised here)."
+                ),
             },
             "subscriptions": {
                 "expectedSymbols": expected_symbols,
@@ -256,6 +320,7 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
                 "lastReceivedAt": _iso(tick_last_received_at),
                 "staleSec": tick_stale_sec,
                 "isStale": tick_is_stale,
+                "worstTickAgeSec": worst_tick_age_sec,
             },
             "history": {
                 "lastFetchAt": _iso(fm._history_last_fetch_at),

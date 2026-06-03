@@ -428,6 +428,31 @@ function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius
 
 
 
+// Candle freshness is timeframe-aware. The current strategy table is 3-minute candle
+// authority, so the last COMPLETED bar naturally ages up to ~one full interval (180s)
+// before the next bar closes — a 120–180s-old candle is NORMAL, not stale.
+//   <= CANDLE_STALE_SEC (240s)         : healthy, no banner
+//   CANDLE_STALE_SEC..CANDLE_DEGRADED  : candle DELAYED banner (warn)
+//   > CANDLE_DEGRADED_SEC (360s)       : candle STALE banner (degraded + dim)
+const CANDLE_INTERVAL_SEC = 180;   // 3-min bar (NIFTY/BANKNIFTY/SENSEX all 3-min)
+const CANDLE_GRACE_SEC = 60;
+const CANDLE_STALE_SEC = CANDLE_INTERVAL_SEC + CANDLE_GRACE_SEC;   // 240
+const CANDLE_DEGRADED_SEC = CANDLE_INTERVAL_SEC * 2;              // 360
+
+// Tick-feed health — sourced from /api/v1/market-data/health (separate from candle age).
+// Fields are optional: a backend that has not yet been restarted with the honest health
+// fields simply omits tickFeed, in which case no tick-feed banner is shown.
+interface TickFeedHealth {
+  usable?: boolean;
+  worstTickAgeSec?: number | null;
+  allSymbolsStale?: boolean;
+  subscribedStaleSymbols?: string[];
+}
+interface MarketDataHealth {
+  tickFeed?: TickFeedHealth;
+  ws?: { usable?: boolean; reconnectCount?: number; lastReconnectAt?: string | null; lastReconnectReason?: string | null };
+}
+
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
@@ -442,6 +467,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [debugInfo, setDebugInfo] = useState<{ snapshotTs: string | null; lastBarTs: string | null; dataFreshSec: number | null; barIndex: number | null; renderTs: string | null }>({
     snapshotTs: null, lastBarTs: null, dataFreshSec: null, barIndex: null, renderTs: null,
   });
+  const [marketClosed, setMarketClosed] = useState<boolean>(false);
+  const [tickHealth, setTickHealth] = useState<MarketDataHealth | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -512,6 +539,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           setEngineRunning(true);
           setIsLastSession(false);
           setIsWarmingUp(data.data.isWarmingUp ?? false);
+          setMarketClosed(data.data.marketClosed ?? false);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
               label: s.label ?? '',
@@ -557,6 +585,27 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
     return () => clearInterval(interval);
   }, []);
 
+  // Narrow read-only poll of backend market-data health for tick-feed status only.
+  // Separate from candle freshness; never blocks table rendering and tolerates the
+  // pre-honest-fields backend shape (tickFeed simply absent → no tick-feed banner).
+  useEffect(() => {
+    let cancelled = false;
+    const fetchTickHealth = async () => {
+      try {
+        const res = await fetch('/api/v1/market-data/health?index=NIFTY');
+        const data = await res.json();
+        if (!cancelled && data && data.data) {
+          setTickHealth({ tickFeed: data.data.tickFeed, ws: data.data.ws });
+        }
+      } catch {
+        // ignore — keep last known tick-feed state; table rendering is unaffected
+      }
+    };
+    fetchTickHealth();
+    const hInterval = setInterval(fetchTickHealth, 5000);
+    return () => { cancelled = true; clearInterval(hInterval); };
+  }, []);
+
   if (!mounted) {
 
     return (
@@ -598,8 +647,27 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const indicatorLabel = 'ENGINE INDICATORS';
 
   const fresh = debugInfo.dataFreshSec;
-  const isStale = fresh !== null && fresh > 120;
-  const isDegraded = fresh !== null && fresh > 300;
+  // Timeframe-aware candle freshness (3-min bars). 120–180s old is NORMAL — no banner.
+  const isCandleDelayed = fresh !== null && fresh > CANDLE_STALE_SEC && fresh <= CANDLE_DEGRADED_SEC;
+  const isCandleStale = fresh !== null && fresh > CANDLE_DEGRADED_SEC;
+
+  // Tick-feed health — independent of candle age. Only warn during an open session when
+  // the backend honestly reports the feed unusable / all subscribed symbols stale.
+  const tf = tickHealth?.tickFeed;
+  const tickFeedUnusable = (
+    engineRunning === true && !marketClosed && tf !== undefined
+    && (tf.usable === false || tf.allSymbolsStale === true)
+  );
+  const tickWorstAge = tf?.worstTickAgeSec ?? null;
+  const tickStaleCount = tf?.subscribedStaleSymbols?.length ?? null;
+  const tickReconnects = tickHealth?.ws?.reconnectCount ?? null;
+  const tickReconnectReason = tickHealth?.ws?.lastReconnectReason ?? null;
+  const tickDetail = [
+    tickWorstAge !== null ? `worst tick ${Math.round(tickWorstAge)}s` : null,
+    tickStaleCount !== null ? `${tickStaleCount} stale symbols` : null,
+    tickReconnects ? `reconnects ${tickReconnects}` : null,
+    tickReconnectReason ? `last: ${tickReconnectReason}` : null,
+  ].filter(Boolean).join(' · ');
 
   return (
     <div className={`tk-table-wrap overflow-hidden ${className}`}>
@@ -617,18 +685,28 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           WARMING UP — loading historical bars, indicators not yet available
         </div>
       )}
-      {isStale && (
+      {/* Candle freshness — timeframe-aware; separate from tick-feed health */}
+      {(isCandleDelayed || isCandleStale) && (
         <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
-          style={isDegraded
+          style={isCandleStale
             ? { background: 'var(--tk-down-soft)', color: 'var(--tk-down)', borderColor: 'var(--tk-down-border)' }
             : { background: 'var(--tk-warn-soft)', color: 'var(--tk-warn)', borderColor: 'var(--tk-warn-border)' }}>
-          {isDegraded
-            ? `DEGRADED — ENGINE DATA ${fresh}s OLD. NO FRESH CANDLES.`
-            : `STALE ENGINE DATA — last bar received ${fresh}s ago`}
+          {isCandleStale
+            ? `CANDLE DATA STALE — last completed bar ${fresh}s ago`
+            : `CANDLE DATA DELAYED — last completed bar ${fresh}s ago`}
         </div>
       )}
 
-      <div className={`overflow-x-auto${isDegraded ? ' opacity-40' : ''}`}>
+      {/* Tick-feed health — live LTP/P&L/fill-price freshness (independent of candle age) */}
+      {tickFeedUnusable && (
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
+          style={{ background: 'var(--tk-down-soft)', color: 'var(--tk-down)', borderColor: 'var(--tk-down-border)' }}>
+          TICK FEED STALE — live LTP/P&amp;L/fill prices may be stale
+          {tickDetail ? ` (${tickDetail})` : ''}
+        </div>
+      )}
+
+      <div className={`overflow-x-auto${isCandleStale ? ' opacity-40' : ''}`}>
         <table className="w-full border-collapse">
           <thead>
             <tr>
@@ -761,8 +839,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           <div className="strike-foot-diag">
             <span>BAR#{debugInfo.barIndex ?? '--'}</span>
             <span>FRESH: <span style={{
-              color: debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 300 ? 'var(--bear)'
-                : debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 120 ? 'var(--amber)'
+              color: debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > CANDLE_DEGRADED_SEC ? 'var(--bear)'
+                : debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > CANDLE_STALE_SEC ? 'var(--amber)'
                 : 'var(--bull)'
             }}>{debugInfo.dataFreshSec !== null ? `${debugInfo.dataFreshSec}s` : '--'}</span></span>
             <span>LAST BAR: {debugInfo.lastBarTs ? debugInfo.lastBarTs.slice(11, 19) : '--'}</span>
