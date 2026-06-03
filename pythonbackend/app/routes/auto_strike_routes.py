@@ -1,0 +1,493 @@
+"""
+Read-only Auto Moneyness Strike Resolver + expiry resolver (S1/S2 preview).
+
+Two endpoints, both READ-ONLY:
+
+  GET /api/v1/broker/expiries?index=NIFTY
+      Classifies the option expiries in the Fyers symbol master into
+      currentWeekly / nextWeekly / monthly + availableExpiries.
+
+  GET /api/v1/strategy/auto-strikes/preview?index=NIFTY&...
+      Resolves that day's daily-moneyness strikes (S1..S5) around an ATM
+      derived from a reference price, generates CE/PE Fyers symbols, and
+      validates each against the symbol master.
+
+NEITHER endpoint mutates anything. They do NOT:
+  - start/stop/reload StrategyRunner
+  - mutate StrategyConfig or write strategy_config_*.json
+  - change WebSocket subscriptions
+  - touch entry/exit/signal/indicator/P&L/MTM/Manual-QTP state
+  - place broker orders
+  - write to the DB or change schema
+
+This is the preview/validation layer only. Applying resolved strikes to the
+engine/config is explicitly OUT OF SCOPE for this task (future phase S4).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from datetime import date, datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter
+
+import app.models.symbol_master as sm
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["auto-strikes"])
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+# Supported indices for this preview (mirrors IndexType but kept local to keep
+# this route read-only and decoupled from engine enums where possible).
+_SUPPORTED_INDICES: frozenset[str] = frozenset({"NIFTY", "BANKNIFTY", "SENSEX"})
+
+# Fyers spot/index symbols used only for LIVE_QUOTE reference price.
+_SPOT_SYMBOL: dict[str, str] = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "SENSEX": "BSE:SENSEX-INDEX",
+}
+
+# Default ATM step per index (NIFTY = 50, the others = 100). The preview accepts
+# an override via the atmStep query param.
+_DEFAULT_ATM_STEP: dict[str, int] = {
+    "NIFTY": 50,
+    "BANKNIFTY": 100,
+    "SENSEX": 100,
+}
+
+# LIVE_QUOTE staleness threshold (seconds). If the index quote's last-traded
+# time is older than this, the reference is treated as stale and rejected.
+_LIVE_QUOTE_STALE_SECONDS = 900
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Helpers — pure functions (deterministic, no I/O)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _ist_today() -> date:
+    return datetime.now(_IST).date()
+
+
+def _nearest_step_half_up(reference: float, step: int) -> int:
+    """Half-up rounding to the nearest `step`.
+
+    Explicit floor((reference + step/2) / step) * step — NOT Python round(),
+    which uses banker's rounding and would round 23325 -> 23300 (wrong).
+
+    Examples (step=50):
+      23324.99 -> 23300
+      23325.00 -> 23350
+      23340.00 -> 23350
+      23350.00 -> 23350
+      23374.99 -> 23350
+      23375.00 -> 23400
+    """
+    return int(math.floor((reference + step / 2.0) / step) * step)
+
+
+def _ladder_offsets(atm: int) -> list[int]:
+    """Approved NIFTY moneyness ladder relative to ATM.
+
+    ATM ends in 50:  [-150, -50, 0, +50, +150]
+    ATM ends in 00:  [-200, -100, 0, +100, +200]
+
+    S1=ITM2, S2=ITM1, S3=ATM, S4=OTM1, S5=OTM2.
+    """
+    if atm % 100 == 50:
+        return [-150, -50, 0, 50, 150]
+    return [-200, -100, 0, 100, 200]
+
+
+_LABELS = ["S1", "S2", "S3", "S4", "S5"]
+_ROLES = ["ITM2", "ITM1", "ATM", "OTM1", "OTM2"]
+
+
+def _classify_expiries(all_expiries: list[date]) -> tuple[set[date], set[date]]:
+    """Split expiry dates into (weeklies, monthlies).
+
+    Monthly = the latest expiry within its (year, month). All earlier expiries
+    in that month are weeklies. This matches the Fyers monthly convention
+    (last weekly of the month becomes the monthly contract). Classification is
+    done over the full master set (past + future) so labels stay correct even
+    when an earlier expiry in the month has already passed.
+    """
+    by_month: dict[tuple[int, int], list[date]] = {}
+    for d in all_expiries:
+        by_month.setdefault((d.year, d.month), []).append(d)
+    monthlies = {max(group) for group in by_month.values()}
+    weeklies = {d for d in all_expiries if d not in monthlies}
+    return weeklies, monthlies
+
+
+def _err(code: str, message: str, http_status: int = 200, **extra: Any) -> dict[str, Any]:
+    """Structured error envelope. We return HTTP 200 with status=error so the
+    frontend always receives the machine-readable error code (no silent
+    fallback, no guessed values)."""
+    payload = {"status": "error", "errorCode": code, "message": message}
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _master_status(ok: bool, load_err: str | None) -> str:
+    if ok:
+        return "LOADED"
+    if load_err and "NOT_FOUND" in load_err:
+        return "MISSING"
+    return "ERROR"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# PART A — Expiry resolver
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.get("/api/v1/broker/expiries")
+async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
+    idx = (index or "").strip().upper()
+    if idx not in _SUPPORTED_INDICES:
+        return _err("UNSUPPORTED_INDEX", f"Unsupported index: {index}", supported=sorted(_SUPPORTED_INDICES))
+
+    ok, load_err = sm.ensure_loaded()
+    info = sm.master_info()
+    master_status = _master_status(ok, load_err)
+    if not ok:
+        return _err(
+            "SYMBOL_MASTER_MISSING",
+            f"Symbol master not available: {load_err}",
+            masterStatus=master_status,
+            masterInfo=info,
+        )
+
+    all_expiries = sm.list_expiry_dates(idx)
+    if not all_expiries:
+        return _err(
+            "NO_EXPIRY_AVAILABLE",
+            f"No option expiries found in symbol master for {idx}.",
+            masterStatus=master_status,
+            masterInfo=info,
+        )
+
+    today = _ist_today()
+    weeklies_all, monthlies_all = _classify_expiries(all_expiries)
+
+    future = [d for d in all_expiries if d >= today]
+    warnings: list[str] = []
+
+    # currentWeekly: nearest weekly expiry >= today.
+    future_weeklies = sorted(d for d in weeklies_all if d >= today)
+    current_weekly = future_weeklies[0] if future_weeklies else None
+    next_weekly = future_weeklies[1] if len(future_weeklies) > 1 else None
+    if current_weekly is None:
+        warnings.append("NO_FUTURE_WEEKLY: no weekly expiry >= today in master.")
+    elif next_weekly is None:
+        warnings.append("NO_NEXT_WEEKLY: only one future weekly expiry available.")
+
+    # monthly: current-month monthly if not passed, else next available monthly.
+    future_monthlies = sorted(d for d in monthlies_all if d >= today)
+    current_month_monthly = next(
+        (d for d in future_monthlies if d.year == today.year and d.month == today.month),
+        None,
+    )
+    monthly = current_month_monthly or (future_monthlies[0] if future_monthlies else None)
+    if monthly is None:
+        warnings.append("NO_FUTURE_MONTHLY: monthly expiry could not be inferred (returned null).")
+    elif current_month_monthly is None:
+        warnings.append(
+            "CURRENT_MONTH_MONTHLY_PASSED: current-month monthly expired; returning next monthly."
+        )
+
+    return {
+        "status": "success",
+        "data": {
+            "index": idx,
+            "source": "SYMBOL_MASTER",
+            "masterStatus": master_status,
+            "rowCount": info.get("rowCount"),
+            "defaultExpiryMode": "CURRENT_WEEKLY",
+            "availableExpiries": [d.isoformat() for d in future],
+            "currentWeekly": current_weekly.isoformat() if current_weekly else None,
+            "nextWeekly": next_weekly.isoformat() if next_weekly else None,
+            "monthly": monthly.isoformat() if monthly else None,
+            "warnings": warnings,
+        },
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Reference price resolution (preview only)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _resolve_reference_price(
+    idx: str,
+    reference_mode: str,
+    manual_reference_price: float | None,
+    reference_time: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (reference_dict, error_dict). Exactly one is non-None."""
+    mode = (reference_mode or "").strip().upper()
+
+    if mode == "MANUAL":
+        if manual_reference_price is None or manual_reference_price <= 0:
+            return None, _err(
+                "REFERENCE_PRICE_UNAVAILABLE",
+                "referenceMode=MANUAL requires a positive manualReferencePrice.",
+            )
+        return {
+            "mode": "MANUAL",
+            "price": float(manual_reference_price),
+            "referenceTime": reference_time,
+            "source": "MANUAL_TEST",
+        }, None
+
+    if mode == "LIVE_QUOTE":
+        spot_symbol = _SPOT_SYMBOL.get(idx)
+        if not spot_symbol:
+            return None, _err("UNSUPPORTED_INDEX", f"No spot symbol mapping for {idx}.")
+        try:
+            from app.models.fyers_model import fetch_quotes
+            resp = fetch_quotes([spot_symbol], use_cache=False)
+        except Exception as exc:  # broker/client failure
+            return None, _err(
+                "REFERENCE_PRICE_UNAVAILABLE",
+                f"LIVE_QUOTE fetch failed for {spot_symbol}: {exc}",
+            )
+
+        if not resp or resp.get("s") != "ok" or not resp.get("d"):
+            return None, _err(
+                "REFERENCE_PRICE_UNAVAILABLE",
+                f"No live quote returned for {spot_symbol}.",
+            )
+
+        v = (resp["d"][0] or {}).get("v", {}) or {}
+        lp = v.get("lp")
+        if lp is None or float(lp) <= 0:
+            return None, _err(
+                "REFERENCE_PRICE_UNAVAILABLE",
+                f"Live quote for {spot_symbol} has no usable last price.",
+            )
+
+        # Staleness check using last-traded epoch (tt) if present.
+        tt = v.get("tt")
+        age_seconds: float | None = None
+        if tt:
+            try:
+                age_seconds = time.time() - float(tt)
+            except (TypeError, ValueError):
+                age_seconds = None
+        if age_seconds is not None and age_seconds > _LIVE_QUOTE_STALE_SECONDS:
+            return None, _err(
+                "REFERENCE_PRICE_STALE",
+                f"Live quote for {spot_symbol} is stale ({int(age_seconds)}s old).",
+                ageSeconds=int(age_seconds),
+                staleThresholdSeconds=_LIVE_QUOTE_STALE_SECONDS,
+            )
+
+        return {
+            "mode": "LIVE_QUOTE",
+            "price": float(lp),
+            "referenceTime": reference_time,
+            "source": f"FYERS_QUOTE:{spot_symbol}",
+            "ageSeconds": int(age_seconds) if age_seconds is not None else None,
+        }, None
+
+    return None, _err(
+        "REFERENCE_PRICE_UNAVAILABLE",
+        f"Unsupported referenceMode: {reference_mode} (expected LIVE_QUOTE or MANUAL).",
+    )
+
+
+def _resolve_expiry(
+    idx: str,
+    expiry_mode: str,
+    custom_expiry: str | None,
+) -> tuple[date | None, dict[str, Any] | None]:
+    """Return (expiry_date, error_dict). Exactly one is non-None."""
+    mode = (expiry_mode or "").strip().upper()
+    valid_modes = {"CURRENT_WEEKLY", "NEXT_WEEKLY", "MONTHLY", "CUSTOM"}
+    if mode not in valid_modes:
+        return None, _err(
+            "INVALID_EXPIRY_MODE",
+            f"Unsupported expiryMode: {expiry_mode}.",
+            validModes=sorted(valid_modes),
+        )
+
+    if mode == "CUSTOM":
+        if not custom_expiry:
+            return None, _err("CUSTOM_EXPIRY_REQUIRED", "expiryMode=CUSTOM requires customExpiry (YYYY-MM-DD).")
+        try:
+            return date.fromisoformat(custom_expiry.strip()), None
+        except ValueError:
+            return None, _err("CUSTOM_EXPIRY_REQUIRED", f"customExpiry not a valid YYYY-MM-DD date: {custom_expiry}.")
+
+    all_expiries = sm.list_expiry_dates(idx)
+    if not all_expiries:
+        return None, _err("NO_EXPIRY_AVAILABLE", f"No option expiries in symbol master for {idx}.")
+
+    today = _ist_today()
+    weeklies_all, monthlies_all = _classify_expiries(all_expiries)
+    future_weeklies = sorted(d for d in weeklies_all if d >= today)
+    future_monthlies = sorted(d for d in monthlies_all if d >= today)
+
+    if mode == "CURRENT_WEEKLY":
+        if not future_weeklies:
+            return None, _err("NO_EXPIRY_AVAILABLE", f"No current weekly expiry >= today for {idx}.")
+        return future_weeklies[0], None
+
+    if mode == "NEXT_WEEKLY":
+        if len(future_weeklies) < 2:
+            return None, _err("NO_EXPIRY_AVAILABLE", f"No next weekly expiry available for {idx}.")
+        return future_weeklies[1], None
+
+    # MONTHLY
+    current_month_monthly = next(
+        (d for d in future_monthlies if d.year == today.year and d.month == today.month),
+        None,
+    )
+    monthly = current_month_monthly or (future_monthlies[0] if future_monthlies else None)
+    if monthly is None:
+        return None, _err("NO_EXPIRY_AVAILABLE", f"No monthly expiry could be inferred for {idx}.")
+    return monthly, None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# PART B — Auto strike resolver preview
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.get("/api/v1/strategy/auto-strikes/preview")
+async def auto_strikes_preview(
+    index: str = "NIFTY",
+    expiryMode: str = "CURRENT_WEEKLY",
+    customExpiry: str | None = None,
+    referenceMode: str = "MANUAL",
+    manualReferencePrice: float | None = None,
+    referenceTime: str = "09:08",
+    atmStep: int | None = None,
+    ladderMode: str = "NIFTY_50_ATM_100_LADDER",
+) -> dict[str, Any]:
+    idx = (index or "").strip().upper()
+    if idx not in _SUPPORTED_INDICES:
+        return _err("UNSUPPORTED_INDEX", f"Unsupported index: {index}", supported=sorted(_SUPPORTED_INDICES))
+
+    # ── Master must be loaded for symbol validation + expiry resolution ───────
+    ok, load_err = sm.ensure_loaded()
+    info = sm.master_info()
+    master_status = _master_status(ok, load_err)
+    if not ok:
+        return _err(
+            "SYMBOL_MASTER_MISSING",
+            f"Symbol master not available: {load_err}",
+            masterStatus=master_status,
+            masterInfo=info,
+        )
+
+    warnings: list[str] = []
+
+    # ── Resolve expiry ────────────────────────────────────────────────────────
+    expiry_date, expiry_err = _resolve_expiry(idx, expiryMode, customExpiry)
+    if expiry_err is not None:
+        expiry_err["masterStatus"] = master_status
+        return expiry_err
+
+    # ── Resolve reference price ───────────────────────────────────────────────
+    reference, ref_err = _resolve_reference_price(idx, referenceMode, manualReferencePrice, referenceTime)
+    if ref_err is not None:
+        ref_err["masterStatus"] = master_status
+        ref_err["expiry"] = expiry_date.isoformat() if expiry_date else None
+        return ref_err
+
+    # ── ATM + ladder ──────────────────────────────────────────────────────────
+    step = atmStep if (atmStep and atmStep > 0) else _DEFAULT_ATM_STEP.get(idx, 50)
+    reference_price = reference["price"]
+    atm_strike = _nearest_step_half_up(reference_price, step)
+    offsets = _ladder_offsets(atm_strike)
+    strikes = [atm_strike + o for o in offsets]
+
+    # ── Generate + validate CE/PE symbols ─────────────────────────────────────
+    from app.strategy.data_engine import build_fyers_symbol
+
+    expiry_yy = expiry_date.year % 100
+    expiry_mm = expiry_date.month
+    expiry_dd = expiry_date.day
+
+    resolved: list[dict[str, Any]] = []
+    missing: list[str] = []
+    found_count = 0
+    total_symbols = 0
+
+    for label, role, strike in zip(_LABELS, _ROLES, strikes):
+        entry: dict[str, Any] = {
+            "label": label,
+            "role": role,
+            "strike": strike,
+            "ceSymbol": None,
+            "peSymbol": None,
+            "ceFound": False,
+            "peFound": False,
+            "lotSize": None,
+            "tickSize": None,
+            "expiryInMaster": None,
+            "validationStatus": "FAIL",
+        }
+        leg_found = {"CE": False, "PE": False}
+        for opt in ("CE", "PE"):
+            full_sym = build_fyers_symbol(idx, strike, opt, expiry_yy, expiry_mm, expiry_dd)
+            entry[f"{opt.lower()}Symbol"] = full_sym
+            lookup_key = full_sym.split(":", 1)[1] if ":" in full_sym else full_sym
+            total_symbols += 1
+            master_row = sm.lookup(lookup_key)
+            if master_row is not None:
+                leg_found[opt] = True
+                found_count += 1
+                entry[f"{opt.lower()}Found"] = True
+                # lotSize/tickSize/expiryInMaster come from whichever leg is found
+                if entry["lotSize"] is None:
+                    entry["lotSize"] = master_row.lot_size
+                    entry["tickSize"] = master_row.tick_size
+                    entry["expiryInMaster"] = master_row.expiry
+            else:
+                missing.append(full_sym)
+
+        entry["validationStatus"] = "PASS" if (leg_found["CE"] and leg_found["PE"]) else "FAIL"
+        resolved.append(entry)
+
+    if found_count == total_symbols:
+        overall = "PASS"
+    elif found_count == 0:
+        overall = "FAIL"
+        warnings.append("ALL_SYMBOLS_MISSING: no generated CE/PE symbols found in master — check expiry/strikes.")
+    else:
+        overall = "FAIL"
+        warnings.append(f"PARTIAL_SYMBOLS_MISSING: {len(missing)} of {total_symbols} symbols not found in master.")
+
+    return {
+        "status": "success",
+        "data": {
+            "index": idx,
+            "mode": "AUTO_MONEYNESS",
+            "expiryMode": expiryMode.strip().upper(),
+            "expiry": expiry_date.isoformat(),
+            "reference": reference,
+            "atmRule": {
+                "atmStep": step,
+                "rounding": "HALF_UP",
+                "atmStrike": atm_strike,
+            },
+            "ladderRule": ladderMode,
+            "resolvedStrikes": resolved,
+            "validation": {
+                "totalSymbols": total_symbols,
+                "foundSymbols": found_count,
+                "missingSymbols": missing,
+                "status": overall,
+            },
+            "masterStatus": master_status,
+            "warnings": warnings,
+        },
+    }

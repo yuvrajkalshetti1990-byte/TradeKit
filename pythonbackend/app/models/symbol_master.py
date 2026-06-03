@@ -29,6 +29,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ class _SymbolRow:
     instrument_name: str  # OPTIDX / IO
     option_type: str      # CE / PE
     exchange: str         # NFO / BFO
+    company_name: str     # index root, e.g. "NIFTY" / "BANKNIFTY" / "SENSEX"
 
 
 def _resolve_path() -> Path | None:
@@ -98,6 +100,7 @@ def _load_from_file(path: Path) -> dict[str, _SymbolRow]:
                     instrument_name=instr,
                     option_type=(row.get("option_type") or "").strip(),
                     exchange=(row.get("exchange") or "").strip(),
+                    company_name=(row.get("company_name") or "").strip(),
                 )
             except (ValueError, KeyError):
                 continue
@@ -167,3 +170,37 @@ def find_master_file() -> tuple[bool, str | None]:
         if p.is_file():
             return True, str(p)
     return False, None
+
+
+def parse_expiry(expiry_str: str) -> date | None:
+    """Parse a CSV expiry string ("09-Jun-2026") into a date. Returns None on failure."""
+    s = (expiry_str or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%d-%b-%Y").date()
+    except ValueError:
+        return None
+
+
+def list_expiry_dates(index_root: str) -> list[date]:
+    """Return sorted distinct option expiry dates for an index (by company_name).
+
+    `index_root` is matched case-insensitively against the CSV company_name
+    column (e.g. "NIFTY", "BANKNIFTY", "SENSEX"). This avoids the FINNIFTY /
+    MIDCPNIFTY / NIFTYNXT50 ambiguity that trading-symbol prefix matching has.
+
+    Read-only. Returns [] if master not loaded or no matching rows found.
+    Does NOT trigger loading — call ensure_loaded() first.
+    """
+    if _master_cache is None:
+        return []
+    root = (index_root or "").strip().upper()
+    seen: set[date] = set()
+    for row in _master_cache.values():
+        if (row.company_name or "").strip().upper() != root:
+            continue
+        d = parse_expiry(row.expiry)
+        if d is not None:
+            seen.add(d)
+    return sorted(seen)
