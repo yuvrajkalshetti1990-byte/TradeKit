@@ -339,11 +339,15 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
 interface StrikeRow {
   label: string;   // "S1".."S5"
   strike: number;
-  open: number;
+  open: number | null;
+  openReliable?: boolean;
+  dayOpenSource?: string;
+  dayOpenConfirmed?: boolean;
+  dayOpenMismatch?: boolean;
   ltp: number;
   ce: number;
   pe: number;
-  change: number;
+  change: number | null;
   lead: string;
   regime: string;
   indReg: string;
@@ -424,6 +428,31 @@ function centerStrikeRows(rows: StrikeRow[], centerStrike: number | null, radius
 
 
 
+// Candle freshness is timeframe-aware. The current strategy table is 3-minute candle
+// authority, so the last COMPLETED bar naturally ages up to ~one full interval (180s)
+// before the next bar closes — a 120–180s-old candle is NORMAL, not stale.
+//   <= CANDLE_STALE_SEC (240s)         : healthy, no banner
+//   CANDLE_STALE_SEC..CANDLE_DEGRADED  : candle DELAYED banner (warn)
+//   > CANDLE_DEGRADED_SEC (360s)       : candle STALE banner (degraded + dim)
+const CANDLE_INTERVAL_SEC = 180;   // 3-min bar (NIFTY/BANKNIFTY/SENSEX all 3-min)
+const CANDLE_GRACE_SEC = 60;
+const CANDLE_STALE_SEC = CANDLE_INTERVAL_SEC + CANDLE_GRACE_SEC;   // 240
+const CANDLE_DEGRADED_SEC = CANDLE_INTERVAL_SEC * 2;              // 360
+
+// Tick-feed health — sourced from /api/v1/market-data/health (separate from candle age).
+// Fields are optional: a backend that has not yet been restarted with the honest health
+// fields simply omits tickFeed, in which case no tick-feed banner is shown.
+interface TickFeedHealth {
+  usable?: boolean;
+  worstTickAgeSec?: number | null;
+  allSymbolsStale?: boolean;
+  subscribedStaleSymbols?: string[];
+}
+interface MarketDataHealth {
+  tickFeed?: TickFeedHealth;
+  ws?: { usable?: boolean; reconnectCount?: number; lastReconnectAt?: string | null; lastReconnectReason?: string | null };
+}
+
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
@@ -438,6 +467,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [debugInfo, setDebugInfo] = useState<{ snapshotTs: string | null; lastBarTs: string | null; dataFreshSec: number | null; barIndex: number | null; renderTs: string | null }>({
     snapshotTs: null, lastBarTs: null, dataFreshSec: null, barIndex: null, renderTs: null,
   });
+  const [marketClosed, setMarketClosed] = useState<boolean>(false);
+  const [tickHealth, setTickHealth] = useState<MarketDataHealth | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -466,6 +497,10 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               label: s.label ?? '',
               strike: s.strike,
               open: s.open,
+              openReliable: s.openReliable,
+              dayOpenSource: s.dayOpenSource,
+              dayOpenConfirmed: s.dayOpenConfirmed,
+              dayOpenMismatch: s.dayOpenMismatch,
               ltp: s.ltp,
               ce: s.ce,
               pe: s.pe,
@@ -504,11 +539,16 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           setEngineRunning(true);
           setIsLastSession(false);
           setIsWarmingUp(data.data.isWarmingUp ?? false);
+          setMarketClosed(data.data.marketClosed ?? false);
           if (data.data.strikes?.length > 0) {
             const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
               label: s.label ?? '',
               strike: s.strike,
               open: s.open,
+              openReliable: s.openReliable,
+              dayOpenSource: s.dayOpenSource,
+              dayOpenConfirmed: s.dayOpenConfirmed,
+              dayOpenMismatch: s.dayOpenMismatch,
               ltp: s.ltp,
               ce: s.ce,
               pe: s.pe,
@@ -543,6 +583,27 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
     fetchEngineSnapshot();
     const interval = setInterval(fetchEngineSnapshot, 3000);
     return () => clearInterval(interval);
+  }, []);
+
+  // Narrow read-only poll of backend market-data health for tick-feed status only.
+  // Separate from candle freshness; never blocks table rendering and tolerates the
+  // pre-honest-fields backend shape (tickFeed simply absent → no tick-feed banner).
+  useEffect(() => {
+    let cancelled = false;
+    const fetchTickHealth = async () => {
+      try {
+        const res = await fetch('/api/v1/market-data/health?index=NIFTY');
+        const data = await res.json();
+        if (!cancelled && data && data.data) {
+          setTickHealth({ tickFeed: data.data.tickFeed, ws: data.data.ws });
+        }
+      } catch {
+        // ignore — keep last known tick-feed state; table rendering is unaffected
+      }
+    };
+    fetchTickHealth();
+    const hInterval = setInterval(fetchTickHealth, 5000);
+    return () => { cancelled = true; clearInterval(hInterval); };
   }, []);
 
   if (!mounted) {
@@ -586,90 +647,143 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const indicatorLabel = 'ENGINE INDICATORS';
 
   const fresh = debugInfo.dataFreshSec;
-  const isStale = fresh !== null && fresh > 120;
-  const isDegraded = fresh !== null && fresh > 300;
+  // Timeframe-aware candle freshness (3-min bars). 120–180s old is NORMAL — no banner.
+  const isCandleDelayed = fresh !== null && fresh > CANDLE_STALE_SEC && fresh <= CANDLE_DEGRADED_SEC;
+  const isCandleStale = fresh !== null && fresh > CANDLE_DEGRADED_SEC;
+
+  // Tick-feed health — independent of candle age. Only warn during an open session when
+  // the backend honestly reports the feed unusable / all subscribed symbols stale.
+  const tf = tickHealth?.tickFeed;
+  const tickFeedUnusable = (
+    engineRunning === true && !marketClosed && tf !== undefined
+    && (tf.usable === false || tf.allSymbolsStale === true)
+  );
+  const tickWorstAge = tf?.worstTickAgeSec ?? null;
+  const tickStaleCount = tf?.subscribedStaleSymbols?.length ?? null;
+  const tickReconnects = tickHealth?.ws?.reconnectCount ?? null;
+  const tickReconnectReason = tickHealth?.ws?.lastReconnectReason ?? null;
+  const tickDetail = [
+    tickWorstAge !== null ? `worst tick ${Math.round(tickWorstAge)}s` : null,
+    tickStaleCount !== null ? `${tickStaleCount} stale symbols` : null,
+    tickReconnects ? `reconnects ${tickReconnects}` : null,
+    tickReconnectReason ? `last: ${tickReconnectReason}` : null,
+  ].filter(Boolean).join(' · ');
 
   return (
-    <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className}`}>
+    <div className={`tk-table-wrap overflow-hidden ${className}`}>
+
+      {/* Session / warming / stale banners */}
       {isLastSession && lastSessionDate && (
-        <div className="px-3 py-1.5 text-[10px] font-bold text-center bg-yellow-900/50 text-yellow-300">
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
+          style={{ background: 'var(--tk-warn-soft)', color: 'var(--tk-warn)', borderColor: 'var(--tk-warn-border)' }}>
           Showing last session: {lastSessionDate} — Engine offline
         </div>
       )}
       {isWarmingUp && (
-        <div className="px-3 py-1.5 text-[10px] font-bold text-center bg-blue-900/40 text-blue-300">
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
+          style={{ background: 'var(--tk-accent-soft)', color: 'var(--tk-accent)', borderColor: 'var(--tk-accent-ring)' }}>
           WARMING UP — loading historical bars, indicators not yet available
         </div>
       )}
-      {isStale && (
-        <div className={`px-3 py-1.5 text-[10px] font-bold text-center ${isDegraded ? 'bg-red-900/60 text-red-300' : 'bg-yellow-900/50 text-yellow-300'}`}>
-          {isDegraded
-            ? `DEGRADED — ENGINE DATA ${fresh}s OLD. NO FRESH CANDLES.`
-            : `STALE ENGINE DATA — last bar received ${fresh}s ago`}
+      {/* Candle freshness — timeframe-aware; separate from tick-feed health */}
+      {(isCandleDelayed || isCandleStale) && (
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
+          style={isCandleStale
+            ? { background: 'var(--tk-down-soft)', color: 'var(--tk-down)', borderColor: 'var(--tk-down-border)' }
+            : { background: 'var(--tk-warn-soft)', color: 'var(--tk-warn)', borderColor: 'var(--tk-warn-border)' }}>
+          {isCandleStale
+            ? `CANDLE DATA STALE — last completed bar ${fresh}s ago`
+            : `CANDLE DATA DELAYED — last completed bar ${fresh}s ago`}
         </div>
       )}
-      <div className={`overflow-x-auto ${isDegraded ? 'opacity-40' : ''}`}>
-        <table className="w-full text-[10px] border-collapse">
-          <thead className="bg-[#1d4ed8]">
+
+      {/* Tick-feed health — live LTP/P&L/fill-price freshness (independent of candle age) */}
+      {tickFeedUnusable && (
+        <div className="px-3 py-1.5 text-[10px] font-bold text-center border-b"
+          style={{ background: 'var(--tk-down-soft)', color: 'var(--tk-down)', borderColor: 'var(--tk-down-border)' }}>
+          TICK FEED STALE — live LTP/P&amp;L/fill prices may be stale
+          {tickDetail ? ` (${tickDetail})` : ''}
+        </div>
+      )}
+
+      <div className={`overflow-x-auto${isCandleStale ? ' opacity-40' : ''}`}>
+        <table className="w-full border-collapse">
+          <thead>
             <tr>
-              {["STRIKE", "OPEN", "LTP", "CE", "PE", "CHANGE", "LEAD", "REGIME", "IND.REG", "T.MODE", "T.TYPE", "MANUAL"].map(h => (
-                <th key={h} className="px-1 py-1 text-left font-bold text-white border-r border-blue-900 whitespace-nowrap">
-                  {h}
-                </th>
+              {['STRIKE','OPEN','LTP','CE','PE','CHG','LEAD','REGIME','IND','T.MODE','T.TYPE','MANUAL'].map(h => (
+                <th key={h} className="tk-th">{h}</th>
               ))}
             </tr>
           </thead>
-
           <tbody>
             {visibleStrikeData.length === 0 ? (
               <tr>
-                <td colSpan={12} className="px-4 py-8 text-center text-gray-500">
-                  {engineRunning === null ? 'Loading strike data...' : 'No strike data available'}
+                <td colSpan={12} className="px-4 py-8 text-center text-sm"
+                  style={{ color: 'var(--tk-fg-3)', fontFamily: 'var(--tk-font-sans)' }}>
+                  {engineRunning === null ? 'Loading strike data…' : 'No strike data available'}
                 </td>
               </tr>
             ) : visibleStrikeData.map((row, i) => {
               const isSelectedCenter = selectedStrike !== null ? Number(row.strike) === selectedStrike : row.isATM;
-              return (
-                <tr
-                  key={i}
-                  onClick={() => setSelectedStrike(Number(row.strike))}
-                  className={`cursor-pointer border-t border-gray-800 transition-colors ${isSelectedCenter ? 'bg-yellow-900/40 border-yellow-600' : 'hover:bg-gray-800/50'}`}
-                >
-                  <td className={`px-1 py-1 font-mono ${isSelectedCenter ? 'text-yellow-300 font-bold' : 'text-gray-400'}`}>{row.strike}</td>
-                  <td className="px-1 py-1 text-gray-400">{row.open}</td>
-                  <td className="px-1 py-1 font-bold text-white">{row.ltp}</td>
-                  <td className="px-1 py-1 text-blue-300 font-semibold">{row.ce}</td>
-                  <td className="px-1 py-1 text-red-300 font-semibold">{row.pe}</td>
-                  <td className={`px-1 py-1 font-bold ${row.change >= 0 ? "text-green-400" : "text-red-400"}`}>
-                    {row.change >= 0 ? '+' : ''}{row.change}
-                  </td>
-                  <td className="px-1 py-1 text-orange-400">
-                    {row.lead}
-                  </td>
-                  <td className={`px-1 py-1 font-bold text-center ${row.regime === 'BEARISH' ? 'text-red-400' : row.regime === 'SHORT COV' ? 'text-orange-400' : row.regime === 'BULLISH' ? 'text-green-400' : 'text-gray-400'}`}>
-                    {row.regime}
-                  </td>
-                  <td className={`px-1 py-1 font-semibold ${row.indReg === 'Bullish' ? 'text-green-400' : row.indReg === 'Bearish' ? 'text-red-400' : row.indReg === 'Neutral' ? 'text-yellow-400' : 'text-gray-400'}`}>{row.indReg}</td>
-                  <td className="px-1 py-1 text-blue-400 font-semibold">{row.tMode}</td>
-                  <td className="px-1 py-1 text-green-400 font-semibold">{row.tType}</td>
+              const isAtm = row.isATM;
+              const rowBg = isSelectedCenter
+                ? { background: 'rgba(245,158,11,0.10)', boxShadow: 'inset 3px 0 0 var(--amber)' }
+                : {};
 
-                  {/* MANUAL Column */}
-                  <td className="px-1 py-1">
+              const regimeColor = row.regime === 'BEARISH' ? 'var(--tk-down)'
+                : row.regime === 'SHORT COV' ? 'var(--tk-warn)'
+                : row.regime === 'BULLISH' ? 'var(--tk-up)'
+                : 'var(--tk-fg-3)';
+              const indRegColor = row.indReg === 'Bullish' ? 'var(--tk-up)'
+                : row.indReg === 'Bearish' ? 'var(--tk-down)'
+                : row.indReg === 'Neutral' ? 'var(--tk-warn)'
+                : 'var(--tk-fg-3)';
+
+              return (
+                <tr key={i} onClick={() => setSelectedStrike(Number(row.strike))}
+                  className={`cursor-pointer ${isAtm ? 'tk-tr-atm' : ''}`}
+                  style={rowBg}>
+                  <td className="tk-td" style={{ fontFamily: 'var(--tk-font-sans)' }}>
+                    <span className="font-semibold" style={{ color: isSelectedCenter ? 'var(--tk-warn)' : 'var(--tk-fg-1)' }}>
+                      {row.strike}
+                    </span>
+                    {isAtm && (
+                      <span className="ml-1.5 tk-pill tk-pill-warn" style={{ fontSize: 8, verticalAlign: 'middle' }}>ATM</span>
+                    )}
+                  </td>
+                  <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>
+                    {row.open == null ? '—' : row.open}
+                  </td>
+                  <td className="tk-td font-semibold" style={{ color: 'var(--tk-fg-1)' }}>{row.ltp}</td>
+                  <td className="tk-td" style={{ color: 'var(--tk-accent)' }}>{row.ce}</td>
+                  <td className="tk-td" style={{ color: 'var(--tk-down)' }}>{row.pe}</td>
+                  <td className="tk-td font-semibold"
+                    style={{ color: row.change == null ? 'var(--tk-fg-4)' : row.change >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                    {row.change == null ? '—' : `${row.change >= 0 ? '+' : ''}${row.change}`}
+                  </td>
+                  <td className="tk-td" style={{ color: 'var(--tk-warn)' }}>{row.lead}</td>
+                  <td className="tk-td">
+                    <span className="tk-pill" style={{ fontSize: 9,
+                      background: row.regime === 'BEARISH' ? 'var(--tk-down-soft)' : row.regime === 'BULLISH' ? 'var(--tk-up-soft)' : 'var(--tk-warn-soft)',
+                      borderColor: row.regime === 'BEARISH' ? 'var(--tk-down-border)' : row.regime === 'BULLISH' ? 'var(--tk-up-border)' : 'var(--tk-warn-border)',
+                      color: regimeColor }}>
+                      {row.regime}
+                    </span>
+                  </td>
+                  <td className="tk-td font-semibold" style={{ color: indRegColor }}>{row.indReg}</td>
+                  <td className="tk-td" style={{ color: 'var(--tk-accent)' }}>{row.tMode}</td>
+                  <td className="tk-td" style={{ color: 'var(--tk-up)' }}>{row.tType}</td>
+                  <td className="tk-td">
                     <button
                       onClick={(event) => {
                         event.stopPropagation();
                         setManualPopupData({
-                          label: row.label,
-                          index: 'NIFTY',
-                          strike: String(row.strike),
-                          ce: String(row.ce),
-                          pe: String(row.pe),
-                          spot: '--'
+                          label: row.label, index: 'NIFTY',
+                          strike: String(row.strike), ce: String(row.ce), pe: String(row.pe), spot: '--'
                         });
                         setShowManualPopup(true);
                       }}
-                      className="px-2 py-0.5 bg-green-600 hover:bg-green-700 text-white text-[10px] font-bold rounded transition-colors"
-                    >
+                      className="trade-btn">
                       Trade
                     </button>
                   </td>
@@ -694,85 +808,41 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
         )}
 
         {/* Indicators Footer */}
-        <div className="border-t border-gray-700 bg-[#020617] text-[11px] px-3 py-2">
-          <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px]">
-            <span className={`rounded px-2 py-0.5 font-semibold bg-emerald-900/40 text-emerald-300`}>
-              {indicatorLabel}
-            </span>
-            {selectedStrike !== null ? (
-              <span className="rounded bg-blue-950/60 px-2 py-0.5 font-semibold text-blue-300">
-                CENTER {selectedStrike}
-              </span>
-            ) : null}
-
+        <div className="border-t" style={{ borderColor: 'var(--tk-border-1)', background: 'var(--tk-bg-1)' }}>
+          <div className="strike-foot-head">
+            <span className="badge-en">{indicatorLabel}</span>
+            {selectedStrike !== null && (
+              <span className="badge-ctr">CTR {selectedStrike}</span>
+            )}
           </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5 xl:grid-cols-10">
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">LTP</div>
-              <div className="text-sm font-bold text-white">
-                {Number.isFinite(selectedStrikeRow?.ltp) ? selectedStrikeRow!.ltp.toFixed(2) : '--'}
+          <div className="strike-foot-grid">
+            {([
+              { k: 'LTP',  v: Number.isFinite(selectedStrikeRow?.ltp) ? selectedStrikeRow!.ltp.toFixed(2) : '--', tone: '' },
+              { k: 'EMA',  v: formatIndicatorValue(displayedIndicators.ema, 2), tone: 'violet' },
+              { k: 'VWAP', v: formatIndicatorValue(displayedIndicators.vwap, 2), tone: 'amber' },
+              { k: 'VWMA', v: formatIndicatorValue(displayedIndicators.vwma, 2), tone: 'accent' },
+              { k: 'ROC',  v: formatIndicatorValue(displayedIndicators.roc), tone: (displayedIndicators.roc ?? 0) < 0 ? 'bear' : 'bull' },
+              { k: 'RSI',  v: formatIndicatorValue(displayedIndicators.rsi), tone: '' },
+              { k: '-DI',  v: formatIndicatorValue(displayedIndicators.minusDI), tone: (displayedIndicators.minusDI ?? 0) > (displayedIndicators.plusDI ?? 0) ? 'bear' : 'muted' },
+              { k: '+DI',  v: formatIndicatorValue(displayedIndicators.plusDI), tone: (displayedIndicators.plusDI ?? 0) > (displayedIndicators.minusDI ?? 0) ? 'bull' : 'muted' },
+              { k: 'ADX',  v: formatIndicatorValue(displayedIndicators.adx), tone: 'accent' },
+              { k: 'CHOP', v: formatIndicatorValue(displayedIndicators.chop), tone: (displayedIndicators.chop ?? 0) > 61.8 ? 'amber' : 'muted' },
+            ] as const).map(item => (
+              <div key={item.k} className="strike-foot-cell">
+                <div className="k">{item.k}</div>
+                <div className={`v${item.tone ? ` ${item.tone}` : ''}`}>{item.v}</div>
               </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">EMA</div>
-              <div className="text-sm font-bold text-purple-400">
-                {formatIndicatorValue(displayedIndicators.ema, 2)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">VWAP</div>
-              <div className="text-sm font-bold text-yellow-400">
-                {formatIndicatorValue(displayedIndicators.vwap, 2)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">VWMA</div>
-              <div className="text-sm font-bold text-sky-400">
-                {formatIndicatorValue(displayedIndicators.vwma, 2)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">ROC</div>
-              <div className={`text-sm font-bold ${(displayedIndicators.roc ?? 0) < 0 ? 'text-red-400' : 'text-green-400'}`}>
-                {formatIndicatorValue(displayedIndicators.roc)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">RSI</div>
-              <div className="text-sm font-bold text-white">
-                {formatIndicatorValue(displayedIndicators.rsi)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">-DI</div>
-              <div className={`text-sm font-bold ${(displayedIndicators.minusDI ?? 0) > (displayedIndicators.plusDI ?? 0) ? 'text-red-400' : 'text-slate-300'}`}>
-                {formatIndicatorValue(displayedIndicators.minusDI)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">+DI</div>
-              <div className={`text-sm font-bold ${(displayedIndicators.plusDI ?? 0) > (displayedIndicators.minusDI ?? 0) ? 'text-green-400' : 'text-slate-300'}`}>
-                {formatIndicatorValue(displayedIndicators.plusDI)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">ADX</div>
-              <div className="text-sm font-bold text-cyan-400">
-                {formatIndicatorValue(displayedIndicators.adx)}
-              </div>
-            </div>
-            <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-              <div className="text-[9px] font-semibold tracking-wide text-slate-500">CHOP</div>
-              <div className={`text-sm font-bold ${(displayedIndicators.chop ?? 0) > 61.8 ? 'text-orange-400' : 'text-slate-300'}`}>
-                {formatIndicatorValue(displayedIndicators.chop)}
-              </div>
-            </div>
+            ))}
           </div>
 
-          {/* DEBUG: live data health strip */}
-          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-0.5 text-[9px] text-slate-500 font-mono border-t border-slate-800 pt-1">
+          {/* Diagnostic strip */}
+          <div className="strike-foot-diag">
             <span>BAR#{debugInfo.barIndex ?? '--'}</span>
-            <span>FRESH: <span className={debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 300 ? 'text-red-400' : debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > 120 ? 'text-yellow-400' : 'text-green-400'}>{debugInfo.dataFreshSec !== null ? `${debugInfo.dataFreshSec}s` : '--'}</span></span>
+            <span>FRESH: <span style={{
+              color: debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > CANDLE_DEGRADED_SEC ? 'var(--bear)'
+                : debugInfo.dataFreshSec !== null && debugInfo.dataFreshSec > CANDLE_STALE_SEC ? 'var(--amber)'
+                : 'var(--bull)'
+            }}>{debugInfo.dataFreshSec !== null ? `${debugInfo.dataFreshSec}s` : '--'}</span></span>
             <span>LAST BAR: {debugInfo.lastBarTs ? debugInfo.lastBarTs.slice(11, 19) : '--'}</span>
             <span>SNAP: {debugInfo.snapshotTs ? debugInfo.snapshotTs.slice(11, 19) : '--'}</span>
             <span>RENDER: {debugInfo.renderTs ? debugInfo.renderTs.slice(11, 19) : '--'}</span>

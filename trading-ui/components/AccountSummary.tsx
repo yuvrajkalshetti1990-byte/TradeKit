@@ -31,10 +31,13 @@ interface TradeRow {
   peStrike: string;
   cePrice: string;
   pePrice: string;
+  tradeId: string | null;
+  isActive: boolean;
 }
 
 interface RawTrade {
   active: boolean;
+  tradeId?: string;
   floatingPnl?: number;
   realizedPnl?: number;
   direction?: string;
@@ -72,6 +75,7 @@ interface MtmStrategyBucket {
   activeCount: number;
   priceReliable: boolean;
   protection: ScopedProtection;
+  savedConfig: MtmSavedConfig;
 }
 
 interface MtmManualBucket {
@@ -102,6 +106,14 @@ interface MtmSummary {
   manual: MtmManualBucket;
   account: MtmAccountBucket;
   warnings: string[];
+}
+
+interface MtmSavedConfig {
+  enabled: boolean;
+  mtmTarget: number | null;
+  trailTrigger: number | null;
+  trailJump: number | null;
+  mtmSl: number | null;
 }
 
 interface ScopedMtmCfg {
@@ -139,10 +151,12 @@ function formatTrig(raw: string | null | undefined): string {
 
 const AccountSummary = ({
   className = "",
+  index = "NIFTY",
   mtmSummary = null,
   refreshMtmSummary = () => {},
 }: {
   className?: string;
+  index?: string;
   mtmSummary?: MtmSummary | null;
   refreshMtmSummary?: () => void;
 }) => {
@@ -150,6 +164,7 @@ const AccountSummary = ({
   const [strategyCfg, setStrategyCfg] = useState<ScopedMtmCfg>(defaultScopeCfg());
   const [savingScope, setSavingScope] = useState<string | null>(null);
   const [resettingScope, setResettingScope] = useState<string | null>(null);
+  const [saveStrategyError, setSaveStrategyError] = useState<string | null>(null);
   const dirtyStrategyRef = useRef(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [newAccountName, setNewAccountName] = useState('');
@@ -248,6 +263,8 @@ const AccountSummary = ({
   }, []);
 
   const [tradeData, setTradeData] = useState<TradeRow[]>([]);
+  const [bookingId, setBookingId] = useState<string | null>(null);
+  const [bookResult, setBookResult] = useState<string | null>(null);
   const [stats, setStats] = useState({
     capital: '0',
     dayPnl: '0',
@@ -258,21 +275,29 @@ const AccountSummary = ({
   const [engineRunning, setEngineRunning] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  // Sync strategy enabled toggle from parent-provided snapshot — skip if user has unsaved changes
+  // Hydrate all strategy MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmSummary) return;
     if (dirtyStrategyRef.current) return;
-    setStrategyCfg(c => ({ ...c, enabled: mtmSummary.strategy.protection.enabled }));
+    const sc = mtmSummary.strategy.savedConfig;
+    setStrategyCfg({
+      enabled: sc?.enabled ?? mtmSummary.strategy.protection.enabled,
+      mtmTarget: sc?.mtmTarget ?? null,
+      trailTrigger: sc?.trailTrigger ?? null,
+      trailJump: sc?.trailJump ?? null,
+      mtmSl: sc?.mtmSl ?? 0,
+    });
   }, [mtmSummary]);
 
   const saveMtmConfig = async (scope: string, cfg: ScopedMtmCfg) => {
     setSavingScope(scope);
+    setSaveStrategyError(null);
     try {
-      await fetch('/api/v1/mtm/config', {
+      const res = await fetch('/api/v1/mtm/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          index: 'NIFTY',
+          index,
           scope,
           enabled: cfg.enabled,
           mtm_target: cfg.mtmTarget,
@@ -281,8 +306,16 @@ const AccountSummary = ({
           mtm_sl: cfg.mtmSl,
         }),
       });
+      let data: Record<string, unknown> | null = null;
+      try { data = await res.json(); } catch { /* non-JSON */ }
+      if (!res.ok) {
+        setSaveStrategyError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
+        return;
+      }
       dirtyStrategyRef.current = false;
       refreshMtmSummary();
+    } catch {
+      setSaveStrategyError('Network error — backend unreachable');
     } finally {
       setSavingScope(null);
     }
@@ -291,8 +324,13 @@ const AccountSummary = ({
   const resetMtm = async (scope: string) => {
     setResettingScope(scope);
     try {
-      await fetch(`/api/v1/mtm/reset?index=NIFTY&scope=${scope}`, { method: 'POST' });
-      refreshMtmSummary();
+      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=${scope}`, { method: 'POST' });
+      if (res.ok) {
+        dirtyStrategyRef.current = false;
+        setSaveStrategyError(null);
+        setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
+        refreshMtmSummary();
+      }
     } finally {
       setResettingScope(null);
     }
@@ -330,6 +368,8 @@ const AccountSummary = ({
             peStrike: t.optionType === 'PE' ? String(t.strikePrice) : '-',
             cePrice: t.optionType === 'CE' ? Number(t.entryPrice).toFixed(2) : '-',
             pePrice: t.optionType === 'PE' ? Number(t.entryPrice).toFixed(2) : '-',
+            tradeId: t.tradeId || null,
+            isActive: t.active || false,
           };
         });
         setTradeData(mapped);
@@ -361,6 +401,31 @@ const AccountSummary = ({
     const interval = setInterval(fetchLiveTrades, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleBook = async (tradeId: string, label: string) => {
+    if (bookingId) return;
+    setBookingId(tradeId);
+    setBookResult(null);
+    try {
+      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        const d = data.data;
+        setBookResult(`✅ ${label} booked @ ₹${d.exit_price} · P&L ₹${d.realized_pnl}`);
+        await fetchLiveTrades();
+      } else {
+        setBookResult(`❌ ${data.detail || data.message || 'Book failed'}`);
+      }
+    } catch {
+      setBookResult('❌ Network error — backend unreachable');
+    } finally {
+      setBookingId(null);
+    }
+  };
 
   if (!mounted) {
     return (
@@ -470,7 +535,7 @@ const AccountSummary = ({
   const activeAccount = accounts.find(acc => acc.id === activeAccountId) || accounts[0];
 
   return (
-    <div className={`border border-gray-700 bg-[#111827] rounded-md overflow-hidden ${className}`}>
+    <div className={`tk-table-wrap ${className}`}>
       {/* Account Selector Section */}
       <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
         <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
@@ -587,11 +652,19 @@ const AccountSummary = ({
           </div>
         )}
 
+      {bookResult && (
+        <div className={`px-3 py-1.5 text-[11px] font-semibold border-b border-gray-800 ${
+          bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'
+        }`}>
+          {bookResult}
+        </div>
+      )}
+
       <div className="overflow-x-auto">
         <table className="w-full text-[10px] border-collapse">
           <thead className="bg-[#1f2937]">
             <tr>
-              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "SL/TRGT", "TRIG", "S", "B"].map(h => (
+              {["STRIKE", "ENTRY", "EXIT", "LOTS", "PRICE", "PTS", "P&L", "SL/TRGT", "TRIG", "S", "B", "BOOK"].map(h => (
                 <th key={h} className="px-1 py-1 text-left font-bold text-gray-300 border-r border-gray-700 whitespace-nowrap">
                   {h}
                 </th>
@@ -636,6 +709,23 @@ const AccountSummary = ({
                 </td>
                 <td className="px-1 py-1 text-center text-gray-300">{trade.s}</td>
                 <td className="px-1 py-1 text-center text-gray-300">{trade.b}</td>
+                <td className="px-1 py-1 text-center">
+                  {trade.isActive && trade.tradeId ? (
+                    <button
+                      onClick={() => handleBook(trade.tradeId!, trade.strike)}
+                      disabled={!!bookingId}
+                      className={`px-2 py-0.5 text-white text-[9px] font-bold rounded transition-colors ${
+                        bookingId === trade.tradeId
+                          ? 'bg-gray-600 opacity-60 cursor-wait'
+                          : 'bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed'
+                      }`}
+                    >
+                      {bookingId === trade.tradeId ? '…' : 'BOOK'}
+                    </button>
+                  ) : (
+                    <span className="text-gray-700 text-[9px]">—</span>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -699,6 +789,17 @@ const AccountSummary = ({
             </span>
           </div>
 
+          {/* Saved Protection Config */}
+          {mtmSummary?.strategy?.savedConfig && (
+            <div className="px-3 py-1 flex flex-wrap gap-x-3 border-b border-gray-800 bg-[#080d17] text-[9px]">
+              <span className="text-gray-600">Saved:</span>
+              <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.strategy.savedConfig.mtmTarget != null ? '₹' + mtmSummary.strategy.savedConfig.mtmTarget.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.strategy.savedConfig.trailTrigger != null ? '₹' + mtmSummary.strategy.savedConfig.trailTrigger.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.strategy.savedConfig.trailJump != null ? '₹' + mtmSummary.strategy.savedConfig.trailJump.toLocaleString() : '—'}</span></span>
+              <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.strategy.savedConfig.mtmSl ? '₹' + mtmSummary.strategy.savedConfig.mtmSl.toLocaleString() : '—'}</span></span>
+            </div>
+          )}
+
           {/* Strategy editable controls */}
           <div className="px-3 py-2 text-[10px]">
             <div className="flex items-center gap-2 mb-1.5 flex-wrap">
@@ -726,6 +827,9 @@ const AccountSummary = ({
                 >
                   {resettingScope === 'strategy' ? '…' : 'RESET'}
                 </button>
+                {saveStrategyError && (
+                  <span className="text-[9px] text-red-400">{saveStrategyError}</span>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap gap-x-2 gap-y-1 items-center">
@@ -758,33 +862,33 @@ const AccountSummary = ({
         </div>
 
         {/* Account Summary Footer */}
-        <div className="border-t border-gray-700 bg-[#020617] text-[11px]">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 px-3 py-2">
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">CAPITAL</span>
-              <span className="text-green-400 font-bold">₹{parseFloat(stats.capital).toLocaleString()}</span>
+        <div className="border-t" style={{ borderColor: 'var(--tk-border-1)' }}>
+          <div className="acct-kpi-row">
+            <div className="acct-kpi-cell">
+              <span className="k">CAPITAL</span>
+              <span className="v">₹{parseFloat(stats.capital).toLocaleString()}</span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">DAY P&L</span>
-              <span className={`font-bold ${parseFloat(stats.dayPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+            <div className="acct-kpi-cell">
+              <span className="k">DAY P&amp;L</span>
+              <span className={`v${parseFloat(stats.dayPnl) >= 0 ? ' bull' : ' bear'}`}>
                 ₹{parseFloat(stats.dayPnl).toLocaleString()}
               </span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">TOTAL P&L</span>
-              <span className={`font-bold ${parseFloat(stats.totalPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+            <div className="acct-kpi-cell">
+              <span className="k">TOTAL P&amp;L</span>
+              <span className={`v${parseFloat(stats.totalPnl) >= 0 ? ' bull' : ' bear'}`}>
                 ₹{parseFloat(stats.totalPnl).toLocaleString()}
               </span>
             </div>
-            <div className="flex flex-col">
-              <span className="text-gray-400 text-[10px]">AVAILABLE MARGIN</span>
-              <span className="text-blue-400 font-bold">₹{parseFloat(stats.margin).toLocaleString()}</span>
+            <div className="acct-kpi-cell">
+              <span className="k">AVAILABLE MARGIN</span>
+              <span className="v accent">₹{parseFloat(stats.margin).toLocaleString()}</span>
             </div>
           </div>
 
-          <div className="px-3 py-2 text-gray-500 border-t border-gray-800">
-            <span className="text-[10px]">HIST:</span>
-            <span className="ml-1">{stats.hist.length > 0 ? stats.hist.map(v => `₹${v}`).join(' | ') : 'No history'}</span>
+          <div className="pnl-hist">
+            <span className="l">HIST</span>
+            <span style={{ color: 'var(--text-mid)' }}>{stats.hist.length > 0 ? stats.hist.map(v => `₹${v}`).join(' | ') : 'No history'}</span>
           </div>
         </div>
       </div>

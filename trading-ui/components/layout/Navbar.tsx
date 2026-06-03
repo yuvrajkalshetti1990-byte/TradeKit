@@ -107,85 +107,88 @@ const Navbar: React.FC<NavbarProps> = ({
   }, []);
 
   return (
-    <header className="fixed top-0 left-0 right-0 h-14 bg-white/90 backdrop-blur border-b border-gray-200 z-50">
+    <header className="fixed top-0 left-0 right-0 h-14 z-50 topbar-dark">
       <div className="h-full px-4 flex items-center justify-between">
-        
+
         {/* Left side - Logo and Brand */}
         <div className="flex items-center space-x-3">
           {/* Mobile menu toggle */}
           <button
             onClick={onMobileMenuToggle}
-            className="lg:hidden p-2 rounded-md text-gray-600 hover:bg-gray-100 transition-colors"
+            className="lg:hidden p-2 rounded-md transition-colors"
+            style={{ color: 'var(--text-mid)' }}
           >
             {isMobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
           </button>
-          
+
           {/* Desktop sidebar toggle - three dots */}
           <button
             onClick={onSidebarToggle}
-            className="hidden lg:flex p-2 rounded-md text-gray-600 hover:bg-gray-100 transition-colors"
+            className="hidden lg:flex p-2 rounded-md transition-colors"
+            style={{ color: 'var(--text-mid)' }}
             title={isSidebarVisible ? 'Hide Sidebar' : 'Show Sidebar'}
           >
             <MoreVertical size={20} />
           </button>
-          
+
           <div className="flex items-center space-x-2">
-            <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: 'var(--accent)' }}>
               <span className="text-white font-bold text-sm">T</span>
             </div>
-            <span className="text-lg font-semibold text-gray-800">Trading Platform</span>
+            <span className="text-lg font-semibold" style={{ color: 'var(--text-hi)' }}>Trading Platform</span>
           </div>
         </div>
 
         {/* Center - Market Status */}
-        <div className="hidden md:flex items-center space-x-3 text-xs bg-gray-900 text-gray-300 px-4 py-1.5 rounded-full">
-          <span>{new Date().toLocaleDateString('en-GB')}</span>
-          <span className="text-gray-500">|</span>
+        <div className="hidden md:flex items-center space-x-3 text-xs px-4 py-1.5 rounded-full" style={{ background: 'var(--bg-3)', color: 'var(--text)' }}>
+          <span style={{ color: 'var(--text-mid)' }}>{new Date().toLocaleDateString('en-GB')}</span>
+          <span style={{ color: 'var(--line)' }}>|</span>
           <div className="flex items-center space-x-1">
-            <div className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
-            <span className={connected ? 'text-green-400' : 'text-red-400'}>
+            <div className="w-2 h-2 rounded-full" style={{ background: connected ? 'var(--bull)' : 'var(--bear)' }}></div>
+            <span style={{ color: connected ? 'var(--bull)' : 'var(--bear)' }}>
               {connected ? (broker || 'Connected') : 'Disconnected'}
             </span>
           </div>
-          <span className="text-gray-500">|</span>
+          <span style={{ color: 'var(--line)' }}>|</span>
           <div className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-            tradingMode === 'live' ? 'bg-red-900/50 text-red-400 border border-red-500/50' : 'bg-blue-900/50 text-blue-400 border border-blue-500/50'
-          }`}>
+            tradingMode === 'live' ? 'bg-red-900/50 border border-red-500/50' : 'border'
+          }`} style={tradingMode === 'live' ? { color: 'var(--bear)' } : { color: 'var(--accent)', borderColor: 'var(--accent)' }}>
             {tradingMode}
           </div>
-          <span className="text-gray-500">|</span>
+          <span style={{ color: 'var(--line)' }}>|</span>
           <div>
-            <span className="text-gray-400">NIFTY: </span>
+            <span style={{ color: 'var(--text-mid)' }}>NIFTY: </span>
             {niftyPrice ? (
               <>
-                <span className="text-white font-semibold">
+                <span className="font-semibold" style={{ color: 'var(--text-hi)', fontFamily: 'JetBrains Mono, monospace' }}>
                   {niftyPrice.toLocaleString('en-IN')}
                 </span>
                 {niftyLocked && lastSpotDate ? (
-                  <span className="ml-1 text-gray-400">
+                  <span className="ml-1" style={{ color: 'var(--text-mid)' }}>
                     ({new Date(lastSpotDate + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })})
                   </span>
                 ) : niftyLocked ? (
-                  <span className="ml-1 text-gray-400">(closed)</span>
+                  <span className="ml-1" style={{ color: 'var(--text-mid)' }}>(closed)</span>
                 ) : niftyChange !== null ? (
-                  <span className={`ml-1 ${niftyChange >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                  <span className="ml-1" style={{ color: niftyChange >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
                     ({niftyChange >= 0 ? '+' : ''}{niftyChange}%)
                   </span>
                 ) : null}
               </>
             ) : (
-              <span className="text-gray-500">--</span>
+              <span style={{ color: 'var(--text-lo)' }}>--</span>
             )}
           </div>
         </div>
 
         {/* Right side - User & Actions */}
         <div className="flex items-center space-x-2">
-          
+
           {/* Settings Button */}
           <button
             onClick={onSettingsClick}
-            className="p-2 text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
+            className="p-2 rounded-lg transition-colors"
+            style={{ color: 'var(--text-mid)' }}
             title="Trading Settings"
           >
             <Settings size={18} />
@@ -196,69 +199,74 @@ const Navbar: React.FC<NavbarProps> = ({
             <div className="relative">
               <button
                 onClick={() => setShowUserDropdown(!showUserDropdown)}
-                className="flex items-center space-x-2 p-2 text-gray-700 hover:bg-gray-100 rounded-lg transition-colors"
+                className="flex items-center space-x-2 p-2 rounded-lg transition-colors"
+                style={{ color: 'var(--text)' }}
               >
-                <div className="w-7 h-7 bg-blue-500 rounded-full flex items-center justify-center">
+                <div className="w-7 h-7 rounded-full flex items-center justify-center" style={{ background: 'var(--accent)' }}>
                   <span className="text-white font-semibold text-xs">
                     {user.firstName[0]}{user.lastName[0]}
                   </span>
                 </div>
                 <div className="hidden sm:block text-left">
-                  <div className="text-sm font-medium text-gray-900">
+                  <div className="text-sm font-medium" style={{ color: 'var(--text-hi)' }}>
                     {user.firstName} {user.lastName}
                   </div>
-                  <div className="text-xs text-gray-500">{user.plan} Plan</div>
+                  <div className="text-xs" style={{ color: 'var(--text-mid)' }}>{user.plan} Plan</div>
                 </div>
               </button>
 
               {/* User Dropdown */}
               {showUserDropdown && (
                 <>
-                  <div className="absolute right-0 mt-2 w-56 bg-white rounded-lg shadow-lg border border-gray-200 py-2 z-50">
-                    <div className="px-4 py-3 border-b border-gray-100">
-                      <div className="text-sm font-medium text-gray-900">{user.firstName} {user.lastName}</div>
-                      <div className="text-sm text-gray-500">{user.email}</div>
+                  <div className="absolute right-0 mt-2 w-56 rounded-lg shadow-lg py-2 z-50" style={{ background: 'var(--bg-2)', border: '1px solid var(--line)' }}>
+                    <div className="px-4 py-3" style={{ borderBottom: '1px solid var(--line-soft)' }}>
+                      <div className="text-sm font-medium" style={{ color: 'var(--text-hi)' }}>{user.firstName} {user.lastName}</div>
+                      <div className="text-sm" style={{ color: 'var(--text-mid)' }}>{user.email}</div>
                     </div>
-                    
+
                     <button
                       onClick={() => {
                         setShowUserDropdown(false);
                         onSettingsClick();
                       }}
-                      className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 flex items-center"
+                      className="w-full text-left px-4 py-2 text-sm flex items-center transition-colors"
+                      style={{ color: 'var(--text)' }}
                     >
                       <Settings size={16} className="mr-3" />
                       Trading Settings
                     </button>
-                    
+
                     <button
                       onClick={() => {
                         setShowUserDropdown(false);
                         setShowAIChat(true);
                       }}
-                      className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 flex items-center"
+                      className="w-full text-left px-4 py-2 text-sm flex items-center transition-colors"
+                      style={{ color: 'var(--text)' }}
                     >
                       🤖
                       <span className="ml-3">AI Trading Assistant</span>
                     </button>
-                    
+
                     <button
                       onClick={() => {
                         setShowUserDropdown(false);
                       }}
-                      className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 flex items-center"
+                      className="w-full text-left px-4 py-2 text-sm flex items-center transition-colors"
+                      style={{ color: 'var(--text)' }}
                     >
                       <User size={16} className="mr-3" />
                       Your Profile
                     </button>
-                    
-                    <div className="border-t border-gray-100 mt-2 pt-2">
+
+                    <div className="mt-2 pt-2" style={{ borderTop: '1px solid var(--line-soft)' }}>
                       <button
                         onClick={() => {
                           setShowUserDropdown(false);
                           onLogout();
                         }}
-                        className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center"
+                        className="w-full text-left px-4 py-2 text-sm flex items-center transition-colors"
+                        style={{ color: 'var(--bear)' }}
                       >
                         <svg className="w-4 h-4 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
@@ -267,7 +275,7 @@ const Navbar: React.FC<NavbarProps> = ({
                       </button>
                     </div>
                   </div>
-                  
+
                   {/* Click outside to close dropdown */}
                   <div
                     className="fixed inset-0 z-40"
@@ -279,7 +287,8 @@ const Navbar: React.FC<NavbarProps> = ({
           ) : (
             <button
               onClick={onLogin}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors"
+              className="px-4 py-2 text-white text-sm font-medium rounded-lg transition-colors"
+              style={{ background: 'var(--accent)' }}
             >
               Sign In
             </button>

@@ -149,6 +149,7 @@ class ExitReason(str, enum.Enum):
     ENGINE_STOP = "ENGINE_STOP"
     KILL_SWITCH = "KILL_SWITCH"
     PAPER_BOOK = "PAPER_BOOK"
+    SQUARE_OFF = "SQUARE_OFF"
 
 
 class CalcMode(str, enum.Enum):

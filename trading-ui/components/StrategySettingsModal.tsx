@@ -563,12 +563,31 @@ export default function StrategySettingsModal({
         body: JSON.stringify({ config })
       });
       
-      if (response.ok) {
-        alert('✅ Strategy settings saved and applied!');
+      // Backend returns HTTP 200 with `status:"error"` for B1 active-trade blocks
+      // and for B2 hot-reload failures. Treat those as failures and surface the message.
+      const body = await response.json().catch(() => ({}));
+      if (response.ok && body?.status !== 'error') {
+        // Phase B2/B4 — surface hot-reload vs full-restart in the success toast.
+        const data = body?.data || {};
+        const hotReload = data.hotReloadApplied === true;
+        const restarted = data.engineRestarted === true;
+        const warmupPending = data.strategyWarmupPending === true;
+        let msg = '✅ Strategy settings saved and applied!';
+        if (hotReload) {
+          msg = `✅ Config hot-reloaded. Market data resubscribed (${data.subscribedSymbols ?? '?'} symbols).` +
+            (warmupPending ? ' Strategy warmup running in background.' : '');
+        } else if (restarted) {
+          msg = '✅ Config saved. Engine restarted.';
+        } else if (body?.data?.message) {
+          msg = `✅ ${body.data.message}`;
+        }
+        alert(msg);
         onClose();
       } else {
-        const error = await response.json();
-        alert(`❌ Failed to save settings: ${error.detail || 'Unknown error'}`);
+        // Either HTTP error or HTTP 200 + status:"error" (B1 block / B2 hot-reload failure).
+        const code = body?.code ? ` [${body.code}]` : '';
+        const reason = body?.message || body?.detail || 'Unknown error';
+        alert(`❌ Settings save blocked${code}: ${reason}`);
       }
     } catch (err) {
       alert(`❌ Error connecting to backend: ${err}`);
@@ -793,7 +812,7 @@ export default function StrategySettingsModal({
                       type="text"
                       value={expiryDate.dd}
                       onChange={(e) => setExpiryDate({...expiryDate, dd: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                       placeholder="DD"
                     />
                     <span className="text-[#787b86]">-</span>
@@ -801,7 +820,7 @@ export default function StrategySettingsModal({
                       type="text"
                       value={expiryDate.mm}
                       onChange={(e) => setExpiryDate({...expiryDate, mm: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                       placeholder="MM"
                     />
                     <span className="text-[#787b86]">-</span>
@@ -809,7 +828,7 @@ export default function StrategySettingsModal({
                       type="text"
                       value={expiryDate.yy}
                       onChange={(e) => setExpiryDate({...expiryDate, yy: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                       placeholder="YY"
                     />
                   </div>
@@ -873,7 +892,7 @@ export default function StrategySettingsModal({
                           newStrikes[idx].price = e.target.value;
                           setStrikes(newStrikes);
                         }}
-                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                       />
                     </div>
                   ))}
@@ -911,7 +930,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={chopValue}
                       onChange={(e) => setChopValue(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -922,7 +941,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={breakdownWindow}
                       onChange={(e) => setBreakdownWindow(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -966,7 +985,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={minRevSize}
                       onChange={(e) => setMinRevSize(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1016,7 +1035,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={shortLots}
                       onChange={(e) => setShortLots(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1043,7 +1062,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={maxShortTrades}
                       onChange={(e) => setMaxShortTrades(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1054,7 +1073,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={shortStartTime}
                       onChange={(e) => setShortStartTime(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-20"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-28"
                       placeholder="HH:MM"
                     />
                     <input 
@@ -1102,14 +1121,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={shortExitTime.h}
                       onChange={(e) => setShortExitTime({...shortExitTime, h: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                     />
                     <label className="text-[#d1d4dc]">M</label>
                     <input 
                       type="text" 
                       value={shortExitTime.m}
                       onChange={(e) => setShortExitTime({...shortExitTime, m: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                     />
                   </div>
 
@@ -1120,14 +1139,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={shortFixedSl}
                       onChange={(e) => setShortFixedSl(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                     <label className="text-[#d1d4dc] min-w-[70px] ml-4">Fixed TGT</label>
                     <input 
                       type="text" 
                       value={shortFixedTgt}
                       onChange={(e) => setShortFixedTgt(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1145,7 +1164,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={smartSlPoints}
                       onChange={(e) => setSmartSlPoints(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1162,14 +1181,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={shortTrailingAct}
                       onChange={(e) => setShortTrailingAct(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                     <label className="text-[#d1d4dc] min-w-[50px]">| Dist:</label>
                     <input 
                       type="text" 
                       value={shortTrailingDist}
                       onChange={(e) => setShortTrailingDist(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
                 </div>
@@ -1196,7 +1215,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longLots}
                       onChange={(e) => setLongLots(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1223,7 +1242,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={maxLongTrades}
                       onChange={(e) => setMaxLongTrades(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1234,7 +1253,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longStartTime}
                       onChange={(e) => setLongStartTime(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-20"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-28"
                       placeholder="HH:MM"
                     />
                     <input 
@@ -1253,7 +1272,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longAdx}
                       onChange={(e) => setLongAdx(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1270,14 +1289,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longExitTime.h}
                       onChange={(e) => setLongExitTime({...longExitTime, h: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                     />
                     <label className="text-[#d1d4dc]">M</label>
                     <input 
                       type="text" 
                       value={longExitTime.m}
                       onChange={(e) => setLongExitTime({...longExitTime, m: e.target.value})}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                     />
                   </div>
 
@@ -1311,14 +1330,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longFixedSl}
                       onChange={(e) => setLongFixedSl(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                     <label className="text-[#d1d4dc] min-w-[70px] ml-4">Fixed TGT</label>
                     <input 
                       type="text" 
                       value={longFixedTgt}
                       onChange={(e) => setLongFixedTgt(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1335,14 +1354,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={longTrailingAct}
                       onChange={(e) => setLongTrailingAct(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                     <label className="text-[#d1d4dc] min-w-[50px]">| Dist:</label>
                     <input 
                       type="text" 
                       value={longTrailingDist}
                       onChange={(e) => setLongTrailingDist(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
                 </div>
@@ -1436,14 +1455,14 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={superTrendFactor}
                       onChange={(e) => setSuperTrendFactor(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                     <label className="text-[#d1d4dc] min-w-[30px]">Per</label>
                     <input 
                       type="text" 
                       value={superTrendPeriod}
                       onChange={(e) => setSuperTrendPeriod(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                     />
                   </div>
 
@@ -1462,7 +1481,7 @@ export default function StrategySettingsModal({
                         min="1"
                         value={emaPeriod}
                         onChange={(e) => setEmaPeriod(e.target.value)}
-                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
+                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
                       />
                     </div>
                     
@@ -1489,7 +1508,7 @@ export default function StrategySettingsModal({
                         type="text" 
                         value={vwmaLength}
                         onChange={(e) => setVwmaLength(e.target.value)}
-                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-12"
+                        className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-16"
                       />
                     </div>
                   </div>
@@ -1552,7 +1571,7 @@ export default function StrategySettingsModal({
                       type="text" 
                       value={riskPercentage}
                       onChange={(e) => setRiskPercentage(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-20"
+                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-28"
                     />
                   </div>
                 </div>

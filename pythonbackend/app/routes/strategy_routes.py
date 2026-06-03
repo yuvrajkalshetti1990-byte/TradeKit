@@ -223,53 +223,186 @@ async def get_config(index: str = "NIFTY") -> dict[str, Any]:
 
 @router.put("/config")
 async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
-    """Update strategy configuration. Restarts engine if running."""
+    """Update strategy configuration. Hot-reloads or restarts engine if running.
+
+    Phase B1 — active-trade guard:
+      * Block ANY save+restart while runner has active SIGNAL strategy trades.
+      * Block index/expiry/strike changes while active manual/QTP trades exist.
+      * When blocked, the config is NOT saved and the runner is NOT stopped.
+
+    Phase B2 — pre-market hot reload:
+      * If runner is running, B1 guards pass, market is NOT open, and the change is
+        structural (strike prices / expiry — same index, same timeframe), call
+        runner.hot_reload_config() instead of stop+start. Engine process stays alive,
+        WS resubscribes to new symbols, backfill runs in background.
+      * Index / timeframe changes still go through the full stop+start path.
+      * When market is open, the original stop+start path is preserved unchanged.
+    """
     index_str = request.config.get("index", "NIFTY")
     try:
         idx = IndexType(index_str)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {index_str}")
 
-    config = StrategyConfig.from_dict(request.config)
-    config.save_to_disk()
+    # Parse the incoming config — do NOT save yet.
+    new_config = StrategyConfig.from_dict(request.config)
 
-    # If engine is running, check for active trades before allowing config update
     runner = get_runner(idx)
-    if runner and runner.state.engine_running:
-        active_trades = [t for t in runner.state.active_trades if t.is_active]
-        if active_trades:
-            # Check if timeframe is actually changing
-            current_config = runner.config
-            if config.timeframe_minutes != current_config.timeframe_minutes:
-                logger.warning(f"TIMEFRAME_LOCK: Attempted to change timeframe from {current_config.timeframe_minutes} to {config.timeframe_minutes} while trades are active.")
-                raise HTTPException(
-                    status_code=400, 
-                    detail="Cannot change timeframe while trades are active. Please square off positions first."
+    runner_running = bool(runner and runner.state.engine_running)
+
+    if runner_running:
+        # ── Active strategy SIGNAL trades (runtime state) ────────────────────
+        def _is_signal_active(t: Any) -> bool:
+            if not getattr(t, "is_active", False):
+                return False
+            origin = getattr(t, "origin_type", None)
+            origin_val = origin.value if hasattr(origin, "value") else str(origin)
+            return origin_val == "SIGNAL"
+        active_signal = [t for t in runner.state.active_trades if _is_signal_active(t)]
+
+        # ── Active manual/QTP trades (read-only — no DB mutation) ───────────
+        active_manual_count = 0
+        try:
+            from db.manual_models import list_manual_trades as _list_manual
+            _manual_active, _ = await _list_manual(idx.value)
+            active_manual_count = len(_manual_active)
+        except Exception as exc:
+            logger.warning(f"CONFIG_GUARD_MANUAL_LOOKUP_FAILED | non-fatal | {exc}")
+
+        # ── 1. Block ALL config changes when an active SIGNAL trade exists ──
+        if active_signal:
+            logger.warning(
+                f"ACTIVE_TRADES_BLOCK_CONFIG_UPDATE | index={index_str} | "
+                f"activeStrategy={len(active_signal)} | activeManual={active_manual_count} | "
+                "save and restart skipped"
+            )
+            return {
+                "status": "error",
+                "code": "ACTIVE_TRADES_BLOCK_CONFIG_UPDATE",
+                "message": (
+                    "Cannot update strategy config while active strategy trades exist. "
+                    "Close or Book active trades first."
+                ),
+                "details": {
+                    "activeStrategyTrades": len(active_signal),
+                    "activeManualTrades": active_manual_count,
+                },
+            }
+
+        # ── Detect structural change vs the runner's current in-memory config ──
+        # (Same definition used by B1 manual guard and B2 hot-reload eligibility.)
+        current_config = runner.config
+        cur_strikes = sorted([(sc.label, float(sc.price)) for sc in current_config.strikes if sc.enabled])
+        cmp_new_strikes = sorted([(sc.label, float(sc.price)) for sc in new_config.strikes if sc.enabled])
+        index_changed = (new_config.index != current_config.index)
+        expiry_changed = (
+            (new_config.expiry_yy, new_config.expiry_mm, new_config.expiry_dd) !=
+            (current_config.expiry_yy, current_config.expiry_mm, current_config.expiry_dd)
+        )
+        strikes_changed = (cur_strikes != cmp_new_strikes)
+        timeframe_changed = (new_config.timeframe_minutes != current_config.timeframe_minutes)
+        structural_change = index_changed or expiry_changed or strikes_changed
+
+        # ── 2. Block structural (index/expiry/strikes) changes when active manual/QTP exists ──
+        if active_manual_count > 0 and structural_change:
+            logger.warning(
+                f"ACTIVE_MANUAL_BLOCKS_STRUCTURAL_CHANGE | index={index_str} | "
+                f"activeManual={active_manual_count} | index/expiry/strikes changed"
+            )
+            return {
+                "status": "error",
+                "code": "ACTIVE_MANUAL_BLOCKS_STRUCTURAL_CHANGE",
+                "message": (
+                    "Cannot change index, expiry, or strikes while active manual/QTP trades exist. "
+                    "Close manual/QTP trades first."
+                ),
+                "details": {
+                    "activeStrategyTrades": 0,
+                    "activeManualTrades": active_manual_count,
+                },
+            }
+
+        # ── 3. Phase B2 — pre-market hot reload (no full engine restart) ────
+        # Conditions: structural change + market NOT open + same index + same timeframe.
+        # Index / timeframe changes still go through the full stop+start path below.
+        market_open_now = False
+        try:
+            market_open_now = bool(is_market_open(datetime.now(pytz.timezone("Asia/Kolkata"))))
+        except Exception:
+            market_open_now = False
+        if structural_change and not market_open_now and not index_changed and not timeframe_changed:
+            # Save BEFORE hot reload so the persisted config matches the runtime config.
+            new_config.save_to_disk()
+            ok, rejected = await _preflight_symbols(new_config)
+            if not ok:
+                msg = f"Config saved but hot reload blocked: Fyers rejected symbols: {rejected}"
+                logger.error(f"HOT_RELOAD_PREFLIGHT_BLOCKED | {msg}")
+                return {"status": "error", "code": "HOT_RELOAD_PREFLIGHT_FAILED", "message": msg}
+
+            hr = await runner.hot_reload_config(new_config, reason="CONFIG_UPDATE_PREMARKET")
+            if hr.get("ok"):
+                logger.info(
+                    f"HOT_RELOAD_APPLIED | index={index_str} | subscribed={hr.get('subscribed_symbols')} | "
+                    f"elapsed={hr.get('elapsed_sec')}s"
                 )
-        
-        # If no active trades (or same timeframe), run preflight then restart
-        ok, rejected = await _preflight_symbols(config)
+                return {
+                    "status": "success",
+                    "message": "Strategy config hot-reloaded without engine restart",
+                    "data": {
+                        "hotReloadApplied": True,
+                        "engineRestarted": False,
+                        "marketDataResubscribed": True,
+                        "strategyWarmupPending": bool(hr.get("strategy_warmup_pending", True)),
+                        "subscribedSymbols": hr.get("subscribed_symbols", 0),
+                        "elapsedSec": hr.get("elapsed_sec"),
+                        "config": new_config.to_dict(),
+                    },
+                }
+            # Hot reload failed — return structured error; do NOT silently fall back to stop/start.
+            logger.error(
+                f"HOT_RELOAD_FAILED | index={index_str} | code={hr.get('code')} | "
+                f"message={hr.get('message')}"
+            )
+            return {
+                "status": "error",
+                "code": hr.get("code", "HOT_RELOAD_FAILED"),
+                "message": hr.get("message", "Hot reload failed"),
+                "details": {
+                    "hotReloadApplied": False,
+                    "engineRestarted": False,
+                    **(hr.get("details") or {}),
+                },
+            }
+
+        # ── 4. Fall through: existing save + stop+start path (preserves prior behavior) ──
+        # Hit when market is open, or change is non-structural, or index/timeframe changed.
+        new_config.save_to_disk()
+        ok, rejected = await _preflight_symbols(new_config)
         if not ok:
             msg = f"Config saved but engine restart blocked: Fyers rejected symbols: {rejected}"
             logger.error(f"CONFIG_RESTART_BLOCKED | {msg}")
             return {"status": "error", "message": msg}
 
         await stop_runner(idx, square_off=False)
-        await start_runner(config)
+        await start_runner(new_config)
         logger.info(f"Strategy engine restarted with new config for {index_str}")
         return {
             "status": "success",
             "data": {
                 "message": f"Config updated and engine restarted for {index_str}",
-                "config": config.to_dict(),
+                "config": new_config.to_dict(),
+                "hotReloadApplied": False,
+                "engineRestarted": True,
             },
         }
 
+    # Runner not running — preserve original behavior (save, no restart).
+    new_config.save_to_disk()
     return {
         "status": "success",
         "data": {
             "message": f"Config updated for {index_str} (engine not running)",
-            "config": config.to_dict(),
+            "config": new_config.to_dict(),
         },
     }
 
@@ -446,7 +579,19 @@ async def book_strategy_trade(trade_id: str, request: BookTradeRequest) -> dict[
     if runner is None:
         raise HTTPException(status_code=404, detail="Engine not running — cannot book trade.")
 
-    result = await runner.book_trade(trade_id)
+    # Phase 4: route PAPER Book through the execution adapter. square_off() delegates
+    # to runner.book_trade() unchanged and preserves the original dict in OrderResult.raw.
+    # We return result.raw so the API response stays byte-identical to the prior path.
+    adapter_result = await runner.paper_execution_adapter.square_off(trade_id)
+    result = adapter_result.raw
+
+    if not result:
+        # Defensive: adapter not initialized (set_runner never called). Never happens
+        # for a live runner — book_trade() always populates raw. Surface as 500.
+        raise HTTPException(
+            status_code=500,
+            detail=adapter_result.message or "Book execution adapter not initialized",
+        )
 
     if result["status"] == "error":
         code = result.get("code", "BOOK_ERROR")
@@ -611,6 +756,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 pe_day_open = d.get("peDayOpen") or 0
                 ltp_val     = d.get("close") or 0
                 day_open_val = d.get("dayOpen") or 0
+                open_reliable = bool(day_open_val)
                 ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
                 pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
                 _dom = "CE" if ce_gain >= pe_gain else "PE"
@@ -620,13 +766,18 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 regime_val  = classify_price_regime(ltp_val, day_open_val, ce_gain, pe_gain).value
                 ttype_str   = classify_trade_type(ind_regime, ind.get("chop"), ltp_val, day_open_val, ce_gain, pe_gain, chop_threshold=runner.config.logic.chop_threshold if runner else 61.8)
                 rows.append({
-                    "label":   label,
-                    "strike":  r["strike_price"],
-                    "ltp":     _r(ltp_val),
-                    "ce":      _r(ce_close),
-                    "pe":      _r(pe_close),
-                    "open":    _r(day_open_val),
-                    "change":  round(ltp_val - day_open_val, 2) if ltp_val and day_open_val else 0,
+                    "label":        label,
+                    "strike":       r["strike_price"],
+                    "ltp":          _r(ltp_val),
+                    "ce":           _r(ce_close),
+                    "pe":           _r(pe_close),
+                    "open":             _r(day_open_val) if open_reliable else None,
+                    "openReliable":     open_reliable,
+                    "dayOpenSource":    d.get("dayOpenSource"),
+                    "dayOpenTimestamp": d.get("dayOpenTimestamp"),
+                    "dayOpenConfirmed": d.get("dayOpenConfirmed", False),
+                    "dayOpenMismatch":  d.get("dayOpenMismatch", False),
+                    "change":           round(ltp_val - day_open_val, 2) if ltp_val and open_reliable else None,
                     "lead":    lead_str,
                     "regime":  regime_val,
                     "indReg":  ind_reg_str,
@@ -667,8 +818,9 @@ async def get_table_snapshot(index: str = "NIFTY"):
         ltp    = strike.close
         ce_ltp = strike.ce_close
         pe_ltp = strike.pe_close
-        day_open = strike.day_open or 0.0
-        change = round(ltp - day_open, 2) if day_open else 0.0
+        open_reliable = strike.day_open is not None
+        day_open = strike.day_open if open_reliable else 0.0
+        change = round(ltp - day_open, 2) if open_reliable else None
 
         ce_gain = round(ce_ltp - (strike.ce_day_open or 0.0), 2)
         pe_gain = round(pe_ltp - (strike.pe_day_open or 0.0), 2)
@@ -687,13 +839,18 @@ async def get_table_snapshot(index: str = "NIFTY"):
         is_atm = (label.value == "S3")
 
         rows.append({
-            "label":    label.value,
-            "strike":   sp,
-            "ltp":      _r(ltp),
-            "ce":       _r(ce_ltp),
-            "pe":       _r(pe_ltp),
-            "open":     _r(day_open),
-            "change":   change,
+            "label":        label.value,
+            "strike":       sp,
+            "ltp":          _r(ltp),
+            "ce":           _r(ce_ltp),
+            "pe":           _r(pe_ltp),
+            "open":              _r(strike.day_open),
+            "openReliable":      open_reliable,
+            "dayOpenSource":     strike.day_open_source,
+            "dayOpenTimestamp":  strike.day_open_timestamp,
+            "dayOpenConfirmed":  strike.day_open_confirmed,
+            "dayOpenMismatch":   strike.day_open_mismatch,
+            "change":            change,
             "lead":     lead_str,
             "regime":   regime_state.value,
             "indReg":   ind_reg_str,
@@ -764,6 +921,14 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "engineRunning":          runner.state.engine_running,
             "isWarmingUp":            runner.state.is_warming_up,
             "isReadyForMarket":       runner.state.is_ready_for_market,
+            # Phase B4 — split readiness (additive; legacy fields above preserved)
+            "marketDataArmed":        bool(getattr(runner, "_market_data_armed", False)),
+            "strategyWarmingUp":      bool(runner.state.is_warming_up),
+            "strategyWarmupReady":    bool(runner.state.is_ready_for_market),
+            "readyForNormalSignals":  bool(
+                getattr(runner, "_market_data_armed", False)
+                and runner.state.is_ready_for_market
+            ),
             "barIndex":               runner.state.bar_index,
             "currentTime":            last_bar_ts.isoformat() if last_bar_ts else None,
             "snapshotTs":             _now.isoformat(),

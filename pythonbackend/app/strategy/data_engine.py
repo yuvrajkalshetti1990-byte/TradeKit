@@ -76,10 +76,10 @@ class StrikeCandleSet:
     straddle_candles: list[dict[str, Any]]
     alignment_failures: list[str] = field(default_factory=list)
 
-    # Day open values (set from first candle of the day)
-    ce_day_open: float = 0.0
-    pe_day_open: float = 0.0
-    str_day_open: float = 0.0
+    # Day open values — None until explicitly set from a validated session-open candle.
+    ce_day_open: float | None = None
+    pe_day_open: float | None = None
+    str_day_open: float | None = None
 
 
 def _is_monthly_expiry(year: int, month: int, day: int) -> bool:
@@ -154,7 +154,7 @@ async def fetch_strike_candles(
     use_snapshots: bool = False,
 ) -> StrikeCandleSet | None:
     """Fetch and align CE+PE candles."""
-    from app.models import fyers_model
+    from app.adapters.fyers_adapter import FyersHistoricalDataAdapter as _HistAdapter
     from db.models import save_candle_snapshot, log_data_quality_event, detect_candle_revision
 
     index_config = get_index_config(config.index)
@@ -172,9 +172,10 @@ async def fetch_strike_candles(
             ce_candles = [dict(row) for row in await (await db.execute("SELECT * FROM candles WHERE symbol = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp ASC", (ce_sym, from_dt.isoformat(), to_dt.isoformat()))).fetchall()]
             pe_candles = [dict(row) for row in await (await db.execute("SELECT * FROM candles WHERE symbol = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp ASC", (pe_sym, from_dt.isoformat(), to_dt.isoformat()))).fetchall()]
     else:
+        _hist_adapter = _HistAdapter()
         ce_candles, pe_candles = await asyncio.gather(
-            fyers_model.fetch_symbol_history(ce_sym, resolution, from_str, to_str),
-            fyers_model.fetch_symbol_history(pe_sym, resolution, from_str, to_str)
+            _hist_adapter.fetch_raw_candles(ce_sym, resolution, from_str, to_str),
+            _hist_adapter.fetch_raw_candles(pe_sym, resolution, from_str, to_str)
         )
 
     if not ce_candles or not pe_candles:

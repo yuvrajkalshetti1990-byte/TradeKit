@@ -109,6 +109,11 @@ class StrikeState:
     day_open: float | None = None
     ce_day_open: float | None = None
     pe_day_open: float | None = None
+    # "LIVE_TICK_0915_PROVISIONAL" | "REST_CANDLE_0915" | "REST_CONFIRMED_TICK_MATCH" | None
+    day_open_source: str | None = None
+    day_open_timestamp: str | None = None   # ISO string when anchor was set
+    day_open_confirmed: bool = False        # True once a REST exact 09:15 candle has written this anchor
+    day_open_mismatch: bool = False         # True if REST corrected a provisional tick with diff > tolerance
 
     # Latest CE/PE close (for regime/tType calc)
     ce_close: float = 0.0
@@ -206,6 +211,10 @@ class StrikeState:
         self.day_open = None
         self.ce_day_open = None
         self.pe_day_open = None
+        self.day_open_source = None
+        self.day_open_timestamp = None
+        self.day_open_confirmed = False
+        self.day_open_mismatch = False
         self.prev_ohlc = None
         self.candle_buffer.clear()
         self.prev_indicators = None
@@ -245,6 +254,10 @@ class StrikeState:
             "dayOpen": self.day_open,
             "ceDayOpen": self.ce_day_open,
             "peDayOpen": self.pe_day_open,
+            "dayOpenSource": self.day_open_source,
+            "dayOpenTimestamp": self.day_open_timestamp,
+            "dayOpenConfirmed": self.day_open_confirmed,
+            "dayOpenMismatch": self.day_open_mismatch,
             "ceClose": round(self.ce_close, 2),
             "peClose": round(self.pe_close, 2),
             "currentTradeId": self.current_trade_id,
@@ -282,6 +295,10 @@ class StrikeState:
         state.day_open = data.get("dayOpen")
         state.ce_day_open = data.get("ceDayOpen")
         state.pe_day_open = data.get("peDayOpen")
+        state.day_open_source = data.get("dayOpenSource")
+        state.day_open_timestamp = data.get("dayOpenTimestamp")
+        state.day_open_confirmed = data.get("dayOpenConfirmed", False)
+        state.day_open_mismatch = data.get("dayOpenMismatch", False)
         state.prev_ohlc = data.get("prevOhlc")
         
         ind_data = data.get("indicators")

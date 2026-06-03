@@ -217,6 +217,13 @@ async def get_mtm_summary(index: str = "NIFTY") -> dict[str, Any]:
                 "activeCount": strat_active,
                 "priceReliable": strategy_price_reliable,
                 "protection": _scope_protection_dict(strat_state, mtm_cfg.strategy),
+                "savedConfig": {
+                    "enabled": mtm_cfg.strategy.enabled,
+                    "mtmTarget": mtm_cfg.strategy.mtm_target,
+                    "trailTrigger": mtm_cfg.strategy.trail_trigger,
+                    "trailJump": mtm_cfg.strategy.trail_jump,
+                    "mtmSl": mtm_cfg.strategy.mtm_sl,
+                },
             },
             "manual": {
                 "realized": manual_realized,
@@ -228,6 +235,13 @@ async def get_mtm_summary(index: str = "NIFTY") -> dict[str, Any]:
                 "restartSafe": True,
                 "priceReliable": manual_price_reliable,
                 "protection": _scope_protection_dict(man_state, mtm_cfg.manual),
+                "savedConfig": {
+                    "enabled": mtm_cfg.manual.enabled,
+                    "mtmTarget": mtm_cfg.manual.mtm_target,
+                    "trailTrigger": mtm_cfg.manual.trail_trigger,
+                    "trailJump": mtm_cfg.manual.trail_jump,
+                    "mtmSl": mtm_cfg.manual.mtm_sl,
+                },
             },
             "account": {
                 "realized": round(strategy_realized + manual_realized, 2),
@@ -235,6 +249,13 @@ async def get_mtm_summary(index: str = "NIFTY") -> dict[str, Any]:
                 "totalMtm": account_total,
                 "priceReliable": account_price_reliable,
                 "protection": _scope_protection_dict(acct_state, mtm_cfg.account),
+                "savedConfig": {
+                    "enabled": mtm_cfg.account.enabled,
+                    "mtmTarget": mtm_cfg.account.mtm_target,
+                    "trailTrigger": mtm_cfg.account.trail_trigger,
+                    "trailJump": mtm_cfg.account.trail_jump,
+                    "mtmSl": mtm_cfg.account.mtm_sl,
+                },
             },
             "warnings": warnings,
         },
@@ -303,7 +324,7 @@ async def update_mtm_config(request: MtmConfigRequest) -> dict[str, Any]:
 
 @router.post("/reset")
 async def reset_mtm_state(index: str = "NIFTY", scope: str = "all") -> dict[str, Any]:
-    """Reset MTM state for a scope — clears halt, peak, and active stop.
+    """Reset MTM state for a scope — clears halt, peak, active stop, AND saved config.
 
     scope: "account" | "strategy" | "manual" | "all"
     """
@@ -317,6 +338,7 @@ async def reset_mtm_state(index: str = "NIFTY", scope: str = "all") -> dict[str,
 
     from db.manual_models import save_mtm_state, _default_scope_state, load_mtm_state
     from app.strategy.strategy_runner import _make_mtm_default_state
+    from app.strategy.config import StrategyConfig
 
     runner = get_runner(idx)
     scopes_to_reset = list(_VALID_SCOPES) if scope == "all" else [scope]
@@ -341,6 +363,29 @@ async def reset_mtm_state(index: str = "NIFTY", scope: str = "all") -> dict[str,
         runner._mtm_eval_tick = 0
 
     await save_mtm_state(idx.value, current_state)
+
+    # Also clear saved config for the reset scopes and persist to disk.
+    if runner is not None:
+        cfg = runner.config
+    else:
+        try:
+            cfg = StrategyConfig.load_from_disk(idx)
+        except Exception:
+            cfg = None
+
+    if cfg is not None:
+        for s in scopes_to_reset:
+            scope_cfg = getattr(cfg.mtm, s, None)
+            if scope_cfg is not None:
+                scope_cfg.mtm_target = None
+                scope_cfg.trail_trigger = None
+                scope_cfg.trail_jump = None
+                scope_cfg.mtm_sl = 0.0
+        cfg.save_to_disk()
+        logger.info(
+            "MTM_CONFIG_CLEARED | index=%s | scopes=%s",
+            idx.value, scopes_to_reset,
+        )
 
     logger.info("MTM_STATE_RESET | index=%s | scope=%s", idx.value, scope)
     return {"status": "success", "data": {"reset_scopes": scopes_to_reset, "state": current_state}}

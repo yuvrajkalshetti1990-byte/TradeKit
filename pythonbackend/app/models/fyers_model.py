@@ -22,6 +22,16 @@ _access_token = None
 _auth_error_count = 0
 _last_auth_attempt = 0
 
+# Health instrumentation (read-only, no behavior change)
+_last_validated_at: "datetime | None" = None
+_last_validation_error: "str | None" = None
+_history_last_fetch_at: "datetime | None" = None
+_history_last_success_at: "datetime | None" = None
+_history_last_error: "str | None" = None
+_history_429_count_today: int = 0
+_history_429_exhausted_count_today: int = 0
+_ws_last_disconnect_at: "datetime | None" = None
+
 def load_token():
     global _access_token
     if TOKEN_FILE.exists():
@@ -38,18 +48,25 @@ load_token()
 
 async def validate_token():
     """Verify if the current token is valid by making a lightweight profile call."""
+    global _last_validated_at, _last_validation_error
     fyers = get_fyers_instance()
     if not fyers:
+        _last_validation_error = "No Fyers instance (token missing or locked out)"
         return False
-    
+
     try:
         # get_profile is a lightweight way to check token validity
         response = await asyncio.to_thread(fyers.get_profile)
         if response and response.get("s") == "ok":
+            _last_validated_at = datetime.now(MARKET_TZ)
+            _last_validation_error = None
             return True
+        err_msg = (response or {}).get("message", "rejected") if response else "null response"
+        _last_validation_error = f"Fyers rejected: {err_msg}"
         logger.warning(f"Fyers token validation failed: {response}")
         return False
     except Exception as e:
+        _last_validation_error = f"{type(e).__name__}: {str(e)[:120]}"
         logger.error(f"Token validation error: {e}")
         return False
 
@@ -300,6 +317,9 @@ async def fetch_symbol_history(symbol, resolution="1", range_from=None, range_to
         }
 
         async with _history_semaphore:
+            global _history_last_fetch_at, _history_last_success_at, _history_last_error
+            global _history_429_count_today, _history_429_exhausted_count_today
+            _history_last_fetch_at = datetime.now(MARKET_TZ)
             for attempt in range(1, 4):
                 response = await asyncio.to_thread(fyers.history, data)
 
@@ -316,18 +336,23 @@ async def fetch_symbol_history(symbol, resolution="1", range_from=None, range_to
                             "volume": int(c[5])
                         })
                     _history_cache[cache_key] = (formatted, now_ts)
+                    _history_last_success_at = datetime.now(MARKET_TZ)
                     await asyncio.sleep(0.3)
                     return formatted
 
                 _code = response.get("code") if response else None
                 if _code == 429:
+                    _history_429_count_today += 1
                     if attempt < 3:
                         logger.warning(f"FYERS_429_RETRY | symbol={symbol} | attempt={attempt}")
                         await asyncio.sleep(1.0)
                     else:
+                        _history_429_exhausted_count_today += 1
                         logger.error(f"FYERS_429_EXHAUSTED | symbol={symbol} | returning empty — strike will be skipped")
                         return []
                 else:
+                    _err = (response or {}).get("message", str(response))[:200] if response else "null response"
+                    _history_last_error = f"symbol={symbol} code={_code} msg={_err}"
                     logger.error(f"Fyers history failed for {symbol}: {response}")
                     return []
     except Exception as e:
@@ -370,7 +395,7 @@ def create_ws_socket(access_token: str, on_message, on_error, litemode: bool = F
 
 def close_ws_socket() -> None:
     """Close and discard the active WebSocket connection."""
-    global _ws_socket
+    global _ws_socket, _ws_last_disconnect_at
     if _ws_socket is not None:
         from fyers_apiv3.FyersWebsocket.data_ws import FyersDataSocket as _FDS
         try:
@@ -379,6 +404,7 @@ def close_ws_socket() -> None:
             pass
         _FDS._instance = None
         _ws_socket = None
+        _ws_last_disconnect_at = datetime.now(MARKET_TZ)
 
 
 def fetch_positions():

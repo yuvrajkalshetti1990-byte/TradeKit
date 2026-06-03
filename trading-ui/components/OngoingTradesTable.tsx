@@ -2,6 +2,14 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 
+interface MtmSavedConfig {
+  enabled: boolean;
+  mtmTarget: number | null;
+  trailTrigger: number | null;
+  trailJump: number | null;
+  mtmSl: number | null;
+}
+
 interface MtmManualData {
   realized: number;
   floating: number;
@@ -20,6 +28,7 @@ interface MtmManualData {
     lastSquareoffStatus: string;
     lastSquareoffError: string | null;
   };
+  savedConfig?: MtmSavedConfig;
 }
 
 interface ManualTrade {
@@ -64,6 +73,7 @@ const OngoingTradesTable = ({
   const [closedTrades, setClosedTrades] = useState<ManualTrade[]>([]);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [bookResult, setBookResult] = useState<string | null>(null);
+  const [saveMtmError, setSaveMtmError] = useState<string | null>(null);
 
   // MANUAL MTM protection config — editable in this section
   const [manualCfg, setManualCfg] = useState<{
@@ -99,17 +109,25 @@ const OngoingTradesTable = ({
     return () => clearInterval(interval);
   }, [index]);
 
-  // Sync manual enabled toggle from parent-provided mtmManual snapshot — skip if user has unsaved changes
+  // Hydrate all manual MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {
     if (!mtmManual) return;
     if (dirtyManualRef.current) return;
-    setManualCfg(c => ({ ...c, enabled: mtmManual.protection.enabled }));
+    const sc = mtmManual.savedConfig;
+    setManualCfg({
+      enabled: sc?.enabled ?? mtmManual.protection.enabled,
+      mtmTarget: sc?.mtmTarget ?? null,
+      trailTrigger: sc?.trailTrigger ?? null,
+      trailJump: sc?.trailJump ?? null,
+      mtmSl: sc?.mtmSl ?? 0,
+    });
   }, [mtmManual]);
 
   const saveManualMtm = async () => {
     setSavingManual(true);
+    setSaveMtmError(null);
     try {
-      await fetch('/api/v1/mtm/config', {
+      const res = await fetch('/api/v1/mtm/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -122,8 +140,19 @@ const OngoingTradesTable = ({
           mtm_sl: manualCfg.mtmSl,
         }),
       });
+      let data: Record<string, unknown> | null = null;
+      try { data = await res.json(); } catch { /* non-JSON */ }
+      if (!res.ok) {
+        const msg = (data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`;
+        setSaveMtmError(msg);
+        // dirtyManualRef stays true — user must retry
+        return;
+      }
       dirtyManualRef.current = false;
       refreshMtmSummary?.();
+    } catch {
+      setSaveMtmError('Network error — backend unreachable');
+      // dirtyManualRef stays true
     } finally {
       setSavingManual(false);
     }
@@ -132,8 +161,13 @@ const OngoingTradesTable = ({
   const resetManualMtm = async () => {
     setResettingManual(true);
     try {
-      await fetch(`/api/v1/mtm/reset?index=${index}&scope=manual`, { method: 'POST' });
-      refreshMtmSummary?.();
+      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=manual`, { method: 'POST' });
+      if (res.ok) {
+        dirtyManualRef.current = false;
+        setSaveMtmError(null);
+        setManualCfg(c => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
+        refreshMtmSummary?.();
+      }
     } finally {
       setResettingManual(false);
     }
@@ -173,28 +207,42 @@ const OngoingTradesTable = ({
   if (!mounted) return <div className="h-40 bg-gray-900 animate-pulse rounded-md" />;
 
   const totalMTM = trades.reduce((sum, t) => sum + t.unrealized_pnl, 0);
-  const totalRealizedPnl = closedTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
+
+  // Session view: show today's closed manual/QTP trades only.
+  // closedTrades (from /api/v1/manual-trades) returns ALL historical closed rows;
+  // filter to today's calendar date via the entry_time prefix (matches the backend
+  // manual-MTM `entry_time[:10] == today` scope). Original closedTrades state is untouched.
+  const _todayStr = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  const sessionClosedTrades = closedTrades.filter(
+    (t) => typeof t.entry_time === 'string' && t.entry_time.slice(0, 10) === _todayStr
+  );
+  const totalRealizedPnl = sessionClosedTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
 
   return (
-    <div className={`border border-gray-700 bg-[#020617] rounded-md overflow-hidden ${className}`}>
+    <div className={`tk-table-wrap overflow-hidden ${className}`}>
       {/* Header */}
-      <div className="bg-[#1f2937] p-3 border-b border-gray-700">
+      <div className="p-3 border-b" style={{ borderColor: 'var(--tk-border-1)', background: 'var(--tk-bg-3)' }}>
         <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-bold text-white flex items-center gap-2">
-            📊 Manual PAPER Trades
-            <span className="text-[10px] font-normal text-gray-400">(QTP / row-level entries)</span>
-          </h3>
-          <div className="flex items-center gap-4 text-sm text-gray-300">
+          <div className="flex items-center gap-2">
+            <h3 className="font-semibold" style={{ fontSize: 13, color: 'var(--tk-fg-1)', fontFamily: 'var(--tk-font-sans)' }}>
+              Manual PAPER Trades
+            </h3>
+            <span className="tk-pill tk-pill-dim">(QTP / row-level entries)</span>
+          </div>
+          <div className="flex items-center gap-4" style={{ fontSize: 12, color: 'var(--tk-fg-2)', fontFamily: 'var(--tk-font-mono)' }}>
             <span>
               Live MTM:{' '}
-              <span className={totalMTM >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+              <span className="font-semibold" style={{ color: totalMTM >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
                 ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
               </span>
             </span>
-            {closedTrades.length > 0 && (
+            {sessionClosedTrades.length > 0 && (
               <span>
                 Session P&L:{' '}
-                <span className={totalRealizedPnl >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+                <span className="font-semibold" style={{ color: totalRealizedPnl >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
                   {totalRealizedPnl >= 0 ? '+' : ''}₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                 </span>
               </span>
@@ -203,295 +251,300 @@ const OngoingTradesTable = ({
         </div>
 
         {/* MANUAL/QTP MTM Protection — editable controls */}
-        <div className="mb-2 bg-[#111827] border border-gray-700 rounded text-[10px]">
+        <div className="mb-2 rounded-[6px] overflow-hidden border" style={{ background: 'var(--tk-bg-1)', borderColor: 'var(--tk-border-1)', fontSize: 10 }}>
           {/* Sub-header */}
-          <div className="flex items-center justify-between px-2 py-1 border-b border-gray-700">
+          <div className="flex items-center justify-between px-2 py-1 border-b" style={{ borderColor: 'var(--tk-border-1)' }}>
             <div className="flex items-center gap-2">
-              <span className="text-[9px] font-bold text-gray-400 tracking-wider">MANUAL/QTP MTM PROTECTION</span>
-              <span className="text-[8px] text-gray-600">Manual/QTP only</span>
+              <span className="font-bold tracking-wider" style={{ fontSize: 9, color: 'var(--tk-fg-3)', fontFamily: 'var(--tk-font-sans)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>MANUAL/QTP MTM PROTECTION</span>
+              <span style={{ fontSize: 8, color: 'var(--tk-fg-4)', fontFamily: 'var(--tk-font-sans)' }}>Manual/QTP only</span>
             </div>
-            <span className={`px-1.5 py-0.5 rounded font-bold text-[9px] ${
-              mtmManual?.protection?.enabled ? 'bg-green-900/50 text-green-400' : 'bg-gray-800 text-gray-500'
-            }`}>
+            <span className="tk-pill" style={mtmManual?.protection?.enabled
+              ? { background: 'var(--tk-up-soft)', borderColor: 'var(--tk-up-border)', color: 'var(--tk-up)' }
+              : { background: 'var(--tk-bg-3)', borderColor: 'var(--tk-border-2)', color: 'var(--tk-fg-3)' }}>
               {mtmManual?.protection?.enabled ? 'ON' : 'OFF'}
             </span>
           </div>
           {/* Halt / price warnings */}
           {mtmManual?.protection?.halted && (
-            <div className="px-2 py-1 bg-orange-900/40 border-b border-orange-800 text-orange-300 text-[9px] font-bold">
+            <div className="px-2 py-1 border-b font-bold" style={{ background: 'var(--tk-warn-soft)', borderColor: 'var(--tk-warn-border)', color: 'var(--tk-warn)', fontSize: 9 }}>
               TRIGGERED — {mtmManual.protection.haltReason} — Manual position squared off
             </div>
           )}
           {(['PARTIAL_FAILED', 'FAILED'] as string[]).includes(mtmManual?.protection?.lastSquareoffStatus ?? '') && (
-            <div className="px-2 py-1 bg-yellow-900/30 border-b border-yellow-800/50 text-yellow-300 text-[9px] font-bold">
+            <div className="px-2 py-1 border-b font-bold" style={{ background: 'var(--tk-warn-soft)', borderColor: 'var(--tk-warn-border)', color: 'var(--tk-warn)', fontSize: 9 }}>
               Manual/QTP MTM triggered — square-off partially failed: {mtmManual!.protection.lastSquareoffError}
             </div>
           )}
           {mtmManual && !mtmManual.priceReliable && (
-            <div className="px-2 py-1 bg-yellow-900/20 border-b border-yellow-800/50 text-yellow-400 text-[9px]">
+            <div className="px-2 py-1 border-b" style={{ background: 'var(--tk-warn-soft)', borderColor: 'var(--tk-warn-border)', color: 'var(--tk-warn)', fontSize: 9 }}>
               PRICE UNRELIABLE — floating partial
             </div>
           )}
           {/* Data display row */}
-          <div className="px-2 py-1.5 flex flex-wrap gap-x-3 gap-y-1 border-b border-gray-800">
-            <span className="text-gray-500">Real: <span className={!mtmManual || mtmManual.realized >= 0 ? 'text-green-400' : 'text-red-400'}>
+          <div className="px-2 py-1.5 flex flex-wrap gap-x-3 gap-y-1 border-b" style={{ borderColor: 'var(--tk-border-1)', fontFamily: 'var(--tk-font-mono)' }}>
+            <span style={{ color: 'var(--tk-fg-3)' }}>Real: <span style={{ color: !mtmManual || mtmManual.realized >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
               {mtmManual ? (mtmManual.realized >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.realized).toLocaleString('en-IN') : '—'}
             </span></span>
-            <span className="text-gray-500">Float: <span className={!mtmManual || mtmManual.floating >= 0 ? 'text-green-400' : 'text-red-400'}>
+            <span style={{ color: 'var(--tk-fg-3)' }}>Float: <span style={{ color: !mtmManual || mtmManual.floating >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
               {mtmManual ? (mtmManual.floating >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.floating).toLocaleString('en-IN') : '—'}
             </span></span>
-            <span className="text-gray-500 font-bold">MTM: <span className={!mtmManual || mtmManual.total >= 0 ? 'text-green-300' : 'text-red-300'}>
+            <span className="font-semibold" style={{ color: 'var(--tk-fg-2)' }}>MTM: <span style={{ color: !mtmManual || mtmManual.total >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
               {mtmManual ? (mtmManual.total >= 0 ? '+' : '') + '₹' + Math.round(mtmManual.total).toLocaleString('en-IN') : '—'}
             </span></span>
-            <span className="text-gray-500">Pk: <span className="text-blue-400">
+            <span style={{ color: 'var(--tk-fg-3)' }}>Pk: <span style={{ color: 'var(--tk-accent)' }}>
               {mtmManual && mtmManual.protection.highestMtm > 0 ? '₹' + Math.round(mtmManual.protection.highestMtm).toLocaleString('en-IN') : '—'}
             </span></span>
-            <span className="text-gray-500">Stop: <span className={mtmManual?.protection?.activeStop != null ? 'text-orange-400' : 'text-gray-600'}>
+            <span style={{ color: 'var(--tk-fg-3)' }}>Stop: <span style={{ color: mtmManual?.protection?.activeStop != null ? 'var(--tk-warn)' : 'var(--tk-fg-4)' }}>
               {mtmManual?.protection?.activeStop != null ? '₹' + Math.round(mtmManual.protection.activeStop).toLocaleString('en-IN') : '—'}
             </span></span>
           </div>
+          {/* Saved Protection Config */}
+          {mtmManual?.savedConfig && (
+            <div className="px-2 py-1 flex flex-wrap gap-x-3 border-b" style={{ borderColor: 'var(--tk-border-1)', background: 'var(--tk-bg-2)', fontFamily: 'var(--tk-font-mono)', fontSize: 9 }}>
+              <span style={{ color: 'var(--tk-fg-4)' }}>Saved:</span>
+              <span style={{ color: 'var(--tk-fg-3)' }}>Tgt <span style={{ color: 'var(--tk-fg-1)' }}>{mtmManual.savedConfig.mtmTarget != null ? '₹' + mtmManual.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
+              <span style={{ color: 'var(--tk-fg-3)' }}>Trg <span style={{ color: 'var(--tk-fg-1)' }}>{mtmManual.savedConfig.trailTrigger != null ? '₹' + mtmManual.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
+              <span style={{ color: 'var(--tk-fg-3)' }}>Jmp <span style={{ color: 'var(--tk-fg-1)' }}>{mtmManual.savedConfig.trailJump != null ? '₹' + mtmManual.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
+              <span style={{ color: 'var(--tk-fg-3)' }}>SL <span style={{ color: 'var(--tk-fg-1)' }}>{mtmManual.savedConfig.mtmSl ? '₹' + mtmManual.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
+            </div>
+          )}
           {/* Editable config controls */}
-          <div className="px-2 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <div className="px-2 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1" style={{ fontFamily: 'var(--tk-font-sans)' }}>
             <button
               onClick={() => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, enabled: !c.enabled })); }}
-              className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
-                manualCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-700 text-gray-500'
-              }`}
-            >
+              className="rounded-[4px] font-bold transition-colors"
+              style={{
+                fontSize: 9, padding: '2px 7px',
+                background: manualCfg.enabled ? 'var(--tk-up-soft)' : 'var(--tk-bg-3)',
+                color: manualCfg.enabled ? 'var(--tk-up)' : 'var(--tk-fg-4)',
+                border: `1px solid ${manualCfg.enabled ? 'var(--tk-up-border)' : 'var(--tk-border-2)'}`,
+              }}>
               {manualCfg.enabled ? '● ON' : '○ OFF'}
             </button>
-            <div className="flex items-center gap-1">
-              <span className="text-gray-500">Target</span>
-              <input type="number" value={manualCfg.mtmTarget ?? ''} placeholder="—"
-                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
-                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-gray-500">Trigger</span>
-              <input type="number" value={manualCfg.trailTrigger ?? ''} placeholder="—"
-                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
-                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-gray-500">Jump</span>
-              <input type="number" value={manualCfg.trailJump ?? ''} placeholder="—"
-                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
-                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-gray-500">SL</span>
-              <input type="number" value={manualCfg.mtmSl}
-                onChange={e => { dirtyManualRef.current = true; setManualCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
-                className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-            </div>
-            <button
-              onClick={saveManualMtm}
-              disabled={savingManual}
-              className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
-            >
+            {[
+              { label: 'Target', field: 'mtmTarget' as const, val: manualCfg.mtmTarget ?? '' },
+              { label: 'Trigger', field: 'trailTrigger' as const, val: manualCfg.trailTrigger ?? '' },
+              { label: 'Jump', field: 'trailJump' as const, val: manualCfg.trailJump ?? '' },
+              { label: 'SL', field: 'mtmSl' as const, val: manualCfg.mtmSl },
+            ].map(({ label, field, val }) => (
+              <div key={field} className="flex items-center gap-1">
+                <span style={{ fontSize: 9, color: 'var(--tk-fg-3)' }}>{label}</span>
+                <input type="number" value={val} placeholder="—"
+                  onChange={e => {
+                    dirtyManualRef.current = true;
+                    const raw = e.target.value;
+                    const n = raw === '' ? null : Number(raw);
+                    // mtmSl is non-nullable (number), nullable fields stay null when blank
+                    setManualCfg(c => ({ ...c, [field]: field === 'mtmSl' ? (n ?? 0) : n }));
+                  }}
+                  className="outline-none rounded-[4px] text-center"
+                  style={{
+                    width: 52, height: 22, fontSize: 10,
+                    background: 'var(--tk-bg-4)',
+                    border: '1px solid var(--tk-border-2)',
+                    color: 'var(--tk-fg-1)',
+                    fontFamily: 'var(--tk-font-mono)',
+                    paddingLeft: 4, paddingRight: 4,
+                  }} />
+              </div>
+            ))}
+            <button onClick={saveManualMtm} disabled={savingManual}
+              className="rounded-[4px] font-bold disabled:opacity-50 transition-opacity"
+              style={{ fontSize: 9, padding: '2px 9px', background: 'var(--tk-accent)', color: '#fff', border: 'none', cursor: 'pointer' }}>
               {savingManual ? '…' : 'SAVE'}
             </button>
-            <button
-              onClick={resetManualMtm}
-              disabled={resettingManual}
-              className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
+            {saveMtmError && (
+              <span style={{ fontSize: 9, color: 'var(--tk-down)' }}>{saveMtmError}</span>
+            )}
+            <button onClick={resetManualMtm} disabled={resettingManual}
               title="Reset MANUAL MTM state (clears halt, peak, stop)"
-            >
+              className="rounded-[4px] disabled:opacity-50 transition-opacity"
+              style={{ fontSize: 9, padding: '2px 9px', background: 'var(--tk-bg-3)', color: 'var(--tk-fg-2)', border: '1px solid var(--tk-border-2)', cursor: 'pointer' }}>
               {resettingManual ? '…' : 'RESET'}
             </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-3 flex-wrap">
-          <span className={`text-xs px-2 py-1 rounded font-bold ${
-            engineRunning ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300'
-          }`}>
-            {engineRunning ? '🟢 RUNNING' : '🔴 STOPPED'}
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="tk-pill" style={engineRunning
+            ? { background: 'var(--tk-up-soft)', borderColor: 'var(--tk-up-border)', color: 'var(--tk-up)' }
+            : { background: 'var(--tk-down-soft)', borderColor: 'var(--tk-down-border)', color: 'var(--tk-down)' }}>
+            <span style={{ width: 5, height: 5, borderRadius: '50%', display: 'inline-block', background: engineRunning ? 'var(--tk-up)' : 'var(--tk-down)' }} />
+            {engineRunning ? 'RUNNING' : 'STOPPED'}
           </span>
-          <span className="text-xs px-2 py-1 rounded font-bold bg-purple-900/40 text-purple-300">
-            PAPER
-          </span>
+          <span className="tk-pill tk-pill-dim">PAPER</span>
         </div>
       </div>
 
       {/* Book result banner */}
       {bookResult && (
-        <div className={`px-3 py-2 text-[11px] font-semibold border-b border-gray-700 ${
-          bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'
-        }`}>
+        <div className="px-3 py-1.5 text-[11px] font-semibold border-b"
+          style={bookResult.startsWith('✅')
+            ? { background: 'var(--tk-up-soft)', color: 'var(--tk-up)', borderColor: 'var(--tk-up-border)' }
+            : { background: 'var(--tk-down-soft)', color: 'var(--tk-down)', borderColor: 'var(--tk-down-border)' }}>
           {bookResult}
         </div>
       )}
 
       {/* Active Trades Table */}
       <div className="overflow-x-auto">
-        <table className="w-full text-[11px] border-collapse min-w-[900px]">
-          <thead className="bg-[#1d4ed8]">
-            <tr>
-              {["TIME", "INDEX", "STRIKE", "DIR", "LOTS", "ENTRY", "CURRENT", "PTS", "P&L", "SOURCE", "MODE", "BOOK"].map(h => (
-                <th key={h} className="px-2 py-1 text-left font-bold text-white border-r border-blue-900 whitespace-nowrap">
-                  {h}
-                </th>
-              ))}
-            </tr>
-          </thead>
-
-          <tbody>
-            {trades.length === 0 ? (
-              <tr>
-                <td colSpan={12} className="px-4 py-8 text-center">
-                  <p className="text-gray-500 italic">No active manual PAPER trades.</p>
-                  <p className="text-gray-600 text-[10px] mt-1">
-                    Use QTP LE / SE or the row-level Trade button to create PAPER entries.
-                  </p>
-                </td>
+          <table className="w-full border-collapse" style={{ minWidth: 900 }}>
+            <thead>
+              <tr className="manual-tbl-head">
+                {['TIME','INDEX','STRIKE','DIR','LOTS','ENTRY','CURRENT','PTS','P&L','SOURCE','MODE','BOOK'].map(h => (
+                  <th key={h} className="tk-th">{h}</th>
+                ))}
               </tr>
-            ) : (
-              trades.map((trade) => {
-                const pts = trade.direction === 'LONG'
-                  ? trade.current_price - trade.entry_price
-                  : trade.entry_price - trade.current_price;
-                const isBooking = bookingId === trade.manual_trade_id;
-                return (
-                  <tr key={trade.manual_trade_id} className="border-t border-gray-800 hover:bg-gray-800/50 transition-colors">
-                    <td className="px-2 py-1 text-gray-400 text-[10px]">
-                      {new Date(trade.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </td>
-                    <td className="px-2 py-1 text-gray-300 font-mono">{trade.index}</td>
-                    <td className="px-2 py-1 text-white font-mono font-semibold">
-                      {trade.label}
-                      {trade.strike_price > 0 && (
-                        <span className="text-gray-400 ml-1 text-[9px]">{trade.strike_price}</span>
-                      )}
-                    </td>
-                    <td className={`px-2 py-1 font-bold text-xs ${
-                      trade.direction === 'LONG' ? 'text-green-400' : 'text-red-400'
-                    }`}>
-                      {trade.direction === 'LONG' ? 'LONG' : 'SHORT'}
-                    </td>
-                    <td className="px-2 py-1 text-gray-300 font-semibold">{trade.lots}</td>
-                    <td className="px-2 py-1 text-blue-300">₹{trade.entry_price.toFixed(2)}</td>
-                    <td className="px-2 py-1 text-yellow-300 font-semibold">₹{trade.current_price.toFixed(2)}</td>
-                    <td className={`px-2 py-1 font-semibold ${pts >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                      {pts >= 0 ? '+' : ''}{pts.toFixed(2)}
-                    </td>
-                    <td className={`px-2 py-1 font-bold ${
-                      trade.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'
-                    }`}>
-                      {trade.unrealized_pnl >= 0 ? '+' : ''}₹{trade.unrealized_pnl.toFixed(2)}
-                    </td>
-                    <td className="px-2 py-1">
-                      <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-purple-600/20 text-purple-400">
-                        {trade.source}
-                      </span>
-                    </td>
-                    <td className="px-2 py-1">
-                      <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-amber-600/20 text-amber-400">
-                        {trade.execution_mode}
-                      </span>
-                    </td>
-                    <td className="px-2 py-1 text-center">
-                      <button
-                        onClick={() => handleBook(trade)}
-                        disabled={!!bookingId}
-                        title={`Exit this PAPER ${trade.direction} trade at current backend LTP. No broker order.`}
-                        className={`px-2 py-0.5 text-white text-[10px] font-bold rounded transition-colors ${
-                          isBooking
-                            ? 'bg-gray-600 opacity-60 cursor-wait'
-                            : 'bg-orange-600 hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed'
-                        }`}
-                      >
-                        {isBooking ? '...' : 'BOOK'}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+            </thead>
 
-      {/* Closed Trades Section */}
-      {closedTrades.length > 0 && (
-        <div className="border-t border-gray-700">
-          <div className="bg-[#111827] px-3 py-1.5 text-[10px] font-bold text-gray-400 uppercase tracking-wide">
-            Closed Trades (session)
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-[10px] border-collapse min-w-[900px]">
-              <thead className="bg-gray-800">
+            <tbody>
+              {trades.length === 0 ? (
                 <tr>
-                  {["ENTRY", "EXIT", "STRIKE", "DIR", "LOTS", "ENTRY PX", "EXIT PX", "PTS", "REALIZED P&L", "REASON", "SOURCE"].map(h => (
-                    <th key={h} className="px-2 py-1 text-left font-bold text-gray-400 border-r border-gray-700 whitespace-nowrap">
-                      {h}
-                    </th>
-                  ))}
+                  <td colSpan={12} className="px-4 py-8 text-center">
+                    <div className="manual-empty">
+                      <div className="m1">No active manual PAPER trades.</div>
+                      <div className="m2">Use QTP LE / SE or the row-level Trade button to create PAPER entries.</div>
+                    </div>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {closedTrades.map((trade) => {
+              ) : (
+                trades.map((trade) => {
                   const pts = trade.direction === 'LONG'
-                    ? (trade.exit_price ?? 0) - trade.entry_price
-                    : trade.entry_price - (trade.exit_price ?? 0);
-                  const pnl = trade.realized_pnl ?? 0;
+                    ? trade.current_price - trade.entry_price
+                    : trade.entry_price - trade.current_price;
+                  const isBooking = bookingId === trade.manual_trade_id;
                   return (
-                    <tr key={trade.manual_trade_id} className="border-t border-gray-800/60 opacity-75">
-                      <td className="px-2 py-1 text-gray-500 text-[9px]">
+                    <tr key={trade.manual_trade_id} className="tk-tr" style={{ cursor: 'default' }}>
+                      <td className="tk-td" style={{ color: 'var(--tk-fg-3)', fontSize: 10 }}>
                         {new Date(trade.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </td>
-                      <td className="px-2 py-1 text-gray-500 text-[9px]">
-                        {trade.exit_time
-                          ? new Date(trade.exit_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                          : '--'}
-                      </td>
-                      <td className="px-2 py-1 text-gray-400 font-mono">
-                        {trade.label}
+                      <td className="tk-td" style={{ color: 'var(--tk-fg-2)' }}>{trade.index}</td>
+                      <td className="tk-td font-semibold">
+                        <span style={{ color: 'var(--tk-fg-1)' }}>{trade.label}</span>
                         {trade.strike_price > 0 && (
-                          <span className="text-gray-600 ml-1">{trade.strike_price}</span>
+                          <span className="ml-1" style={{ color: 'var(--tk-fg-4)', fontSize: 9 }}>{trade.strike_price}</span>
                         )}
                       </td>
-                      <td className={`px-2 py-1 font-bold ${trade.direction === 'LONG' ? 'text-green-600' : 'text-red-600'}`}>
-                        {trade.direction}
+                      <td className="tk-td font-semibold"
+                        style={{ color: trade.direction === 'LONG' ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                        {trade.direction === 'LONG' ? 'LONG' : 'SHORT'}
                       </td>
-                      <td className="px-2 py-1 text-gray-500">{trade.lots}</td>
-                      <td className="px-2 py-1 text-gray-500">₹{trade.entry_price.toFixed(2)}</td>
-                      <td className="px-2 py-1 text-gray-400">₹{(trade.exit_price ?? 0).toFixed(2)}</td>
-                      <td className={`px-2 py-1 font-semibold ${pts >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                      <td className="tk-td" style={{ color: 'var(--tk-fg-2)' }}>{trade.lots}</td>
+                      <td className="tk-td" style={{ color: 'var(--tk-accent)' }}>₹{trade.entry_price.toFixed(2)}</td>
+                      <td className="tk-td font-semibold" style={{ color: 'var(--tk-warn)' }}>₹{trade.current_price.toFixed(2)}</td>
+                      <td className="tk-td font-semibold" style={{ color: pts >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
                         {pts >= 0 ? '+' : ''}{pts.toFixed(2)}
                       </td>
-                      <td className={`px-2 py-1 font-bold ${pnl >= 0 ? 'text-green-500' : 'text-red-500'}`}>
-                        {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
+                      <td className="tk-td font-semibold" style={{ color: trade.unrealized_pnl >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                        {trade.unrealized_pnl >= 0 ? '+' : ''}₹{trade.unrealized_pnl.toFixed(2)}
                       </td>
-                      <td className="px-2 py-1">
-                        <span className="px-1.5 py-0.5 rounded-[2px] text-[9px] font-bold bg-gray-700 text-gray-400">
-                          {trade.exit_reason ?? '--'}
-                        </span>
+                      <td className="tk-td">
+                        <span className="tk-pill tk-pill-dim">{trade.source}</span>
                       </td>
-                      <td className="px-2 py-1 text-gray-500">{trade.source}</td>
+                      <td className="tk-td">
+                        <span className="tk-pill tk-pill-warn">{trade.execution_mode}</span>
+                      </td>
+                      <td className="tk-td text-right">
+                        <button
+                          onClick={() => handleBook(trade)}
+                          disabled={!!bookingId}
+                          title={`Exit this PAPER ${trade.direction} trade at current backend LTP. No broker order.`}
+                          className={`book-btn disabled:opacity-50${isBooking ? ' opacity-50' : ''}`}
+                          style={{ cursor: isBooking ? 'wait' : 'pointer' }}>
+                          {isBooking ? '…' : 'BOOK'}
+                        </button>
+                      </td>
                     </tr>
                   );
-                })}
-              </tbody>
-            </table>
-          </div>
+                })
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
+
+      {/* Closed Trades (Session) — always visible below active trades */}
+      <div className="border-t" style={{ borderColor: 'var(--tk-border-1)' }}>
+        <div className="px-3 py-1.5 flex items-center gap-2" style={{ background: 'var(--tk-bg-3)' }}>
+          <span className="font-semibold" style={{ fontSize: 11, color: 'var(--tk-fg-2)', fontFamily: 'var(--tk-font-sans)' }}>
+            Closed Trades (Session)
+          </span>
+          {sessionClosedTrades.length > 0 && (
+            <span className="tk-pill tk-pill-dim">{sessionClosedTrades.length}</span>
+          )}
+        </div>
+        {sessionClosedTrades.length === 0 ? (
+          <div className="px-4 py-6 text-center">
+            <div className="manual-empty">
+              <div className="m1">No closed trades this session.</div>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse" style={{ minWidth: 900 }}>
+                <thead>
+                  <tr className="manual-tbl-head">
+                    {['ENTRY','EXIT','STRIKE','DIR','LOTS','ENTRY PX','EXIT PX','PTS','REALIZED P&L','REASON','SOURCE'].map(h => (
+                      <th key={h} className="tk-th">{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sessionClosedTrades.map((trade) => {
+                    const pts = trade.direction === 'LONG'
+                      ? (trade.exit_price ?? 0) - trade.entry_price
+                      : trade.entry_price - (trade.exit_price ?? 0);
+                    const pnl = trade.realized_pnl ?? 0;
+                    return (
+                      <tr key={trade.manual_trade_id} style={{ opacity: 0.75 }}>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-4)', fontSize: 10 }}>
+                          {new Date(trade.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-4)', fontSize: 10 }}>
+                          {trade.exit_time
+                            ? new Date(trade.exit_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                            : '—'}
+                        </td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>
+                          {trade.label}
+                          {trade.strike_price > 0 && <span className="ml-1" style={{ color: 'var(--tk-fg-4)', fontSize: 9 }}>{trade.strike_price}</span>}
+                        </td>
+                        <td className="tk-td font-semibold" style={{ color: trade.direction === 'LONG' ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                          {trade.direction}
+                        </td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>{trade.lots}</td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>₹{trade.entry_price.toFixed(2)}</td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-2)' }}>₹{(trade.exit_price ?? 0).toFixed(2)}</td>
+                        <td className="tk-td font-semibold" style={{ color: pts >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                          {pts >= 0 ? '+' : ''}{pts.toFixed(2)}
+                        </td>
+                        <td className="tk-td font-semibold" style={{ color: pnl >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                          {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
+                        </td>
+                        <td className="tk-td">
+                          <span className="tk-pill tk-pill-dim">{trade.exit_reason ?? '—'}</span>
+                        </td>
+                        <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>{trade.source}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+          </div>
+        )}
+      </div>
 
       {/* Footer */}
-      <div className="border-t border-gray-700 bg-[#020617] text-[11px] px-3 py-2">
-        <div className="flex flex-wrap gap-4 items-center">
-          <span className="text-white font-bold">Active: {trades.length}</span>
-          <span className={`font-bold ${totalMTM >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-            Live MTM: ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+      <div className="manual-foot">
+        <span className="font-semibold" style={{ color: 'var(--text-hi)' }}>Active: {trades.length}</span>
+        <span className="font-semibold" style={{ color: totalMTM >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
+          Live MTM: ₹{totalMTM.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+        </span>
+        {sessionClosedTrades.length > 0 && (
+          <span className="font-semibold" style={{ color: totalRealizedPnl >= 0 ? 'var(--bull)' : 'var(--bear)' }}>
+            Closed: {sessionClosedTrades.length} · P&amp;L ₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
           </span>
-          {closedTrades.length > 0 && (
-            <span className={`font-bold ${totalRealizedPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-              Closed: {closedTrades.length} · P&L ₹{totalRealizedPnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-            </span>
-          )}
-          <span className="text-gray-500 text-[10px]">Auto strategy trades are in the P&amp;L table above.</span>
-        </div>
+        )}
+        <span style={{ color: 'var(--text-lo)', fontSize: 10 }}>Auto strategy trades are in the P&amp;L table above.</span>
       </div>
     </div>
   );

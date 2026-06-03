@@ -81,6 +81,31 @@ logger = logging.getLogger(__name__)
 # Ordered list of strike labels — processing order matches Pine Script
 STRIKE_ORDER = [StrikeLabel.S1, StrikeLabel.S2, StrikeLabel.S3, StrikeLabel.S4, StrikeLabel.S5]
 
+# 7s grace window around configured start time; prevents late-session ignore-logic bypass entries.
+TIMED_ENTRY_WINDOW_SECONDS: int = 7
+
+# Stale-tick WS reconnect/resubscribe watchdog (Part C). Health-only — does NOT alter
+# candle/signal/exit logic; it only restores the live tick feed when it goes dead.
+TICK_STALE_WARN_SEC: int = 60          # per-symbol "stale" warning threshold (matches health endpoint)
+WS_RECONNECT_STALE_SEC: int = 120      # all/majority subscribed stale beyond this → reconnect
+WS_RECONNECT_COOLDOWN_SEC: int = 120   # minimum gap between reconnect attempts (anti-spam)
+
+
+def _is_within_timed_entry_window(
+    now: datetime,
+    start_time_str: str,
+    window_seconds: int = TIMED_ENTRY_WINDOW_SECONDS,
+) -> bool:
+    """Return True only when *now* is at-or-after start_time_str and within
+    window_seconds of it.  Used exclusively to gate the ignore_logic bypass path;
+    normal signal entries are unaffected."""
+    ist = now.astimezone(MARKET_TZ) if now.tzinfo else now
+    clean = start_time_str.replace(":", "")
+    start_h, start_m = (int(clean[:2]), int(clean[2:4])) if len(clean) >= 4 else (9, 15)
+    now_secs = ist.hour * 3600 + ist.minute * 60 + ist.second
+    start_secs = start_h * 3600 + start_m * 60
+    return start_secs <= now_secs <= start_secs + window_seconds
+
 
 def _make_mtm_default_state() -> dict[str, Any]:
     """Return a blank scoped MTM state dict for a new session."""
@@ -118,9 +143,52 @@ class StrategyRunner:
         self._tick_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=100)  # WS → asyncio bridge; bounded so latest tick wins
         self._dropped_tick_count: int = 0
         self._time_exit_latencies: list[float] = []
+
+        # Health tracking (read-only; no behavior change)
+        self._ws_last_connect_at: datetime | None = None
+        self._ws_last_disconnect_at: datetime | None = None
+        self._ws_last_error: str | None = None
+        self._ws_subscribed_count: int = 0
+        self._ws_subscribed_symbols: list[str] = []
+        self._tick_last_received_at: datetime | None = None
+        self._tick_received_at_cache: dict[str, datetime] = {}
+        # Stale-tick reconnect/resubscribe watchdog state
+        self._ws_reconnect_count: int = 0
+        self._ws_last_reconnect_at: datetime | None = None
+        self._ws_last_reconnect_reason: str | None = None
+        self._ws_reconnecting: bool = False
+        self._ws_last_reconnect_attempt_at: datetime | None = None
+        # Provisional 09:15 anchor diagnostic — once-per-strike-per-session log gate
+        self._prov_anchor_logged: set[StrikeLabel] = set()
+        # Phase B1 — startup timing. Set at start() entry; cleared after READY_FOR_MARKET_TRUE.
+        # `_log_startup_timing()` is a no-op when this is None, so post-startup events (e.g. a
+        # WS reconnect that re-enters _start_ws) never spam STARTUP_TIMING lines.
+        self._startup_t0: float | None = None
+        # Phase B3 — split readiness. `_market_data_armed` means WS is subscribed and the
+        # tick path is allowed to update caches + capture 09:15 OPEN + fire ignore-logic
+        # forced entries. It is INDEPENDENT of `state.is_warming_up` / `state.is_ready_for_market`,
+        # which now strictly mean "strategy warmup complete" (indicators seeded — required
+        # for normal indicator-based signal entries via _process_bar's signal_ready check).
+        # After hot reload, _market_data_armed flips True the moment _start_ws() succeeds —
+        # well before backfill completes — so 09:15 OPEN capture and Ignore Logic timed
+        # entries are not gated behind warmup.
+        self._market_data_armed: bool = False
         self._index_config = get_index_config(config.index)
         self.broker_adapter = get_broker_adapter(self.config.broker, self.config)
         self.alert_engine = AlertEngine()
+
+        # Phase 2 adapter boundary: live WS + quote calls route through this adapter.
+        # WS callbacks, caches, and tick queue remain runner-owned — see fyers_adapter.py.
+        from app.adapters.fyers_adapter import FyersMarketDataAdapter
+        self._market_data_adapter = FyersMarketDataAdapter()
+
+        # Phase 4 adapter boundary: the strategy Book route (strategy_routes.py) calls
+        # paper_execution_adapter.square_off(), which delegates to runner.book_trade()
+        # unchanged and returns OrderResult.raw (the original dict) for response parity.
+        # MTM square-off still calls book_trade() directly via _mtm_squareoff_scope().
+        from app.adapters.paper_adapter import PaperExecutionAdapter
+        self.paper_execution_adapter = PaperExecutionAdapter()
+        self.paper_execution_adapter.set_runner(self)
 
         # Per-strike state machines — the core Pine Script parity structure
         self.strikes: dict[StrikeLabel, StrikeState] = {}
@@ -182,11 +250,34 @@ class StrategyRunner:
         logger.info(f"Runner state reset for {self.config.index.value}")
         logger.info(f"STRIKE_CONFIG_SEEDED | {' '.join(seeded) if seeded else 'none'}")
 
+    def _log_startup_timing(self, stage: str, **extras: Any) -> None:
+        """Phase B1 — single-format STARTUP_TIMING instrumentation. No-op outside the
+        startup window so post-startup events (e.g. WS reconnect) never spam logs."""
+        if self._startup_t0 is None:
+            return
+        import time as _time
+        elapsed = _time.perf_counter() - self._startup_t0
+        suffix = " | " + " | ".join(f"{k}={v}" for k, v in extras.items() if v is not None) if extras else ""
+        logger.info(
+            f"STARTUP_TIMING | index={self.config.index.value} | stage={stage} | "
+            f"elapsed={elapsed:.2f}s{suffix}"
+        )
+
     async def start(self) -> None:
         """Start the live strategy runner as a background task."""
         if self.state.engine_running:
             logger.warning("Strategy engine already running")
             return
+
+        # Phase B1 — begin startup-timing window.
+        import time as _time
+        self._startup_t0 = _time.perf_counter()
+        self._log_startup_timing(
+            "ENGINE_START",
+            mode=self.config.trading_mode,
+            timeframe=self.config.timeframe_minutes,
+            strikes=len([s for s in self.config.strikes if s.enabled and s.price > 0]),
+        )
 
         # Always reset before starting to ensure determinism, especially in paper/replay
         self.reset_state()
@@ -352,6 +443,16 @@ class StrategyRunner:
         #                which are then filtered out by the LIVE-only API route.
         self.state.is_warming_up = True
         
+        # Phase B1 — by here we've loaded config, classified startup, created engine
+        # session, rehydrated state, and built per-strike runtime symbols.
+        self._log_startup_timing("CONFIG_LOAD_DONE", classification=self.startup_classification)
+        self._log_startup_timing(
+            "SYMBOL_BUILD_DONE",
+            expiry=f"{self.config.expiry_yy:02d}-{self.config.expiry_mm:02d}-{self.config.expiry_dd:02d}",
+            enabled_strikes=len([s for s in self.config.strikes if s.enabled and s.price > 0]),
+        )
+        self._log_startup_timing("RUNNER_INIT_DONE")
+
         # Background the warmup and loop to avoid blocking the API response
         self._task = asyncio.create_task(self._startup_routine())
         logger.info(f"Strategy engine backgrounded for {self.config.index.value} in [{self.config.trading_mode}] mode")
@@ -360,8 +461,18 @@ class StrategyRunner:
         """Background routine for warmup and loop."""
         logger.info(f"LIFECYCLE: _startup_routine started [{self.config.index.value}]")
         try:
+            self._log_startup_timing("BACKFILL_START")
+            logger.info(f"READINESS_STRATEGY_WARMUP_PENDING | index={self.config.index.value}")
             await self._backfill_strikes()
+            self._log_startup_timing(
+                "BACKFILL_DONE",
+                ready_strikes=sum(1 for s in self.strikes.values() if s.is_ready),
+            )
             self.state.is_warming_up = False
+            logger.info(
+                f"READINESS_STRATEGY_WARMUP_READY | index={self.config.index.value} | "
+                f"ready_strikes={sum(1 for s in self.strikes.values() if s.is_ready)}"
+            )
             _now = datetime.now(MARKET_TZ)
             if self._is_market_hours(_now):
                 # Within market hours: reset stale-data clocks so the live loop doesn't
@@ -372,9 +483,12 @@ class StrategyRunner:
                 await self._sync_strike_state_from_db()
             self.state.is_ready_for_market = True
             logger.info(f"LIFECYCLE: READY_FOR_MARKET [{self.config.index.value}]")
+            self._log_startup_timing("READY_FOR_MARKET_TRUE")
             self._start_ws()
             self._tick_task = asyncio.create_task(self._tick_loop())
             logger.info(f"LIFECYCLE: warmup complete, entering _run_loop [{self.config.index.value}]")
+            # Phase B1 — startup window closes here; subsequent reconnects are not logged.
+            self._startup_t0 = None
             await self._run_loop()
             logger.info(f"LIFECYCLE: _run_loop exited cleanly [{self.config.index.value}]")
         except asyncio.CancelledError:
@@ -544,6 +658,48 @@ class StrategyRunner:
                 except asyncio.TimeoutError:
                     pass
 
+        # Loop exited. Two ways out:
+        #   (a) stop()/stop_runner() set _stop_event → that path OWNS full teardown
+        #       (square-off, WS, tasks, session, registry). Do nothing here.
+        #   (b) An internal self-halt (risk / stale-data / invariant breach) flipped
+        #       engine_running=False and broke WITHOUT setting _stop_event. Those
+        #       branches previously left the WS open, the tick loop running, and the
+        #       runner lingering in _active_runners. Run lifecycle cleanup now.
+        if not self._stop_event.is_set():
+            await self._self_halt_cleanup(self.state.shutdown_reason or "SELF_HALT")
+
+    async def _self_halt_cleanup(self, reason: str) -> None:
+        """Lifecycle teardown for an INTERNAL self-halt (risk/stale/invariant).
+
+        Runs INSIDE the runner's own _task (the _startup_routine → _run_loop task),
+        so it must NEVER cancel or await self._task — that would deadlock/abort the
+        cleanup mid-flight. It only:
+          - sets engine_running=False (already set by the halt branch; reaffirmed)
+          - sets _stop_event so _tick_loop's `while not _stop_event.is_set()` exits
+          - stops the WS (idempotent _stop_ws)
+          - cancels the separate _tick_task so it unwinds promptly
+          - removes this runner from _active_runners via the central helper
+
+        Does NOT square off and does NOT mutate trades — this mirrors the prior
+        self-halt behavior, which never squared off. The engine session / alert
+        engine are intentionally left as-is to preserve last-session observability.
+        """
+        self.state.engine_running = False
+        self._stop_event.set()
+        try:
+            self._stop_ws()
+        except Exception as _ws_err:
+            logger.warning("SELF_HALT_CLEANUP ws stop failed (non-fatal): %s", _ws_err)
+        # _tick_task is a DIFFERENT task from the current one — safe to cancel.
+        if self._tick_task is not None and self._tick_task is not asyncio.current_task():
+            self._tick_task.cancel()
+            self._tick_task = None
+        _cleanup_runner_registry(self.config.index.value, self, reason)
+        logger.warning(
+            "LIFECYCLE_SELF_HALT | index=%s | reason=%s | engine stopped + WS closed + registry cleaned",
+            self.config.index.value, reason,
+        )
+
     async def _process_bar(self, target_candle_time: datetime, candles_data: dict[StrikeLabel, dict] = None) -> str:
         """
         Process a single bar — the core Pine Script parity loop.
@@ -571,6 +727,29 @@ class StrategyRunner:
         # Fetch per-strike data for this exact candle timestamp
         await self._update_strike_data(target_candle_time, candles_data)
 
+        # --- Candle-authority snapshot: do not read tick-mutated StrikeState for signal decisions ---
+        # self._finalized_ohlc is written inside _update_strike_data and is NEVER mutated by the 1s
+        # tick loop, so it is the immutable candle-close source for this bar. Every await below
+        # (entry/exit, audit save) yields to _tick_update(), which overwrites
+        # strike.close/ce_close/pe_close with tick LTP; signal decisions must use this frozen snapshot.
+        _snap_iso = target_candle_time.isoformat()
+        candle_snap: dict[StrikeLabel, dict] = {}
+        for _lbl in STRIKE_ORDER:
+            _fin = self._finalized_ohlc.get((_lbl, _snap_iso))
+            _s = self.strikes.get(_lbl)
+            if _fin is not None:
+                candle_snap[_lbl] = {
+                    "open": _fin["open"], "high": _fin["high"], "low": _fin["low"],
+                    "close": _fin["close"], "ce_close": _fin["ce_close"], "pe_close": _fin["pe_close"],
+                }
+            elif _s is not None:
+                # CANDLE_MISS / no finalized record this bar: fall back to current strike fields
+                # (preserves pre-fix behavior; introduces no new regression).
+                candle_snap[_lbl] = {
+                    "open": _s.open, "high": _s.high, "low": _s.low,
+                    "close": _s.close, "ce_close": _s.ce_close, "pe_close": _s.pe_close,
+                }
+
         # Session checks (driven by exchange timestamp)
         session_active = is_in_session(target_candle_time)
         long_start_ok = can_long_start(target_candle_time, self.config.long.start_time)
@@ -583,14 +762,22 @@ class StrategyRunner:
             if not strike_cfg or not strike_cfg.enabled:
                 continue
 
-            # Get bar data for this strike
-            bar = self._build_bar_data(strike, label)
+            # Candle-authority OHLC for this strike — never the tick-mutated StrikeState.
+            _cs = candle_snap.get(label) or {
+                "open": strike.open, "high": strike.high, "low": strike.low,
+                "close": strike.close, "ce_close": strike.ce_close, "pe_close": strike.pe_close,
+            }
+            c_open, c_high, c_low = _cs["open"], _cs["high"], _cs["low"]
+            c_close, c_ce_close, c_pe_close = _cs["close"], _cs["ce_close"], _cs["pe_close"]
+
+            # Get bar data for this strike (candle-authority OHLC; tick-mutated close excluded)
+            bar = self._build_bar_data(strike, label, ohlc_override=_cs)
 
             # Signal-specific readiness: Pine _dataReady = _ready and not na(_ema) and not na(_rsi).
             # Intentionally does NOT require VWMA — strike.is_ready is stricter (requires VWMA)
             # and is reserved for the tick/exit layer.
             signal_ready = (
-                strike.close > 0
+                c_close > 0
                 and strike.day_open is not None
                 and strike.ce_day_open is not None
                 and strike.pe_day_open is not None
@@ -605,11 +792,11 @@ class StrategyRunner:
             use_strict = self._resolve_use_strict(bar.volume)
 
             # Compute regime and trade type for this strike
-            ce_gain = strike.ce_close - (strike.ce_day_open or 0)
-            pe_gain = strike.pe_close - (strike.pe_day_open or 0)
-            regime_str = self._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
+            ce_gain = c_ce_close - (strike.ce_day_open or 0)
+            pe_gain = c_pe_close - (strike.pe_day_open or 0)
+            regime_str = self._calc_regime_str(c_close, strike.day_open or 0, ce_gain, pe_gain)
             mode_str = self._calc_mode_str(strike.indicators)
-            t_type = self._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
+            t_type = self._calc_trade_type(c_close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
 
             # Update regime transition tracking
             if strike.current_regime != regime_str:
@@ -660,10 +847,10 @@ class StrategyRunner:
                     ep=strike.ep,
                     ll=strike.ll,
                     sl_safe=strike.sl_safe,
-                    bar_open=strike.open,
-                    bar_high=strike.high,
-                    bar_low=strike.low,
-                    bar_close=strike.close,
+                    bar_open=c_open,
+                    bar_high=c_high,
+                    bar_low=c_low,
+                    bar_close=c_close,
                     ema=bar.ema,
                     vwma=bar.vwma,
                     fixed_sl=self.config.short.fixed_sl,
@@ -755,10 +942,10 @@ class StrategyRunner:
                     lSigLong=strike.lSigLong,
                     epLong=strike.epLong,
                     hh=strike.hh,
-                    bar_open=strike.open,
-                    bar_high=strike.high,
-                    bar_low=strike.low,
-                    bar_close=strike.close,
+                    bar_open=c_open,
+                    bar_high=c_high,
+                    bar_low=c_low,
+                    bar_close=c_close,
                     ema=bar.ema,
                     vwap=bar.vwap,
                     vwma=bar.vwma,
@@ -796,7 +983,7 @@ class StrategyRunner:
             if not exited_long and not strike.has_long and strike.lSig == 0 and not self._mtm_halted.get("account"):
                 scope_ok = self.config.long.scope.is_in_scope(label.value) if self.config.long.restrict_scope else True
                 allowed, reason = can_enter_long(
-                    close=strike.close,
+                    close=c_close,
                     ema=bar.ema,
                     vwma=bar.vwma,
                     vwap=bar.vwap,
@@ -859,7 +1046,7 @@ class StrategyRunner:
                 timestamp=current_time.isoformat(),
                 index_name=self.config.index.value,
                 strike_price=strike.strike_price,
-                ohlc={"o": strike.open, "h": strike.high, "l": strike.low, "c": strike.close},
+                ohlc={"o": c_open, "h": c_high, "l": c_low, "c": c_close},
                 indicators=strike.indicators.to_dict() if strike.indicators else {},
                 regime=regime_str,
                 trade_type=t_type,
@@ -933,8 +1120,13 @@ class StrategyRunner:
         
         return execution_hash
 
-    def _build_bar_data(self, strike: StrikeState, label: StrikeLabel) -> BarData:
-        """Build BarData from strike state for signal engine."""
+    def _build_bar_data(self, strike: StrikeState, label: StrikeLabel, ohlc_override: dict | None = None) -> BarData:
+        """Build BarData from strike state for signal engine.
+
+        ohlc_override (candle-authority snapshot): when supplied, o/c/h/l come from it
+        instead of live StrikeState — used by _process_bar so signal decisions never read
+        tick-mutated close. Omitted by the tick path, which keeps live StrikeState OHLC.
+        """
         prev = strike.prev_indicators
         prev2 = strike.prev2_indicators
         ind = strike.indicators
@@ -945,11 +1137,16 @@ class StrategyRunner:
         prev_c = buf[-2]["close"] if len(buf) >= 2 else 0
         prev2_c = buf[-3]["close"] if len(buf) >= 3 else 0
 
+        bar_o = ohlc_override["open"] if ohlc_override else strike.open
+        bar_c = ohlc_override["close"] if ohlc_override else strike.close
+        bar_h = ohlc_override["high"] if ohlc_override else strike.high
+        bar_l = ohlc_override["low"] if ohlc_override else strike.low
+
         return BarData(
-            o=strike.open,
-            c=strike.close,
-            h=strike.high,
-            l=strike.low,
+            o=bar_o,
+            c=bar_c,
+            h=bar_h,
+            l=bar_l,
             ema=ind.ema,
             vwap=ind.vwap,
             vwma=ind.vwma,
@@ -978,9 +1175,16 @@ class StrategyRunner:
         Called from _startup_routine() after is_ready_for_market=True.
         WS callbacks fire on a background thread; they bridge to asyncio via
         loop.call_soon_threadsafe → _tick_queue → _tick_loop.
+
+        Phase 2: WS creation routes through self._market_data_adapter.subscribe().
+        Callbacks (_on_ws_message, _on_ws_error) remain runner-owned closures and are
+        injected via set_callbacks() before subscribe() is called.
         """
-        from app.models.fyers_model import create_ws_socket, _access_token
+        from app.models.fyers_model import _access_token
         from app.strategy.data_engine import build_fyers_symbol
+
+        # Phase B1 — startup window: log WS start kickoff (no-op if not in startup).
+        self._log_startup_timing("WS_START_BEGIN")
 
         if not _access_token:
             logger.warning("WS_START_SKIPPED | reason=no_access_token")
@@ -1003,6 +1207,13 @@ class StrategyRunner:
                     pass  # loop may be closing; silently discard
 
         def _on_ws_error(err) -> None:
+            # Own the error/disconnect state so health does not keep showing a clean
+            # connected feed after a remote-host-lost error. Never throw from the callback.
+            try:
+                self._ws_last_error = str(err)
+                self._ws_last_disconnect_at = datetime.now(MARKET_TZ)
+            except Exception:
+                pass
             logger.warning(f"WS_ERROR | {err}")
 
         symbols: list[str] = []
@@ -1039,21 +1250,174 @@ class StrategyRunner:
             )
 
         try:
-            self._ws = create_ws_socket(_access_token, _on_ws_message, _on_ws_error, litemode=False)
-            self._ws.connect()
-            self._ws.subscribe(symbols, data_type="SymbolUpdate")
+            # Phase 2: route WS creation through the adapter boundary.
+            # Callbacks are runner-owned closures; they are injected here so the adapter
+            # can pass them to create_ws_socket without owning them.
+            self._market_data_adapter.set_callbacks(_on_ws_message, _on_ws_error)
+            result = self._market_data_adapter.subscribe(symbols)
+            if result.errors:
+                raise RuntimeError(f"subscribe failed: {result.errors}")
+            self._ws = self._market_data_adapter.ws_handle
+            self._ws_last_connect_at = datetime.now(MARKET_TZ)
+            self._ws_subscribed_count = len(symbols)
+            self._ws_subscribed_symbols = list(symbols)
             logger.info(f"WS_STARTED | symbols={len(symbols)}")
+            # Phase B3 — market-data readiness transition. Log only on False→True
+            # to avoid spam if _start_ws is re-entered (no-op when already armed).
+            if not self._market_data_armed:
+                self._market_data_armed = True
+                logger.info(
+                    f"READINESS_MARKET_DATA_ARMED | index={self.config.index.value} | "
+                    f"subscribed={len(symbols)} | strategy_warmup_ready={not self.state.is_warming_up}"
+                )
+            self._log_startup_timing("WS_SUBSCRIBE_DONE", subscribed=len(symbols))
         except Exception as e:
             logger.error(f"WS_START_ERROR | {e}", exc_info=True)
             self._ws = None
+            self._log_startup_timing("WS_SUBSCRIBE_FAIL", error=type(e).__name__)
 
     def _stop_ws(self) -> None:
         """Close the active WebSocket connection, if any."""
-        from app.models.fyers_model import close_ws_socket
         if self._ws is not None:
-            close_ws_socket()
+            self._ws_last_disconnect_at = datetime.now(MARKET_TZ)
+            # Phase 2: route WS close through adapter boundary.
+            self._market_data_adapter.unsubscribe([])
             self._ws = None
             logger.info("WS_STOPPED")
+            # Phase B3 — market-data readiness transition. Log only on True→False.
+            if self._market_data_armed:
+                self._market_data_armed = False
+                logger.info(
+                    f"READINESS_MARKET_DATA_DISARMED | index={self.config.index.value}"
+                )
+
+    def tick_feed_status(self, now: datetime | None = None,
+                         stale_threshold_sec: int = TICK_STALE_WARN_SEC) -> dict:
+        """Backend-owned tick-feed health truth (read-only). Used by both the health
+        endpoint and the reconnect watchdog so they cannot diverge.
+
+        usable = WS connected AND subscribed symbols exist AND NOT all/majority stale
+                 AND no unresolved WS error. Connected-socket alone never implies usable.
+        """
+        now = now or datetime.now(MARKET_TZ)
+        subs = list(self._ws_subscribed_symbols)
+        sub_count = len(subs)
+
+        ws_connected = False
+        if self._ws is not None:
+            try:
+                ws_connected = bool(self._ws.is_connected())
+            except Exception:
+                ws_connected = True  # handle exists; SDK probe failed — assume connected
+
+        stale: list[str] = []
+        worst_age: float | None = None
+        never_ticked = 0
+        for s in subs:
+            recv = self._tick_received_at_cache.get(s)
+            if recv is None:
+                never_ticked += 1
+                stale.append(s)
+                continue
+            r = recv if recv.tzinfo else recv.replace(tzinfo=MARKET_TZ)
+            age = (now - r).total_seconds()
+            if worst_age is None or age > worst_age:
+                worst_age = age
+            if age > stale_threshold_sec:
+                stale.append(s)
+
+        stale_count = len(stale)
+        all_stale = sub_count > 0 and stale_count == sub_count
+        majority_stale = sub_count > 0 and (stale_count * 2 >= sub_count)
+        has_error = self._ws_last_error is not None
+
+        usable = (
+            ws_connected
+            and sub_count > 0
+            and not majority_stale
+            and not has_error
+        )
+        return {
+            "ws_connected": ws_connected,
+            "subscribed_count": sub_count,
+            "stale_symbols": stale,
+            "stale_count": stale_count,
+            "never_ticked_count": never_ticked,
+            "all_stale": all_stale,
+            "majority_stale": majority_stale,
+            "worst_tick_age_sec": (round(worst_age, 1) if worst_age is not None else None),
+            "has_error": has_error,
+            "usable": usable,
+        }
+
+    def _tick_feed_watchdog(self, now: datetime) -> None:
+        """Reconnect + resubscribe when the live tick feed goes stale during market hours.
+
+        Health-only: it does NOT alter candle construction, indicators, signals, entries,
+        exits, or P&L — it only restores a dead tick feed by closing and recreating the WS
+        (which resubscribes the current expected symbols via _start_ws). Conservatively
+        guarded against spam (cooldown, already-reconnecting, market-open, subscriptions).
+        """
+        # Guards: do not reconnect when not appropriate.
+        if self._ws_reconnecting:
+            return
+        # Phase B3 — gate on MARKET-DATA armed (WS subscribed). Strategy warmup state
+        # is irrelevant here: if WS is supposed to be up but ticks went stale, we want
+        # to reconnect regardless of whether indicators are seeded.
+        if not self._market_data_armed:
+            return
+        if not self._is_market_hours(now):
+            return
+        if not self._ws_subscribed_symbols:
+            return
+
+        status = self.tick_feed_status(now)
+        worst = status["worst_tick_age_sec"]
+
+        # Trigger: ALL subscribed symbols stale beyond the reconnect threshold.
+        # Two cases: (a) symbols ticked then went silent (worst age > threshold);
+        # (b) no symbol ever ticked but we have been connected long enough.
+        trigger = False
+        if status["all_stale"]:
+            if worst is not None and worst > WS_RECONNECT_STALE_SEC:
+                trigger = True
+            elif worst is None and self._ws_last_connect_at is not None:
+                since_connect = (now - self._ws_last_connect_at).total_seconds()
+                trigger = since_connect > WS_RECONNECT_STALE_SEC
+        if not trigger:
+            return
+
+        # Cooldown: do not retry more often than WS_RECONNECT_COOLDOWN_SEC.
+        last_attempt = self._ws_last_reconnect_attempt_at
+        if last_attempt is not None and (now - last_attempt).total_seconds() < WS_RECONNECT_COOLDOWN_SEC:
+            return
+
+        self._ws_reconnecting = True
+        self._ws_last_reconnect_attempt_at = now
+        reason = (
+            f"all_stale stale={status['stale_count']}/{status['subscribed_count']} "
+            f"worst_tick_age_sec={worst}"
+        )
+        logger.warning(
+            f"WS_RECONNECT_STALE_TICKS | subscribed={status['subscribed_count']} "
+            f"| stale={status['stale_count']} | worst_tick_age_sec={worst} "
+            f"| last_error={self._ws_last_error}"
+        )
+        try:
+            self._stop_ws()
+            self._start_ws()   # rebuilds the socket and resubscribes current expected symbols
+            self._ws_reconnect_count += 1
+            self._ws_last_reconnect_at = datetime.now(MARKET_TZ)
+            self._ws_last_reconnect_reason = reason
+            self._ws_last_error = None  # cleared on reconnect; fresh ticks confirm recovery
+            logger.info(
+                f"WS_RECONNECT_DONE | count={self._ws_reconnect_count} "
+                f"| resubscribed={self._ws_subscribed_count}"
+            )
+        except Exception as e:  # noqa: BLE001 — watchdog must never crash the tick loop
+            logger.error(f"WS_RECONNECT_ERROR | {e}", exc_info=True)
+        finally:
+            self._ws_reconnecting = False
 
     def _safe_enqueue(self, msg: dict) -> None:
         """
@@ -1106,6 +1470,13 @@ class StrategyRunner:
                     self._ltp_cache[tick["symbol"]] = tick["ltp"]
                     self._ltt_cache[tick["symbol"]] = tick.get("ltt", 0)
                     self._vol_cache[tick["symbol"]] = tick.get("vol", 0)
+                    _now_tick = datetime.now(MARKET_TZ)
+                    self._tick_last_received_at = _now_tick
+                    self._tick_received_at_cache[tick["symbol"]] = _now_tick
+                    # Fresh tick proves the feed is alive again — clear any stale WS error
+                    # so health usability/warnings reflect the recovered state.
+                    if self._ws_last_error is not None:
+                        self._ws_last_error = None
                     got_tick = True
                 except asyncio.TimeoutError:
                     pass  # no tick in 1s — existing cache used for clock-driven checks
@@ -1119,6 +1490,9 @@ class StrategyRunner:
                             self._ltp_cache[msg["symbol"]] = msg["ltp"]
                             self._ltt_cache[msg["symbol"]] = msg.get("ltt", 0)
                             self._vol_cache[msg["symbol"]] = msg.get("vol", 0)
+                            # Health-only: keep per-symbol received-time fresh on the coalesce
+                            # drain too, else coalesced symbols look stale despite fresh ticks.
+                            self._tick_received_at_cache[msg["symbol"]] = datetime.now(MARKET_TZ)
                             coalesced += 1
                         except asyncio.QueueEmpty:
                             break
@@ -1133,6 +1507,10 @@ class StrategyRunner:
                 now = datetime.now(MARKET_TZ)
                 if self._is_market_hours(now):
                     await self._tick_update(self._ltp_cache)
+                # Stale-tick reconnect/resubscribe watchdog (health-only; never touches
+                # candle/signal/exit logic). Runs every loop iteration; internally guarded
+                # by market-hours, subscription, cooldown and already-reconnecting checks.
+                self._tick_feed_watchdog(now)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1155,7 +1533,13 @@ class StrategyRunner:
         from app.strategy.data_engine import build_fyers_symbol
         from app.models.market_model import is_trading_session
 
-        if not self.state.is_ready_for_market:
+        # Phase B3 — tick path gates on MARKET-DATA readiness (WS subscribed), NOT
+        # strategy warmup. This lets the 09:15 OPEN provisional anchor + Ignore Logic
+        # timed entries fire as soon as ticks flow, even while indicator backfill is
+        # still completing (typical after a pre-market hot reload at 09:07–09:08).
+        # Normal signal entries remain gated by `signal_ready` in _process_bar (which
+        # requires seeded indicators), so they cannot fire pre-warmup.
+        if not self._market_data_armed:
             return
 
         # --- 1. Build strike-to-symbol map (no I/O) ---
@@ -1182,6 +1566,26 @@ class StrategyRunner:
             return
 
         now = datetime.now(MARKET_TZ)
+
+        # ── IST date-roll guard (root cause of stale provisional anchor) ───────────
+        # For an engine running continuously across midnight, `day_reset()` previously
+        # fired ONLY when `_process_bar` saw a date change (~09:18 IST, first bar of the
+        # new day). That left yesterday's `ce_session_tick_valid=True`, `ce_first_session_*`,
+        # and `strike.day_open` lingering in memory between 09:15 and ~09:18 — which both
+        # (a) made `strike.day_open is None` False, blocking the provisional branch entirely,
+        # and (b) prevented the per-leg gate from capturing today's first valid tick into
+        # `ce_first_session_ltt`, so the offset check used yesterday's epoch.
+        # Pull the date-roll forward to whichever loop (tick or candle) runs first.
+        today_str = now.strftime("%Y-%m-%d")
+        if self.state.daily.date and self.state.daily.date != today_str:
+            logger.info(
+                f"TICK_DATE_ROLL | {self.state.daily.date} -> {today_str} "
+                f"| triggering day_reset from tick path so provisional 09:15 anchor "
+                f"can capture today's first valid CE+PE ticks"
+            )
+            self.day_reset()
+            self.state.daily.date = today_str
+
         session_active = is_in_session(now)
         short_start_ok = can_short_start(now, self.config.short.start_time)
         long_start_ok = can_long_start(now, self.config.long.start_time)
@@ -1230,6 +1634,11 @@ class StrategyRunner:
                         f"CE_SESSION_TICK_VALID | strike={label.value} "
                         f"| ltp={ce_ltp:.2f} | ltt={ce_ltt} | vol={ce_vol}"
                     )
+                    if not strike.pe_session_tick_valid:
+                        logger.info(
+                            f"ANCHOR_PENDING [LIVE_TICK_WAITING_BOTH_LEGS] [{label.value}]: "
+                            f"ce_seen=True pe_seen=False"
+                        )
                 strike.ce_session_tick_valid = True
             if pe_ltt > 0 and pe_ltt >= session_open_ts and pe_vol > 0:
                 if not strike.pe_session_tick_valid:
@@ -1242,7 +1651,128 @@ class StrategyRunner:
                         f"PE_SESSION_TICK_VALID | strike={label.value} "
                         f"| ltp={pe_ltp:.2f} | ltt={pe_ltt} | vol={pe_vol}"
                     )
+                    if not strike.ce_session_tick_valid:
+                        logger.info(
+                            f"ANCHOR_PENDING [LIVE_TICK_WAITING_BOTH_LEGS] [{label.value}]: "
+                            f"ce_seen=False pe_seen=True"
+                        )
                 strike.pe_session_tick_valid = True
+
+            # ── LIVE_TICK_0915_PROVISIONAL: seed day_open from first valid session ticks ──
+            # PROVISIONAL only — finalized 09:15 candle always confirms or corrects this later.
+            # Tight window: both first valid CE+PE session ticks must be within 0..5s of 09:15:00 IST.
+            #
+            # Safety guards (mostly upstream by the per-leg session-tick validity gate above):
+            #   - both CE and PE LTP > 0 and math.isfinite (line ~1477/1494)
+            #   - both CE and PE ltt > 0 and ltt >= session_open_ts (line ~1475/1492 — blocks
+            #     premarket/yesterday epochs; today's 09:15 IST epoch is strictly > yesterday's)
+            #   - both CE and PE vol_traded_today > 0 (line ~1475/1492 — blocks broker snapshot)
+            #   - strike.day_open is None — once a finalized anchor sets day_open, this branch
+            #     cannot fire, so finalized authority is preserved.
+            _TICK_TOL_S = 5
+            if strike.day_open is None:
+                _ce_tick_ready = strike.ce_first_session_ltp is not None and strike.ce_first_session_ltp > 0
+                _pe_tick_ready = strike.pe_first_session_ltp is not None and strike.pe_first_session_ltp > 0
+                _ce_off = (strike.ce_first_session_ltt - session_open_ts) if strike.ce_first_session_ltt > 0 else -1
+                _pe_off = (strike.pe_first_session_ltt - session_open_ts) if strike.pe_first_session_ltt > 0 else -1
+                _ce_offset_pass = 0 <= _ce_off <= _TICK_TOL_S
+                _pe_offset_pass = 0 <= _pe_off <= _TICK_TOL_S
+
+                # Today's IST trading date — used by the diagnostic to surface yesterday-tick
+                # rejections explicitly. The epoch comparison above is already correct
+                # (today's session_open_ts > yesterday's epoch), this is reporting only.
+                _today_ist_date = now.date()
+                def _ltt_date_today(ltt_epoch: int) -> bool:
+                    try:
+                        return ltt_epoch > 0 and datetime.fromtimestamp(ltt_epoch, MARKET_TZ).date() == _today_ist_date
+                    except (OSError, OverflowError, ValueError):
+                        return False
+                _ce_ltt_date_today = _ltt_date_today(strike.ce_first_session_ltt)
+                _pe_ltt_date_today = _ltt_date_today(strike.pe_first_session_ltt)
+
+                _accepted = _ce_tick_ready and _pe_tick_ready and _ce_offset_pass and _pe_offset_pass
+                if _accepted:
+                    strike.ce_day_open = strike.ce_first_session_ltp
+                    strike.pe_day_open = strike.pe_first_session_ltp
+                    strike.day_open = strike.ce_day_open + strike.pe_day_open
+                    strike.day_open_source = "LIVE_TICK_0915_PROVISIONAL"
+                    strike.day_open_confirmed = False
+                    strike.day_open_mismatch = False
+                    strike.day_open_timestamp = max(
+                        strike.ce_first_session_seen_at or "",
+                        strike.pe_first_session_seen_at or "",
+                    ) or now.isoformat()
+                    logger.info(
+                        f"ANCHOR_ACQUIRED [LIVE_TICK_0915_PROVISIONAL] [{label.value}]: "
+                        f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
+                        f"day_open={strike.day_open:.2f} "
+                        f"ce_ltt={strike.ce_first_session_ltt} pe_ltt={strike.pe_first_session_ltt} "
+                        f"ce_off={_ce_off}s pe_off={_pe_off}s tol={_TICK_TOL_S}s "
+                        f"— finalized 09:15 candle will confirm/correct"
+                    )
+
+                # ── One-shot decision diagnostic (Part B) ────────────────────────
+                # Emits exactly once per strike per session, when there is enough evidence
+                # to attribute accept/reject (both ticks ready, OR we are at least
+                # _TICK_TOL_S past session open so missing-tick reasons are stable).
+                if label not in self._prov_anchor_logged:
+                    _sec_since_open = (now.timestamp() - session_open_ts)
+                    _have_decision = (_ce_tick_ready and _pe_tick_ready) or _sec_since_open >= _TICK_TOL_S
+                    if _have_decision:
+                        if not _ce_tick_ready and not strike.ce_session_tick_valid:
+                            _reject = "CE_TICK_MISSING"
+                        elif not _pe_tick_ready and not strike.pe_session_tick_valid:
+                            _reject = "PE_TICK_MISSING"
+                        elif not _ce_tick_ready:
+                            _reject = "CE_LTP_INVALID"
+                        elif not _pe_tick_ready:
+                            _reject = "PE_LTP_INVALID"
+                        elif strike.ce_first_session_ltt <= 0:
+                            _reject = "CE_LTT_MISSING"
+                        elif strike.pe_first_session_ltt <= 0:
+                            _reject = "PE_LTT_MISSING"
+                        elif not _ce_ltt_date_today:
+                            _reject = "CE_LTT_DATE_NOT_TODAY"
+                        elif not _pe_ltt_date_today:
+                            _reject = "PE_LTT_DATE_NOT_TODAY"
+                        elif strike.ce_first_session_ltt < session_open_ts:
+                            _reject = "CE_LTT_BEFORE_SESSION_OPEN"
+                        elif strike.pe_first_session_ltt < session_open_ts:
+                            _reject = "PE_LTT_BEFORE_SESSION_OPEN"
+                        elif strike.ce_first_session_vol <= 0:
+                            _reject = "CE_VOLUME_ZERO"
+                        elif strike.pe_first_session_vol <= 0:
+                            _reject = "PE_VOLUME_ZERO"
+                        elif not _ce_offset_pass:
+                            _reject = "CE_OFFSET_OUTSIDE_5S"
+                        elif not _pe_offset_pass:
+                            _reject = "PE_OFFSET_OUTSIDE_5S"
+                        else:
+                            _reject = "UNKNOWN"
+                        _ce_recv = self._tick_received_at_cache.get(ce_sym)
+                        _pe_recv = self._tick_received_at_cache.get(pe_sym)
+                        logger.info(
+                            "ANCHOR_PROVISIONAL_DECISION | "
+                            f"label={label.value} strike={strike.strike_price} "
+                            f"ce_sym={ce_sym} pe_sym={pe_sym} "
+                            f"trading_date={_today_ist_date.isoformat()} "
+                            f"session_open_ts={int(session_open_ts)} sec_since_open={_sec_since_open:.1f} "
+                            f"day_open_is_none={strike.day_open is None} "
+                            f"ce_ltp={ce_ltp} pe_ltp={pe_ltp} "
+                            f"ce_first_ltp={strike.ce_first_session_ltp} pe_first_ltp={strike.pe_first_session_ltp} "
+                            f"ce_ltt={strike.ce_first_session_ltt} pe_ltt={strike.pe_first_session_ltt} "
+                            f"ce_recv_at={_ce_recv.isoformat() if _ce_recv else None} "
+                            f"pe_recv_at={_pe_recv.isoformat() if _pe_recv else None} "
+                            f"ce_vol={strike.ce_first_session_vol} pe_vol={strike.pe_first_session_vol} "
+                            f"ce_tick_ready={_ce_tick_ready} pe_tick_ready={_pe_tick_ready} "
+                            f"ce_ltt_date_today={_ce_ltt_date_today} pe_ltt_date_today={_pe_ltt_date_today} "
+                            f"ce_after_open={strike.ce_first_session_ltt >= session_open_ts if strike.ce_first_session_ltt > 0 else False} "
+                            f"pe_after_open={strike.pe_first_session_ltt >= session_open_ts if strike.pe_first_session_ltt > 0 else False} "
+                            f"ce_off={_ce_off}s pe_off={_pe_off}s offset_window_passed={_ce_offset_pass and _pe_offset_pass} "
+                            f"decision={'ACCEPTED' if _accepted else 'REJECTED'} "
+                            f"reject_reason={'NONE' if _accepted else _reject}"
+                        )
+                        self._prov_anchor_logged.add(label)
 
             # Update LTP (tick authority)
             strike.ce_close = ce_ltp
@@ -1431,26 +1961,43 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if reason_short == "short_entry_ignore_logic":
-                    strike.forced_entry_used = True
-                    dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
-                    logger.info(
-                        f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                    )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
-                    continue
+                    if not _is_within_timed_entry_window(now, self.config.short.start_time):
+                        # Window expired: mark used so this fires once only, not every tick.
+                        strike.forced_entry_used = True
+                        logger.info(
+                            f"TIMED_ENTRY_SKIPPED [SHORT] | strike={label.value} "
+                            f"| reason=start_window_expired "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.short.start_time} "
+                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
+                        )
+                    else:
+                        logger.info(
+                            f"TIMED_ENTRY_ALLOWED [SHORT] | strike={label.value} "
+                            f"| reason=ignore_logic_start_time "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.short.start_time}"
+                        )
+                        strike.forced_entry_used = True
+                        dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
+                        forced_open_price = (
+                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
+                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
+                            else None
+                        )
+                        logger.info(
+                            f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
+                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
+                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
+                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
+                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
+                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
+                            f"forced_open_entry_price={forced_open_price} | "
+                            f"latest_cache_entry_price={tick_price:.2f} | "
+                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        )
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                        continue
 
                 # Long forced entry: reuses frozen can_enter_long()
                 allowed_long, reason_long = can_enter_long(
@@ -1479,25 +2026,41 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if reason_long == "long_entry_ignore_logic":
-                    strike.forced_entry_used = True
-                    dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
-                    forced_open_price = (
-                        strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                        if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                        else None
-                    )
-                    logger.info(
-                        f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
-                        f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                        f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                        f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                        f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                        f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                        f"forced_open_entry_price={forced_open_price} | "
-                        f"latest_cache_entry_price={tick_price:.2f} | "
-                        f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                    )
-                    await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                    if not _is_within_timed_entry_window(now, self.config.long.start_time):
+                        strike.forced_entry_used = True
+                        logger.info(
+                            f"TIMED_ENTRY_SKIPPED [LONG] | strike={label.value} "
+                            f"| reason=start_window_expired "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.long.start_time} "
+                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
+                        )
+                    else:
+                        logger.info(
+                            f"TIMED_ENTRY_ALLOWED [LONG] | strike={label.value} "
+                            f"| reason=ignore_logic_start_time "
+                            f"| now={now.strftime('%H:%M:%S')} "
+                            f"| start={self.config.long.start_time}"
+                        )
+                        strike.forced_entry_used = True
+                        dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
+                        forced_open_price = (
+                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
+                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
+                            else None
+                        )
+                        logger.info(
+                            f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
+                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
+                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
+                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
+                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
+                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
+                            f"forced_open_entry_price={forced_open_price} | "
+                            f"latest_cache_entry_price={tick_price:.2f} | "
+                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
+                        )
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
 
         # Persist tick-updated floating P&L for all active trades to DB
         date_str = now.strftime("%Y-%m-%d")
@@ -1564,10 +2127,59 @@ class StrategyRunner:
             # Store the full candle buffer
             self._strike_buffers[label] = buf.copy()
 
-            # Set day opens
-            strike.day_open = candle_set.str_day_open
-            strike.ce_day_open = candle_set.ce_day_open
-            strike.pe_day_open = candle_set.pe_day_open
+            # Seed day_open only from today's exact 09:15 candle.
+            # The 3-day buffer starts 3 days ago — straddle[0] is NOT today's open.
+            _today_anchor = next(
+                (c for c in buf if today_str in c.get("date", "") and "09:15:00" in c.get("date", "")),
+                None,
+            )
+            if _today_anchor:
+                _bf_open = _today_anchor["open"]
+                _bf_ce   = _today_anchor.get("ce_open", _bf_open)
+                _bf_pe   = _today_anchor.get("pe_open", _bf_open)
+                if strike.day_open_confirmed:
+                    pass  # already confirmed by REST — backfill cannot overwrite
+                else:
+                    _prov_open = strike.day_open
+                    _prov_source = strike.day_open_source
+                    strike.day_open = _bf_open
+                    strike.ce_day_open = _bf_ce
+                    strike.pe_day_open = _bf_pe
+                    strike.day_open_confirmed = True
+                    strike.day_open_timestamp = f"{today_str}T09:15:00"
+                    if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                        _diff = abs(_bf_open - _prov_open)
+                        if _diff > 10.0:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = True
+                            logger.warning(
+                                f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                f"tick_open={_prov_open:.2f} rest_open={_bf_open:.2f} "
+                                f"diff={_diff:.2f} tolerance=10.0 site=backfill — REST wins"
+                            )
+                        else:
+                            strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                f"tick={_prov_open:.2f} rest={_bf_open:.2f} diff={_diff:.2f} "
+                                f"site=backfill — REST canonical"
+                            )
+                    else:
+                        strike.day_open_source = "REST_CANDLE_0915"
+                        strike.day_open_mismatch = False
+                        logger.info(
+                            f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                            f"ce={_bf_ce:.2f} pe={_bf_pe:.2f} day_open={_bf_open:.2f} (backfill)"
+                        )
+            else:
+                strike.day_open = None
+                strike.ce_day_open = None
+                strike.pe_day_open = None
+                logger.warning(
+                    f"BACKFILL_ANCHOR_MISSING [{label.value}]: "
+                    f"today's 09:15 candle not in buffer — Tier1/Tier2/early anchor will recover"
+                )
             strike.strike_price = candle_set.strike_price
 
             # Populate candle buffer
@@ -1615,15 +2227,10 @@ class StrategyRunner:
                 )
             # ── END FORENSIC ─────────────────────────────────────────────────────────
 
-            # Restore latest baselines (Already correctly populated by fetch_all_strikes)
-            strike.day_open = candle_set.str_day_open
-            strike.ce_day_open = candle_set.ce_day_open
-            strike.pe_day_open = candle_set.pe_day_open
-
             logger.info(
                 f"Backfill [{label.value}]: {len(buf)} candles bootstrapped. "
                 f"indicators={strike.indicators.has_values()} "
-                f"dayOpen={strike.day_open:.2f}"
+                f"dayOpen={'PENDING' if strike.day_open is None else f'{strike.day_open:.2f}'}"
             )
 
         # Now replay the full bar sequence for trade decisions
@@ -1808,6 +2415,17 @@ class StrategyRunner:
                         )
                         if _bf_allowed:
                             if _bf_reason == "short_entry_ignore_logic":
+                                if self.config.trading_mode != "replay":
+                                    # Safety gate: backfill today-bars must not fire forced entry.
+                                    # Tick loop is the sole authority for ignore_logic entry at 09:15.
+                                    # On a valid market day the tick loop fires with ce/pe_session_tick_valid.
+                                    # On a market holiday the tick loop blocks (session_tick_valid stays False).
+                                    logger.warning(
+                                        f"FORCED_ENTRY_BLOCKED_PRIOR_DAY_TICK [SHORT] | strike={label.value} "
+                                        f"| bar_time={bar_time.isoformat()} "
+                                        f"| reason=backfill_today_bar_deferred_to_tick_loop"
+                                    )
+                                    continue
                                 strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
 
@@ -1850,6 +2468,13 @@ class StrategyRunner:
                         )
                         if _bf_long_allowed:
                             if _bf_long_reason == "long_entry_ignore_logic":
+                                if self.config.trading_mode != "replay":
+                                    logger.warning(
+                                        f"FORCED_ENTRY_BLOCKED_PRIOR_DAY_TICK [LONG] | strike={label.value} "
+                                        f"| bar_time={bar_time.isoformat()} "
+                                        f"| reason=backfill_today_bar_deferred_to_tick_loop"
+                                    )
+                                    continue
                                 strike.forced_entry_used = True
                             await self._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
         
@@ -1899,7 +2524,10 @@ class StrategyRunner:
         
         start_fetch = time.perf_counter()
         target_iso = target_candle_time.isoformat()
-        
+        # Define `now` for the open-anchor evidence timestamps (Tier 1 / Tier 2
+        # day_open_timestamp = now.isoformat()). Same time source used elsewhere.
+        now = datetime.now(MARKET_TZ)
+
         for label in STRIKE_ORDER:
             # If in replay mode, ONLY process strikes provided in the dataset
             if replay_data and label not in replay_data:
@@ -1960,21 +2588,48 @@ class StrategyRunner:
                     # Scans the full Fyers response for a 09:15 candle — it appears once Fyers
                     # finalises the bar, typically within the next candle fetch (09:21:03+).
                     # No-op once day_open is set; no-op on replay path (else block only).
-                    if strike.day_open is None:
+                    if not strike.day_open_confirmed:
                         _t2_anchor = next(
                             (c for c in strike_data.straddle_candles if "09:15:00" in c.get("date", "")),
                             None,
                         )
                         if _t2_anchor:
-                            strike.day_open = _t2_anchor["open"]
-                            strike.ce_day_open = _t2_anchor.get("ce_open", _t2_anchor["open"])
-                            strike.pe_day_open = _t2_anchor.get("pe_open", _t2_anchor["open"])
-                            logger.info(
-                                f"ANCHOR_ACQUIRED [TIER 2 RECOVERY] [{label.value}]: "
-                                f"day_open={strike.day_open:.2f} "
-                                f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
-                                f"locked from 09:15 candle in {target_iso} response"
-                            )
+                            _t2_open = _t2_anchor["open"]
+                            _t2_ce   = _t2_anchor.get("ce_open", _t2_open)
+                            _t2_pe   = _t2_anchor.get("pe_open", _t2_open)
+                            _prov_open = strike.day_open
+                            _prov_source = strike.day_open_source
+                            strike.day_open = _t2_open
+                            strike.ce_day_open = _t2_ce
+                            strike.pe_day_open = _t2_pe
+                            strike.day_open_confirmed = True
+                            strike.day_open_timestamp = now.isoformat()
+                            if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                                _diff = abs(_t2_open - _prov_open)
+                                if _diff > 10.0:
+                                    strike.day_open_source = "REST_CANDLE_0915"
+                                    strike.day_open_mismatch = True
+                                    logger.warning(
+                                        f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                        f"tick_open={_prov_open:.2f} rest_open={_t2_open:.2f} "
+                                        f"diff={_diff:.2f} tolerance=10.0 site=Tier2 — REST wins"
+                                    )
+                                else:
+                                    strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                                    strike.day_open_mismatch = False
+                                    logger.info(
+                                        f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                        f"tick={_prov_open:.2f} rest={_t2_open:.2f} diff={_diff:.2f} "
+                                        f"site=Tier2 — REST canonical"
+                                    )
+                            else:
+                                strike.day_open_source = "REST_CANDLE_0915"
+                                strike.day_open_mismatch = False
+                                logger.info(
+                                    f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                                    f"ce={_t2_ce:.2f} pe={_t2_pe:.2f} day_open={_t2_open:.2f} "
+                                    f"(Tier 2 recovery from {target_iso})"
+                                )
 
                 # --- CANDLE FINALIZATION POLICY (Drift Detection) ---
                 key = (label, target_iso)
@@ -2015,11 +2670,44 @@ class StrategyRunner:
                 # --- SESSION ANCHOR AUTHORITY (Tiered Fallback) ---
                 is_0915 = "09:15:00" in target_iso
                 if is_0915:
-                    # Tier 1: Exact exchange anchor
-                    strike.day_open = new_candle["open"]
-                    strike.ce_day_open = new_candle["ce_open"]
-                    strike.pe_day_open = new_candle["pe_open"]
-                    logger.info(f"ANCHOR_ACQUIRED [TIER 1] [{label.value}]: 09:15 open captured.")
+                    _t1_open = new_candle["open"]
+                    _t1_ce   = new_candle["ce_open"]
+                    _t1_pe   = new_candle["pe_open"]
+                    if strike.day_open_confirmed:
+                        pass  # already confirmed by REST — Tier 1 cannot overwrite
+                    else:
+                        _prov_open = strike.day_open
+                        _prov_source = strike.day_open_source
+                        strike.day_open = _t1_open
+                        strike.ce_day_open = _t1_ce
+                        strike.pe_day_open = _t1_pe
+                        strike.day_open_confirmed = True
+                        strike.day_open_timestamp = now.isoformat()
+                        if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                            _diff = abs(_t1_open - _prov_open)
+                            if _diff > 10.0:
+                                strike.day_open_source = "REST_CANDLE_0915"
+                                strike.day_open_mismatch = True
+                                logger.warning(
+                                    f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                    f"tick_open={_prov_open:.2f} rest_open={_t1_open:.2f} "
+                                    f"diff={_diff:.2f} tolerance=10.0 site=Tier1 — REST wins"
+                                )
+                            else:
+                                strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                                strike.day_open_mismatch = False
+                                logger.info(
+                                    f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                    f"tick={_prov_open:.2f} rest={_t1_open:.2f} diff={_diff:.2f} "
+                                    f"site=Tier1 — REST canonical"
+                                )
+                        else:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                                f"ce={_t1_ce:.2f} pe={_t1_pe:.2f} day_open={_t1_open:.2f} (Tier 1)"
+                            )
                 elif strike.day_open is None:
                     # If still None, we are in FAIL CLOSED state until rehydration or 09:15
                     if "09:15:00" not in target_iso and target_candle_time.hour >= 9 and target_candle_time.minute >= 16:
@@ -2066,7 +2754,58 @@ class StrategyRunner:
                         logger.critical(f"OHLC_DRIFT_DETECTED [{label.value}] @ {target_iso}: Prev={old_c['close']} New={new_candle['close']}")
                 
                 self._finalized_ohlc[finalized_key] = new_candle
-                
+
+                # --- 09:15 ANCHOR RECONCILIATION (FINALIZED CANDLE authoritative) ---
+                # The first REST read of the 09:15 bar can carry a provisional/forming open
+                # that Fyers later revises. day_open_confirmed=True previously froze that early
+                # value, and both Tier 1/Tier 2 anchor paths are guarded by that flag, so a
+                # later-finalized 09:15 candle never corrected day_open (observed 2026-05-29:
+                # 23700 day_open=354.75 vs finalized 360.60; 23800 300.45 vs 327.65, both
+                # wrongly flagged mismatch=false). Reconcile day_open against the FINALIZED
+                # 09:15 straddle candle every bar. Idempotent: once corrected the diff is 0,
+                # so it is a silent no-op (no duplicate loop, no repeated log). Realtime only.
+                if not (replay_data and label in replay_data):
+                    _fin_0915 = next(
+                        (
+                            _c for (_lk, _ik), _c in self._finalized_ohlc.items()
+                            if _lk == label and "09:15:00" in _ik and _ik[:10] == target_iso[:10]
+                        ),
+                        None,
+                    )
+                    if _fin_0915 is not None and strike.day_open is not None:
+                        _fin_open = _fin_0915["open"]
+                        if abs(strike.day_open - _fin_open) > 0.01:
+                            _prev_open = strike.day_open
+                            _prev_source = strike.day_open_source
+                            strike.day_open = _fin_open
+                            strike.ce_day_open = _fin_0915.get("ce_open", strike.ce_day_open)
+                            strike.pe_day_open = _fin_0915.get("pe_open", strike.pe_day_open)
+                            strike.day_open_source = "FINALIZED_CANDLE_0915"
+                            strike.day_open_confirmed = True
+                            strike.day_open_mismatch = True
+                            strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
+                            logger.warning(
+                                f"ANCHOR_CORRECTED [FINALIZED_CANDLE_0915] [{label.value}]: "
+                                f"prev_day_open={_prev_open:.2f} (source={_prev_source}) "
+                                f"corrected={_fin_open:.2f} diff={_prev_open - _fin_open:.2f} "
+                                f"— finalized 09:15 candle authoritative"
+                            )
+                        elif strike.day_open_source != "FINALIZED_CANDLE_0915":
+                            # Exact match (diff <= tolerance): runtime day_open ALREADY equals the
+                            # finalized 09:15 candle open. Numeric value is correct — normalize the
+                            # evidence metadata only (observability). Idempotent via the source
+                            # guard: fires once per strike/day, then skipped on later bars.
+                            # Does NOT touch day_open / ce_day_open / pe_day_open / ltp / change.
+                            strike.day_open_source = "FINALIZED_CANDLE_0915"
+                            strike.day_open_confirmed = True
+                            strike.day_open_mismatch = False
+                            strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
+                            logger.info(
+                                f"ANCHOR_FINALIZED_METADATA [{label.value}]: "
+                                f"day_open={strike.day_open:.2f} already equals finalized 09:15 "
+                                f"candle open — source normalized to FINALIZED_CANDLE_0915"
+                            )
+
                 if invalidation_trigger:
                     logger.warning(f"RECURSIVE_STATE_INVALIDATED [{label.value}]: {invalidation_trigger}. Resetting state.")
                     strike.indicators = IndicatorSnapshot() # Reset triggers safe mode
@@ -2197,34 +2936,31 @@ class StrategyRunner:
         mode_str = self._calc_mode_str(strike.indicators)
         t_type = self._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
 
-        # Persistence
-        from app.strategy.trade_state import record_trade_entry
-        
-        # Map trigger to SignalType
-        stype = SignalType.TREND
-        if signal.trig == "VWAP.REV":
-            stype = SignalType.VWAP_REV
-        elif signal.buy:
-            stype = SignalType.MOMENTUM # Buy signals currently don't have separate types in proc_signal
-
-        trade = create_trade(
-            index=self.config.index,
-            strike_label=label.value,
-            strike_price=self._get_strike_config(label).price,
-            option_type=OptionType.STR,
+        # ── Phase 4A — PAPER strategy entry persistence behind the adapter boundary ──
+        # The runner has DECIDED the entry above (signal, gates, strike-state set,
+        # effective_price). The adapter only OWNS HOW the PAPER trade is created and
+        # persisted (create_trade + entry_snapshot_json + record_trade_entry +
+        # current_trade_id + log). Behavior is byte-identical to the previous inline
+        # block — same trade_id format, same DB row shape, same API/UI contract.
+        adapter_result = await self.paper_execution_adapter.open_strategy_trade(
+            label=label,
             direction=TradeDirection.LONG if is_long else TradeDirection.SHORT,
-            signal_type=stype,
-            entry_price=effective_price,
-            entry_time=current_time,
-            lots=self.config.long.lots if is_long else self.config.short.lots,
-            lot_size=self._index_config.lot_size,
-            prev_regime=regime_str,
-            execution_score=getattr(strike, "current_execution_score", 100.0),
-            session_id=getattr(self, "session_id", None)
+            signal=signal,
+            source=source,
+            current_time=current_time,
+            effective_price=effective_price,
+            bar=bar,
+            regime_str=regime_str,
+            mode_str=mode_str,
+            t_type=t_type,
         )
-        
-        if trade is None:
-            # Guard B fired. Reset strike state to allow future attempts if session becomes valid.
+        if not adapter_result.accepted:
+            # Same Guard-B rollback semantics as before. Reset strike state to allow
+            # future attempts if the session becomes valid (or the adapter recovers).
+            logger.warning(
+                f"ENTRY_REJECTED_BY_ADAPTER | strike={label.value} | "
+                f"code={adapter_result.error_code} | reason={adapter_result.message}"
+            )
             if is_long:
                 strike.lSigLong = 0
                 strike.epLong = None
@@ -2237,80 +2973,18 @@ class StrategyRunner:
                 strike.cnt_short -= 1
             return
 
-        trade.source = source
-        trade.is_replay = (source != TradeSource.LIVE)
-
-        # Phase 3 — entry condition snapshot (what the backend knew at this exact moment)
-        try:
-            import json as _json
-            _ind = strike.indicators
-            trade.entry_snapshot_json = _json.dumps({
-                "event": "ENTRY",
-                "version": 1,
-                "timestamp": current_time.isoformat(),
-                "direction": "LONG" if is_long else "SHORT",
-                "entryPrice": effective_price,
-                "lots": trade.lots,
-                "lotSize": trade.lot_size,
-                "signalType": stype.value,
-                "trig": signal.trig,
-                "prevRegime": regime_str,
-                "tMode": mode_str,
-                "tType": t_type,
-                "calcMode": self.config.logic.calc_mode.value,
-                "prices": {
-                    "close": strike.close,
-                    "ceClose": strike.ce_close,
-                    "peClose": strike.pe_close,
-                    "dayOpen": strike.day_open,
-                    "ceDayOpen": strike.ce_day_open,
-                    "peDayOpen": strike.pe_day_open,
-                },
-                "indicators": {
-                    "ema": _ind.ema,
-                    "vwap": _ind.vwap,
-                    "vwma": _ind.vwma,
-                    "rsi": _ind.rsi,
-                    "roc": _ind.roc,
-                    "plusDI": _ind.plus_di,
-                    "minusDI": _ind.minus_di,
-                    "adx": _ind.adx,
-                    "chop": _ind.chop,
-                    "supertrend": _ind.supertrend,
-                    "supertrendDir": _ind.supertrend_direction,
-                },
-                "gates": {
-                    "inSession": True,  # guard passed — we reached this point
-                    "signalSell": bool(signal.sell),
-                    "signalBuy": bool(signal.buy),
-                    "crossEvent": bool(signal.cross_event),
-                },
-            })
-        except Exception as _snap_err:
-            logger.warning(f"Entry snapshot failed (non-fatal): {_snap_err}")
-
-        await record_trade_entry(self.state, trade, current_time.strftime("%Y-%m-%d"))
-        strike.current_trade_id = trade.trade_id
-        
-        # PARITY EVIDENCE COLLECTION
-        logger.info(
-            f"[{source.value}] ENTRY_EVIDENCE: {trade.trade_id} | Strike: {label.value} | Price: {effective_price} | "
-            f"Time: {current_time.strftime('%H:%M:%S')} | Trigger: {signal.trig} | "
-            f"Indicators: EMA={bar.ema:.2f} VWMA={bar.vwma:.2f} ADX={bar.adx if hasattr(bar, 'adx') else '—'}"
-        )
-
     async def _execute_exit(
-        self, 
-        label: StrikeLabel, 
-        exit_result: Any, 
-        source: TradeSource, 
+        self,
+        label: StrikeLabel,
+        exit_result: Any,
+        source: TradeSource,
         current_time: datetime
     ) -> None:
-        """Canonical exit execution logic."""
+        """Canonical exit execution logic. Phase 4B: persistence routed through adapter."""
         strike = self.strikes[label]
         trade_id = strike.current_trade_id
-        
-        # Update strike state
+
+        # Strategy decision: I'm flat. Strike-state reset stays in the runner.
         # lSig/lSigLong mark flat state. ep/epLong are preserved so the P&L table
         # can display the original entry price for the closed row.
         if strike.has_short:
@@ -2319,69 +2993,31 @@ class StrategyRunner:
             strike.lSigLong = 0
         strike.xt = current_time
         strike.sl_safe = False
-        
-        # Persistence
-        from app.strategy.trade_state import close_trade, record_trade_exit
-        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
-        if trade:
-            close_trade(trade, strike.close, current_time, exit_result.reason, self._index_config.lot_size)
-            lot_size = self._index_config.lot_size or 25
-            strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
 
-            # Phase 3 — exit condition snapshot (what the backend knew at this exact moment)
-            try:
-                import json as _json
-                _ind = strike.indicators
-                _ep = trade.entry_price or 0.0
-                _xp = trade.exit_price or 0.0
-                _pts = round(_ep - _xp, 2) if trade.is_short else round(_xp - _ep, 2)
-                trade.exit_snapshot_json = _json.dumps({
-                    "event": "EXIT",
-                    "version": 1,
-                    "timestamp": current_time.isoformat(),
-                    "direction": trade.direction.value if hasattr(trade.direction, "value") else str(trade.direction),
-                    "entryPrice": _ep,
-                    "exitPrice": _xp,
-                    "points": _pts,
-                    "realizedPnl": trade.realized_pnl,
-                    "exitReason": exit_result.reason.value if hasattr(exit_result.reason, "value") else str(exit_result.reason),
-                    "prices": {
-                        "close": strike.close,
-                        "ceClose": strike.ce_close,
-                        "peClose": strike.pe_close,
-                        "dayOpen": strike.day_open,
-                        "ceDayOpen": strike.ce_day_open,
-                        "peDayOpen": strike.pe_day_open,
-                    },
-                    "indicators": {
-                        "ema": _ind.ema,
-                        "vwap": _ind.vwap,
-                        "vwma": _ind.vwma,
-                        "rsi": _ind.rsi,
-                        "roc": _ind.roc,
-                        "plusDI": _ind.plus_di,
-                        "minusDI": _ind.minus_di,
-                        "adx": _ind.adx,
-                        "chop": _ind.chop,
-                        "supertrend": _ind.supertrend,
-                        "supertrendDir": _ind.supertrend_direction,
-                    },
-                })
-            except Exception as _snap_err:
-                logger.warning(f"Exit snapshot failed (non-fatal): {_snap_err}")
-
-            await record_trade_exit(self.state, trade, current_time.strftime("%Y-%m-%d"), session_id=getattr(self, "session_id", None))
-            await self.capture_drift(trade_id, "EXIT", strike.close, current_time)
-            strike.current_trade_id = None
-
-            # PARITY EVIDENCE COLLECTION
-            logger.info(
-                f"[{source.value}] EXIT_EVIDENCE: {trade_id} | Strike: {label.value} | Price: {strike.close} | "
-                f"Time: {current_time.strftime('%H:%M:%S')} | Reason: {exit_result.reason} | "
-                f"Banked: {strike.banked:.2f}"
+        # ── Phase 4B — PAPER strategy exit persistence behind the adapter boundary ──
+        # The runner has DECIDED the exit above (signal/time/structure/panic exit,
+        # strike-state reset). The adapter only OWNS HOW the PAPER trade is closed:
+        # close_trade + banked + exit_snapshot_json + record_trade_exit +
+        # capture_drift + current_trade_id clear + EXIT_EVIDENCE log. Behavior is
+        # byte-identical: same exit price source (strike.close at this instant),
+        # same realized_pnl formula, same DB CLOSED row shape, same API/UI contract.
+        exit_price = strike.close
+        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+            trade_id=trade_id,
+            label=label,
+            exit_price=exit_price,
+            exit_time=current_time,
+            exit_reason=exit_result.reason,
+            source=source,
+        )
+        if not adapter_result.accepted:
+            # Mirrors original behavior: lSig/lSigLong reset above already stands.
+            # Trade-not-found / adapter-not-initialized do NOT undo the flat-state.
+            logger.warning(
+                f"EXIT_REJECTED_BY_ADAPTER | strike={label.value} | "
+                f"trade_id={trade_id} | code={adapter_result.error_code} | "
+                f"reason={adapter_result.message}"
             )
-        else:
-            logger.warning(f"[{source.value}] EXIT failed: trade_id {trade_id} not found in active_trades")
 
     async def _sync_strike_state_from_db(self) -> None:
         """
@@ -2454,6 +3090,32 @@ class StrategyRunner:
 
             # CLEAN_START: skip position rehydration — no active positions to restore
             if getattr(self, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
+                # DB does not expose FORCED_TICK as a top-level field; any same-direction
+                # trade today with ignore_logic enabled conservatively consumes the bypass.
+                for _t in today_trades:
+                    _lbl_str = _t.get("strike_label", "")
+                    try:
+                        _lbl = StrikeLabel(_lbl_str)
+                        _s = self.strikes.get(_lbl)
+                        if _s is None:
+                            continue
+                        if _t.get("direction") == "SHORT":
+                            _s.cnt_short += 1
+                            if self.config.short.ignore_logic:
+                                _s.forced_entry_used = True
+                        else:
+                            _s.cnt_long += 1
+                            if self.config.long.ignore_logic:
+                                _s.forced_entry_used = True
+                    except ValueError:
+                        pass
+                logger.info(
+                    "CLEAN_START_COUNTERS_SEEDED: "
+                    + ", ".join(
+                        f"{_lbl.value}=S{_s.cnt_short}/L{_s.cnt_long}/forced={_s.forced_entry_used}"
+                        for _lbl, _s in self.strikes.items()
+                    )
+                )
                 logger.info("CLEAN_START: position rehydration skipped.")
                 return
 
@@ -2488,7 +3150,15 @@ class StrategyRunner:
                         strike.day_open = rehydrated.day_open
                         strike.ce_day_open = rehydrated.ce_day_open
                         strike.pe_day_open = rehydrated.pe_day_open
-                        logger.info(f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: day_open={strike.day_open}")
+                        strike.day_open_source = rehydrated.day_open_source
+                        strike.day_open_timestamp = rehydrated.day_open_timestamp
+                        strike.day_open_confirmed = rehydrated.day_open_confirmed
+                        strike.day_open_mismatch = rehydrated.day_open_mismatch
+                        logger.info(
+                            f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: "
+                            f"day_open={strike.day_open} source={strike.day_open_source} "
+                            f"confirmed={strike.day_open_confirmed}"
+                        )
 
                     if rehydrated.indicators.recursive_state.rsi_avg_gain:
                         strike.indicators = rehydrated.indicators
@@ -2707,37 +3377,99 @@ class StrategyRunner:
         return "NoTrade"
 
     async def _square_off_all(self) -> None:
-        """Square off all active positions."""
+        """Phase 4E — Engine-stop full square-off of all active PAPER positions.
+
+        LIVE mode is rejected — broker position reconciliation requires place_order(),
+        get_order_status(), and fill confirmation, none of which exist yet. LIVE restart
+        must be reconciled manually via broker order book, not auto-closed here.
+
+        Persistence is delegated to PaperExecutionAdapter.close_strategy_trade(), so
+        engine-stop, natural exit, Book, and MTM now share one PAPER close path.
+        Runner still owns: trade SELECTION (per strike, via has_short/has_long), the
+        exit PRICE source (strike.close), strike-state reset (lSig/lSigLong=0, xt),
+        and the brief per-strike SQUARE-OFF log. Engine-stop metadata is identical to
+        prior behavior: ExitReason.SQUARE_OFF, default resolution (CLOSED), no
+        snapshot, capture_drift=YES, brief SQUARE-OFF log from this method.
+
+        Behavior preservation in the rare "trade missing from active_trades" edge case:
+        the prior inline code still cleared current_trade_id and updated banked from
+        strike.ep / strike.epLong. The adapter only handles the happy path (trade
+        present), so on TRADE_NOT_FOUND we fall back to the prior inline banked-from-
+        ep update and clear current_trade_id ourselves — preserving the exact prior
+        zombie-state cleanup semantics.
+        """
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                "LIVE_SQUAREOFF_REJECTED | reason=LIVE_SQUAREOFF_REQUIRES_EXECUTION_ADAPTER"
+                " | LIVE restart must reconcile broker positions — no auto-close performed."
+            )
+            return
+
         now = datetime.now(MARKET_TZ)
-        date_str = now.strftime("%Y-%m-%d")
         from app.strategy.types import ExitReason
-        from app.strategy.trade_state import close_trade, record_trade_exit
 
         for label, strike in self.strikes.items():
-            if strike.has_short or strike.has_long:
-                exit_price = strike.close
-                # Calculate P&L points
-                if strike.has_short:
+            if not (strike.has_short or strike.has_long):
+                continue
+
+            # Capture direction BEFORE the strike-state reset (matches prior code's
+            # check-then-mutate order so was_short remains accurate in the edge-case
+            # fallback below).
+            was_short = bool(strike.has_short)
+            exit_price = strike.close
+            trade_id = strike.current_trade_id
+
+            # Strike-state reset (engine-stop semantics, identical to prior inline code).
+            if was_short:
+                strike.lSig = 0
+            else:
+                strike.lSigLong = 0
+            strike.xt = now
+
+            # ── Delegate PAPER close persistence to the adapter ──
+            # Metadata matches prior _square_off_all behavior:
+            #   exit_reason       = SQUARE_OFF (already enum-correct, no metadata change)
+            #   resolution_type   = None       → trade default (CLOSED), unchanged
+            #   build_snapshot    = False      → prior code never built one
+            #   do_capture_drift  = True       → prior code DID call capture_drift
+            #   emit_log          = False      → runner emits the SQUARE-OFF log below
+            adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+                trade_id=trade_id,
+                label=label,
+                exit_price=exit_price,
+                exit_time=now,
+                exit_reason=ExitReason.SQUARE_OFF,
+                source=None,
+                resolution_type=None,
+                resolved_session_id=None,
+                build_snapshot=False,
+                do_capture_drift=True,
+                emit_log=False,
+            )
+
+            if not adapter_result.accepted:
+                # Edge case (e.g. zombie current_trade_id with no matching active_trade):
+                # mirror prior inline behavior — bank from strike.ep / strike.epLong and
+                # clear current_trade_id so the strike is not left dangling on shutdown.
+                logger.warning(
+                    f"SQUARE_OFF_REJECTED_BY_ADAPTER | label={label.value} | "
+                    f"trade_id={trade_id} | code={adapter_result.error_code} | "
+                    f"reason={adapter_result.message} — applying prior banked fallback"
+                )
+                if was_short:
                     strike.banked += (strike.ep or 0) - exit_price
-                    strike.lSig = 0
                 else:
                     strike.banked += exit_price - (strike.epLong or 0)
-                    strike.lSigLong = 0
-                
-                strike.xt = now
-                
-                # Record exit
-                trade = next((t for t in self.state.active_trades if t.trade_id == strike.current_trade_id), None)
-                if trade:
-                    close_trade(trade, exit_price, now, ExitReason.SQUARE_OFF, self._index_config.lot_size)
-                    await record_trade_exit(self.state, trade, date_str, session_id=getattr(self, "session_id", None))
-                    await self.capture_drift(trade.trade_id, "EXIT", exit_price, now)
-                
                 strike.current_trade_id = None
-                logger.info(f"SQUARE-OFF [{label.value}]")
+
+            # Brief per-strike log, identical format to prior code.
+            logger.info(f"SQUARE-OFF [{label.value}]")
 
     def _is_market_hours(self, now: datetime) -> bool:
         if now.weekday() >= 5:  # Saturday=5, Sunday=6
+            return False
+        from app.models.nse_holidays import is_nse_holiday
+        if is_nse_holiday(now):
             return False
         market_open = now.replace(hour=MARKET_OPEN_HOUR, minute=MARKET_OPEN_MINUTE, second=0, microsecond=0)
         market_close = now.replace(hour=15, minute=35, second=0, microsecond=0)
@@ -2747,7 +3479,43 @@ class StrategyRunner:
         """Get current strategy status for API."""
         summary = get_state_summary(self.state)
         summary["invariant_breach"] = getattr(self, "invariant_breach", False)
-        summary["isReadyForMarket"] = self.state.is_ready_for_market
+        from app.models.nse_holidays import is_nse_holiday as _is_holiday
+        summary["isReadyForMarket"] = self.state.is_ready_for_market and not _is_holiday(datetime.now(MARKET_TZ))
+
+        # ── Phase B4 — split readiness exposure (additive; old fields above unchanged) ──
+        # marketDataArmed: tick path can process live ticks + 09:15 OPEN + Ignore Logic.
+        # strategyWarmupReady: indicators seeded; normal signal entries safe.
+        # strategyWarmingUp: backfill/seeding in progress.
+        # readyForNormalSignals: requires BOTH market data armed AND warmup ready.
+        # readyForIgnoreLogic: requires market-data armed AND market in session.
+        #   Per-strike risk gates (active trade / MTM halt / forced_entry_used /
+        #   ce/pe_session_tick_valid) are evaluated inside _tick_update at decision
+        #   time — they cannot be reduced to a single global bool, so the per-strike
+        #   detail is intentionally NOT collapsed here. UI shows "Eligible" / "Waiting".
+        try:
+            from app.models.market_model import is_market_open as _is_open
+            _market_open = bool(_is_open(datetime.now(MARKET_TZ)))
+        except Exception:
+            _market_open = False
+        summary["marketDataArmed"] = bool(self._market_data_armed)
+        summary["strategyWarmingUp"] = bool(self.state.is_warming_up)
+        summary["strategyWarmupReady"] = bool(self.state.is_ready_for_market)
+        summary["readyForNormalSignals"] = bool(
+            summary["marketDataArmed"] and summary["strategyWarmupReady"]
+        )
+        summary["readyForIgnoreLogic"] = bool(summary["marketDataArmed"] and _market_open)
+        summary["readinessReason"] = (
+            "READY_FOR_NORMAL_SIGNALS" if summary["readyForNormalSignals"]
+            else "STRATEGY_WARMING_UP" if (summary["marketDataArmed"] and summary["strategyWarmingUp"])
+            else "WS_NOT_ARMED" if not summary["marketDataArmed"]
+            else "STRATEGY_NOT_READY"
+        )
+        summary["readinessNote"] = (
+            "Normal signal entries require BOTH market-data armed AND strategy warmup ready. "
+            "Ignore Logic / 09:15 OPEN capture only require market-data armed + session open + "
+            "per-strike risk gates evaluated at tick time (not summarised here)."
+        )
+
         # Allowed values: "PAPER" | "LIVE". Never set "LIVE" before broker fill ownership is complete.
         # config.execution_mode defaults to "PAPER"; unknown values resolve to "PAPER" in from_dict().
         summary["executionMode"] = self.config.execution_mode
@@ -2758,15 +3526,179 @@ class StrategyRunner:
         }
         return summary
 
+    async def hot_reload_config(self, new_config: Any, reason: str) -> dict[str, Any]:
+        """Phase B2 — pre-market hot reload of strategy config without engine restart.
+
+        Preserves: engine process, _run_loop, _tick_loop, MTM state, same-day realized
+        P&L (state.daily.realized_pnl / state.account.realized_pnl), session_id.
+        Rebuilds: per-strike StrikeState (price + open-anchor + session-tick + first-session
+        fields), runtime tick caches (_ltp/_ltt/_vol/_tick_received_at), _finalized_ohlc,
+        _strike_buffers, _prov_anchor_logged.
+
+        Sequence: defensive-recheck → apply new config → rebuild strikes → clear stale
+        caches → stop old WS → start new WS (sync, before backfill) → background backfill
+        for warmup. Returns immediately once WS is subscribed; backfill completes async.
+
+        Hot-reload eligible: same index, same timeframe, strike-price/expiry changes only.
+        Index or timeframe changes are rejected — caller should fall through to full
+        stop/start (existing path).
+
+        This method is the second defensive layer; the calling route also enforces the
+        active-trade guards. Defense-in-depth.
+        """
+        from app.strategy.config import StrategyConfig as _StratCfg  # local typing only
+        if not isinstance(new_config, _StratCfg):
+            return {"ok": False, "code": "HOT_RELOAD_INVALID_CONFIG_TYPE",
+                    "message": "new_config must be a StrategyConfig instance"}
+
+        import time as _time
+        t0 = _time.perf_counter()
+        old_cfg = self.config
+
+        # ── 1. Defensive re-check (route already enforces; second layer) ──
+        active_signal = [
+            t for t in self.state.active_trades
+            if getattr(t, "is_active", False)
+            and (t.origin_type.value if hasattr(t.origin_type, "value") else str(t.origin_type)) == "SIGNAL"
+        ]
+        if active_signal:
+            return {"ok": False, "code": "ACTIVE_TRADES_BLOCK_HOT_RELOAD",
+                    "message": f"Hot reload rejected: {len(active_signal)} active strategy trade(s).",
+                    "details": {"activeStrategyTrades": len(active_signal)}}
+
+        if new_config.index != old_cfg.index:
+            return {"ok": False, "code": "INDEX_CHANGE_NOT_HOT_RELOADABLE",
+                    "message": "Index change requires full restart; hot reload handles same-index strike/expiry changes only."}
+        if new_config.timeframe_minutes != old_cfg.timeframe_minutes:
+            return {"ok": False, "code": "TIMEFRAME_CHANGE_NOT_HOT_RELOADABLE",
+                    "message": "Timeframe change requires full restart; hot reload handles same-timeframe strike/expiry changes only."}
+
+        old_strikes = sorted([(s.label, float(s.price)) for s in old_cfg.strikes if s.enabled])
+        new_strikes = sorted([(s.label, float(s.price)) for s in new_config.strikes if s.enabled])
+        old_expiry = (old_cfg.expiry_yy, old_cfg.expiry_mm, old_cfg.expiry_dd)
+        new_expiry = (new_config.expiry_yy, new_config.expiry_mm, new_config.expiry_dd)
+
+        logger.warning(
+            f"HOT_RELOAD_START | index={old_cfg.index.value} | reason={reason} | "
+            f"old_strikes={old_strikes} | new_strikes={new_strikes} | "
+            f"old_expiry={old_expiry} | new_expiry={new_expiry}"
+        )
+
+        # ── 2. Apply new config + rebuild strikes ──
+        # Index unchanged so _index_config (lot_size, timeframe_minutes, etc.) stays valid.
+        self.config = new_config
+        for label in STRIKE_ORDER:
+            # Fresh StrikeState — no carry-over of old open-anchor / session-tick / first-session
+            # fields. Pre-market with no active trades, so no position state to preserve.
+            self.strikes[label] = StrikeState(label=label)
+            self._strike_buffers[label] = []
+            self._bars_since_cross[label] = 0
+            _cfg = self._get_strike_config(label)
+            if _cfg and _cfg.enabled and _cfg.price > 0:
+                self.strikes[label].strike_price = float(_cfg.price)
+
+        # ── 3. Clear stale caches ──
+        # WS callback closures reference self._safe_enqueue and self._tick_queue, so we keep
+        # the tick queue + loop alive. Old per-symbol caches must be cleared so stale LTP/LTT
+        # for old (deleted) symbols cannot be misread by anything.
+        self._ltp_cache.clear()
+        self._ltt_cache.clear()
+        self._vol_cache.clear()
+        self._tick_received_at_cache.clear()
+        self._finalized_ohlc.clear()
+        self._prov_anchor_logged.clear()
+        self._ws_subscribed_symbols = []
+        self._ws_subscribed_count = 0
+
+        enabled_count = sum(1 for s in new_config.strikes if s.enabled and s.price > 0)
+        logger.info(
+            f"HOT_RELOAD_SYMBOLS_BUILT | index={new_config.index.value} | "
+            f"enabled_strikes={enabled_count} | "
+            f"expiry={new_config.expiry_yy:02d}-{new_config.expiry_mm:02d}-{new_config.expiry_dd:02d}"
+        )
+
+        # ── 4. Mark warmup pending (gates _tick_update) before swapping WS ──
+        self.state.is_warming_up = True
+        self.state.is_ready_for_market = False
+
+        # ── 5. WS: stop old, start new (synchronous; before backfill) ──
+        logger.info(f"HOT_RELOAD_WS_SUBSCRIBE_BEGIN | index={new_config.index.value}")
+        try:
+            self._stop_ws()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"HOT_RELOAD_WS_STOP_NONFATAL | {e}")
+
+        try:
+            self._start_ws()
+            if self._ws is None:
+                raise RuntimeError("_start_ws produced no WS handle (token / symbols issue)")
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                f"HOT_RELOAD_FAILED | stage=WS_SUBSCRIBE | index={new_config.index.value} | error={e}",
+                exc_info=True,
+            )
+            return {"ok": False, "code": "HOT_RELOAD_WS_SUBSCRIBE_FAILED",
+                    "message": f"Hot reload failed at WS subscribe: {e}",
+                    "details": {"engineRestarted": False, "marketDataResubscribed": False}}
+
+        subscribed = len(self._ws_subscribed_symbols)
+        logger.info(f"HOT_RELOAD_WS_SUBSCRIBE_DONE | index={new_config.index.value} | subscribed={subscribed}")
+
+        # ── 6. Background backfill for new strikes (don't block route response) ──
+        async def _hot_reload_backfill() -> None:
+            try:
+                logger.info(f"HOT_RELOAD_BACKFILL_START | index={new_config.index.value}")
+                logger.info(f"READINESS_STRATEGY_WARMUP_PENDING | index={new_config.index.value} | reason=hot_reload")
+                await self._backfill_strikes()
+                ready = sum(1 for s in self.strikes.values() if s.is_ready)
+                logger.info(
+                    f"HOT_RELOAD_BACKFILL_DONE | index={new_config.index.value} | "
+                    f"ready_strikes={ready}"
+                )
+                self.state.is_warming_up = False
+                self.state.is_ready_for_market = True
+                logger.info(
+                    f"READINESS_STRATEGY_WARMUP_READY | index={new_config.index.value} | "
+                    f"ready_strikes={ready} | reason=hot_reload"
+                )
+                logger.warning(
+                    f"HOT_RELOAD_READY | index={new_config.index.value} | "
+                    f"elapsed_since_start={(_time.perf_counter() - t0):.2f}s"
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    f"HOT_RELOAD_BACKFILL_FAILED | index={new_config.index.value} | {e}",
+                    exc_info=True,
+                )
+                # Leave is_warming_up=True so tick path stays paused; operator can intervene.
+
+        asyncio.create_task(_hot_reload_backfill())
+
+        return {
+            "ok": True,
+            "subscribed_symbols": subscribed,
+            "strategy_warmup_pending": True,
+            "elapsed_sec": round(_time.perf_counter() - t0, 2),
+        }
+
     async def book_trade(self, trade_id: str) -> dict[str, Any]:
         """User-initiated PAPER square-off of an active SIGNAL trade at current backend market price.
 
         PAPER: closes DB trade, updates runtime state, updates StrikeState.banked.
         LIVE:  rejected — broker fill ownership required before any LIVE close path.
+
+        Phase 4C: this method keeps the Book-specific validations (LIVE guard, is_active,
+        origin_type=='SIGNAL', strike lookup, exit_price>0), the strike-state reset, the
+        original PAPER_BOOK log, and the response shape. The close+persistence block
+        (close_trade + banked + record_trade_exit + current_trade_id clear) is delegated
+        to PaperExecutionAdapter.close_strategy_trade(...) with Book-style overrides:
+        build_snapshot=False (Book never built one), do_capture_drift=False (Book never
+        captured drift), emit_log=False (Book emits its own PAPER_BOOK log), and
+        resolution_type=BOOKED_BY_USER so the DB row carries the Book resolution.
+        Behavior is byte-identical to the prior inline implementation.
         """
         from datetime import datetime
         from zoneinfo import ZoneInfo
-        from app.strategy.trade_state import close_trade as _close_trade, record_trade_exit as _record_exit
         from app.strategy.types import ExitReason, TradeResolution
 
         if self.config.execution_mode == "LIVE":
@@ -2827,22 +3759,41 @@ class StrategyRunner:
         lot_size = self._index_config.lot_size or 25
         now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
-        _close_trade(trade, exit_price, now, ExitReason.PAPER_BOOK, lot_size)
-        trade.resolution_type = TradeResolution.BOOKED_BY_USER
-        trade.resolved_session_id = getattr(self, "session_id", None)
-
+        # Strike-state reset (Book-specific — Book does not go through _execute_exit).
+        # Preserved in the same shape as the original inline implementation.
         if strike.has_short:
             strike.lSig = 0
         else:
             strike.lSigLong = 0
         strike.xt = now
         strike.sl_safe = False
-        strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
-        strike.current_trade_id = None
 
-        date_str = now.strftime("%Y-%m-%d")
-        await _record_exit(self.state, trade, date_str, session_id=getattr(self, "session_id", None))
+        # ── Phase 4C — delegate PAPER close persistence to the adapter ──
+        # Adapter performs: close_trade + banked + record_trade_exit + current_trade_id clear.
+        # Book overrides: snapshot/drift/log toggled off (Book never did them); resolution
+        # metadata flowed through so the DB row carries BOOKED_BY_USER.
+        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+            trade_id=trade_id,
+            label=strike_label,
+            exit_price=exit_price,
+            exit_time=now,
+            exit_reason=ExitReason.PAPER_BOOK,
+            source=None,                       # unused: emit_log=False
+            resolution_type=TradeResolution.BOOKED_BY_USER,
+            resolved_session_id=getattr(self, "session_id", None),
+            build_snapshot=False,
+            do_capture_drift=False,
+            emit_log=False,
+        )
+        if not adapter_result.accepted:
+            # Defensive: every Book precondition was just validated, so this is rare.
+            return {
+                "status": "error",
+                "code": adapter_result.error_code or "BOOK_FAILED",
+                "message": adapter_result.message or "PaperExecutionAdapter.close_strategy_trade failed",
+            }
 
+        # Original PAPER_BOOK log line — preserved byte-identical.
         logger.info(
             f"PAPER_BOOK | trade_id={trade_id} | label={strike_label.value} | "
             f"exit_price={exit_price:.2f} | realized_pnl={trade.realized_pnl:.2f} | "
@@ -2879,6 +3830,7 @@ class StrategyRunner:
         self._mtm_manual_active_cache = []
         self._mtm_manual_realized_cache = 0.0
         self._mtm_eval_tick = 0
+        self._prov_anchor_logged.clear()
         logger.info("Day reset complete")
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -2944,16 +3896,130 @@ class StrategyRunner:
                     return False
         return True
 
+    async def _mtm_squareoff_strategy_single(self, trade_id: str, reason_label: str) -> dict[str, Any]:
+        """Phase 4D — MTM-triggered PAPER square-off of one active SIGNAL strategy trade.
+
+        Differs from book_trade() (Phase 4C, user-Book):
+          - exit_reason  = ExitReason.SQUARE_OFF   (vs ExitReason.PAPER_BOOK in Book)
+          - resolution_type stays at the Trade default (CLOSED) — NOT BOOKED_BY_USER,
+            because MTM auto square-off is not a user click. This is an intentional
+            metadata correction; today MTM inherits Book semantics by going through
+            book_trade(), so historical MTM rows carry BOOKED_BY_USER — going forward
+            new MTM closes will carry the correct SQUARE_OFF reason + CLOSED resolution.
+          - log line = MTM_SQUAREOFF              (vs PAPER_BOOK in Book)
+
+        Otherwise identical to Book: same LIVE guard, same TRADE_NOT_FOUND /
+        TRADE_NOT_ACTIVE / NOT_SIGNAL_TRADE / STRIKE_NOT_FOUND / MARKET_PRICE_UNAVAILABLE
+        validations, same exit_price source (strike.close), same strike-state reset,
+        same PaperExecutionAdapter.close_strategy_trade delegation, same Book-style
+        adapter toggles (no snapshot, no drift, no EXIT_EVIDENCE — MTM has its own log).
+        """
+        from app.strategy.types import ExitReason
+
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                f"LIVE_MTM_SQUAREOFF_REJECTED | trade_id={trade_id} | "
+                "LIVE_MTM_REQUIRES_BROKER_EXECUTION — no DB mutation performed."
+            )
+            return {
+                "status": "error",
+                "code": "LIVE_MTM_REQUIRES_BROKER_EXECUTION",
+                "message": "LIVE mode: MTM square-off requires broker execution. No DB mutation.",
+            }
+
+        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
+        if trade is None:
+            return {"status": "error", "code": "TRADE_NOT_FOUND",
+                    "message": f"No active trade with trade_id={trade_id} in runtime state."}
+
+        if not trade.is_active:
+            return {"status": "error", "code": "TRADE_NOT_ACTIVE",
+                    "message": f"Trade {trade_id} is not ACTIVE (exit_time already set)."}
+
+        origin = getattr(trade, "origin_type", None)
+        origin_val = origin.value if hasattr(origin, "value") else str(origin)
+        if origin_val != "SIGNAL":
+            return {"status": "error", "code": "NOT_SIGNAL_TRADE",
+                    "message": f"Trade {trade_id} has origin_type={origin_val}. MTM strategy square-off applies to SIGNAL trades only."}
+
+        strike_label = trade.strike_label
+        strike = self.strikes.get(strike_label)
+        if strike is None:
+            return {"status": "error", "code": "STRIKE_NOT_FOUND",
+                    "message": f"Strike {strike_label} not found in active runner."}
+
+        exit_price = strike.close
+        if not exit_price or exit_price <= 0:
+            return {"status": "error", "code": "MARKET_PRICE_UNAVAILABLE",
+                    "message": (f"No valid market price for {strike_label.value} (close={exit_price}). "
+                                "Cannot MTM-square-off at zero price.")}
+
+        now = datetime.now(MARKET_TZ)
+
+        # Strike-state reset (MTM-specific — same shape as Book; MTM doesn't go through _execute_exit)
+        if strike.has_short:
+            strike.lSig = 0
+        else:
+            strike.lSigLong = 0
+        strike.xt = now
+        strike.sl_safe = False
+
+        # ── Delegate PAPER close persistence to the adapter (Phase 4B/4C method) ──
+        # MTM metadata: SQUARE_OFF reason, no resolution_type override, no snapshot,
+        # no drift, no EXIT_EVIDENCE — the runner emits a dedicated MTM_SQUAREOFF log.
+        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+            trade_id=trade_id,
+            label=strike_label,
+            exit_price=exit_price,
+            exit_time=now,
+            exit_reason=ExitReason.SQUARE_OFF,
+            source=None,
+            resolution_type=None,             # default trade.resolution_type (CLOSED) — NOT BOOKED_BY_USER
+            resolved_session_id=None,
+            build_snapshot=False,
+            do_capture_drift=False,
+            emit_log=False,
+        )
+        if not adapter_result.accepted:
+            return {
+                "status": "error",
+                "code": adapter_result.error_code or "MTM_SQUAREOFF_FAILED",
+                "message": adapter_result.message or "PaperExecutionAdapter.close_strategy_trade failed",
+            }
+
+        lot_size = self._index_config.lot_size or 25
+        logger.warning(
+            f"MTM_SQUAREOFF | trade_id={trade_id} | label={strike_label.value} | "
+            f"reason={reason_label} | exit_price={exit_price:.2f} | "
+            f"realized_pnl={trade.realized_pnl:.2f} | banked={strike.banked:.2f}"
+        )
+        return {
+            "status": "success",
+            "data": {
+                "trade_id": trade_id,
+                "status": "CLOSED",
+                "exit_price": round(exit_price, 2),
+                "exit_time": now.isoformat(),
+                "exit_reason": ExitReason.SQUARE_OFF.value,
+                "realized_pnl": round(trade.realized_pnl or 0.0, 2),
+                "lots": trade.lots,
+                "lot_size": lot_size,
+            },
+        }
+
     async def _mtm_squareoff_scope(self, scope: str, reason: str) -> dict[str, Any]:
         """Square off active PAPER trades for the given scope.
 
         Returns dict: strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial.
         Callers own all scope state mutations (halt_reason, last_squareoff_status, etc.).
-        """
-        from db.manual_models import list_manual_trades as _list_from_db, close_matching_manual_trades
 
-        now = datetime.now(MARKET_TZ)
-        now_str = now.isoformat()
+        Phase 4D: strategy square-off now goes through _mtm_squareoff_strategy_single,
+        which uses ExitReason.SQUARE_OFF and the default CLOSED resolution. Previously
+        this loop called book_trade(), which inherited Book's PAPER_BOOK reason and
+        BOOKED_BY_USER resolution — misleading for an MTM-triggered close.
+        """
+        from db.manual_models import list_manual_trades as _list_from_db
+
         strategy_closed = strategy_failed = manual_closed = manual_skipped = 0
 
         if scope in ("account", "strategy"):
@@ -2964,7 +4030,7 @@ class StrategyRunner:
                 and (t.origin_type.value if hasattr(t.origin_type, "value") else str(t.origin_type)) == "SIGNAL"
             ]
             for trade_id in active_ids:
-                result = await self.book_trade(trade_id)
+                result = await self._mtm_squareoff_strategy_single(trade_id, reason)
                 if result.get("status") == "success":
                     strategy_closed += 1
                 else:
@@ -2992,14 +4058,18 @@ class StrategyRunner:
                         "MTM_HALT_MANUAL_SKIP | no_ltp | label=%s | dir=%s", trade["label"], trade["direction"]
                     )
                     continue
-                closed = await close_matching_manual_trades(
-                    index_name=self.index_name,
-                    strike_label=trade["label"],
+                # Phase 5C: manual MTM close now delegates to the PAPER adapter,
+                # which calls the same db.manual_models.close_matching_manual_trades
+                # helper. close-all-matching (label+direction), exit price (strike.close),
+                # and exit reason (MTM_HALT_<reason>) are preserved exactly.
+                adapter_result = await self.paper_execution_adapter.close_matching_manual_trades(
+                    index=self.index_name,
+                    label=trade["label"],
                     direction=trade["direction"],
                     exit_price=ltp,
-                    exit_time=now_str,
                     exit_reason=f"MTM_HALT_{reason}",
                 )
+                closed = adapter_result.raw.get("closed_trades", [])
                 manual_closed += len(closed)
 
         is_partial = strategy_failed > 0 or manual_skipped > 0
@@ -3237,16 +4307,45 @@ class StrategyRunner:
                     )
                     continue
 
-                strike.day_open = anchor_candle["open"]
-                strike.ce_day_open = anchor_candle.get("ce_open", anchor_candle["open"])
-                strike.pe_day_open = anchor_candle.get("pe_open", anchor_candle["open"])
-                logger.info(
-                    f"ANCHOR_ACQUIRED [EARLY] [{label.value}]: "
-                    f"day_open={strike.day_open:.2f} "
-                    f"ce={strike.ce_day_open:.2f} "
-                    f"pe={strike.pe_day_open:.2f} "
-                    f"captured at {now.strftime('%H:%M:%S')}"
-                )
+                _early_open = anchor_candle["open"]
+                _early_ce   = anchor_candle.get("ce_open", _early_open)
+                _early_pe   = anchor_candle.get("pe_open", _early_open)
+                if strike.day_open_confirmed:
+                    pass  # already confirmed by REST — early anchor cannot overwrite
+                else:
+                    _prov_open = strike.day_open
+                    _prov_source = strike.day_open_source
+                    strike.day_open = _early_open
+                    strike.ce_day_open = _early_ce
+                    strike.pe_day_open = _early_pe
+                    strike.day_open_confirmed = True
+                    strike.day_open_timestamp = now.isoformat()
+                    if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
+                        _diff = abs(_early_open - _prov_open)
+                        if _diff > 10.0:
+                            strike.day_open_source = "REST_CANDLE_0915"
+                            strike.day_open_mismatch = True
+                            logger.warning(
+                                f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
+                                f"tick_open={_prov_open:.2f} rest_open={_early_open:.2f} "
+                                f"diff={_diff:.2f} tolerance=10.0 site=early — REST wins"
+                            )
+                        else:
+                            strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
+                            strike.day_open_mismatch = False
+                            logger.info(
+                                f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
+                                f"tick={_prov_open:.2f} rest={_early_open:.2f} diff={_diff:.2f} "
+                                f"site=early at {now.strftime('%H:%M:%S')} — REST canonical"
+                            )
+                    else:
+                        strike.day_open_source = "REST_CANDLE_0915"
+                        strike.day_open_mismatch = False
+                        logger.info(
+                            f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
+                            f"ce={_early_ce:.2f} pe={_early_pe:.2f} day_open={_early_open:.2f} "
+                            f"captured at {now.strftime('%H:%M:%S')} (early)"
+                        )
             except Exception as e:
                 logger.warning(f"SESSION_ANCHOR_FETCH_ERROR [{label.value}]: {e}")
 
@@ -3328,6 +4427,21 @@ class StrategyRunner:
 _active_runners: dict[str, StrategyRunner] = {}
 
 
+def _cleanup_runner_registry(index_key: str, runner: StrategyRunner, reason: str) -> None:
+    """Remove a stopped / self-halted / startup-failed runner from the registry.
+
+    Central, idempotent registry owner for internal (non-user) cleanup paths.
+    Only pops if the registered runner IS this runner, so it can never clobber a
+    fresh runner that has already replaced it. Does NOT square off, does NOT
+    mutate trades, and does NOT call stop_runner() (no recursion / double-pop).
+    The public user/API stop path remains stop_runner().
+    """
+    if _active_runners.get(index_key) is runner:
+        _active_runners.pop(index_key, None)
+        logger.info("LIFECYCLE_REGISTRY_CLEANUP | index=%s | reason=%s | removed", index_key, reason)
+    # else: already removed or replaced by a newer runner — no-op (idempotent).
+
+
 def get_runner(index: IndexType) -> StrategyRunner | None:
     return _active_runners.get(index.value)
 
@@ -3339,7 +4453,27 @@ async def start_runner(config: StrategyConfig) -> StrategyRunner:
         await existing.stop()
     runner = StrategyRunner(config)
     _active_runners[key] = runner
-    await runner.start()
+    try:
+        await runner.start()
+    except BaseException:
+        # Startup failed (e.g. auth/RuntimeError). Tear down any partially-started
+        # resources and drop the bad runner from the registry so it cannot linger
+        # as a phantom "running" instance. No square-off: a failed startup never
+        # opened positions through this runner. Re-raise the ORIGINAL error so the
+        # route response is unchanged.
+        try:
+            runner._stop_event.set()
+            runner._stop_ws()
+            if runner._tick_task is not None and runner._tick_task is not asyncio.current_task():
+                runner._tick_task.cancel()
+                runner._tick_task = None
+            if runner._task is not None and runner._task is not asyncio.current_task():
+                runner._task.cancel()
+                runner._task = None
+        except Exception as _ce:
+            logger.warning("start_runner cleanup error (non-fatal): %s", _ce)
+        _cleanup_runner_registry(key, runner, "STARTUP_FAILED")
+        raise
     return runner
 
 
