@@ -1,0 +1,28 @@
+# ── FYERS Symbol Master — MONTHLY refresh (TEMPLATE ONLY — NOT INSTALLED) ──
+#
+# Symbol Master refresh is MONTHLY (after monthly expiry), NOT daily.
+# Do NOT enable daily polling. This file is a template; install manually only
+# if you accept the operational tradeoffs below.
+#
+# Recommended: run on the 1st calendar day of every month at 08:15 IST,
+# before the next trading session. The wrapper's runtime-safety preflight
+# refuses replacement if the engine is running / active trades exist / inside
+# the 09:00–15:45 IST window, so 08:15 is a safe slot.
+#
+# NOTE: if the 1st falls on a weekend/exchange holiday, the run will still
+# generate + validate, but you may prefer to run manually on the next trading
+# day. Do NOT add daily retries.
+#
+# Install (manual, optional):
+#   crontab -e        # then paste the line below, fixing the path
+#
+# m h dom mon dow  command
+15 8 1 * * cd /root/TradeKit/pythonbackend && /usr/bin/python3 scripts/monthly_refresh_symbol_master.py --replace-active >> logs/symbol_master_monthly_refresh.log 2>&1
+#
+# After a successful replacement the wrapper prints that a BACKEND RESTART is
+# required (symbol_master.py caches on first load). Restart manually only when
+# no active trading session is running, e.g.:
+#   pm2 restart trading-backend
+#
+# Dry-run variant (no replacement; safe any time):
+# 15 8 1 * * cd /root/TradeKit/pythonbackend && /usr/bin/python3 scripts/monthly_refresh_symbol_master.py --dry-run >> logs/symbol_master_monthly_refresh.log 2>&1

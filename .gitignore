@@ -49,6 +49,8 @@ pythonbackend/data/security-master-temp/
 # SM2A/SM2B local artifacts — generated output + timestamped backups (not tracked).
 pythonbackend/data/sm-generated/
 pythonbackend/data/sm-backups/
+# SM3A monthly refresh logs (operational; not tracked).
+pythonbackend/logs/symbol_master_monthly_refresh.log
 
 
 # ── OS / Editor ───────────────────────────────────────────────

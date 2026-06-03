@@ -260,55 +260,44 @@ def do_replace_active(gen_file: Path, report: dict) -> dict:
     return rep
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="FYERS symbol master refresh (SM2A generate / SM2B replace)")
-    ap.add_argument("--output-dir", default="data/sm-generated",
-                    help="Directory for generated file + reports (relative to pythonbackend/)")
-    ap.add_argument("--dry-run", action="store_true", default=True,
-                    help="Generate + validate only (default). Never touches active file.")
-    ap.add_argument("--replace-active", action="store_true",
-                    help="SM2B: replace the active CompactScrip.csv after a PASS gate (backup + atomic).")
-    ap.add_argument("--replace", action="store_true",
-                    help="(Deprecated) use --replace-active.")
-    ap.add_argument("--timeout", type=int, default=60)
-    args = ap.parse_args()
+def run_refresh(output_dir: str = "data/sm-generated", replace_active: bool = False,
+                timeout: int = 60) -> dict:
+    """Core refresh: download → transform → validate → (optional) atomic replace.
 
-    if args.replace and not args.replace_active:
-        print(json.dumps({"status": "error", "errorCode": "USE_REPLACE_ACTIVE",
-                          "message": "Use --replace-active (SM2B). The old --replace is deprecated."}, indent=2))
-        return 2
-
-    out_dir = (_PYBACKEND / args.output_dir).resolve()
+    Returns the full report dict (no printing, no sys.exit). Importable by the
+    monthly wrapper (SM3A). Replacement happens only when replace_active=True AND
+    validation + the replacement gate pass. TransformError is captured into a
+    FAIL report rather than raised.
+    """
+    out_dir = (_PYBACKEND / output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     gen_file = out_dir / "fyers_CompactScrip.generated.csv"
     report_file = out_dir / "fyers_symbol_master_report.json"
     replace_report_file = out_dir / "fyers_active_replace_report.json"
 
-    # ── 1. Download + transform + validate ────────────────────────────────────
     try:
-        all_rows, report = build_and_validate(args.timeout)
+        all_rows, report = build_and_validate(timeout)
     except fx.TransformError as exc:
-        print(json.dumps({"source": "FYERS", "validation": {"status": "FAIL", "errors": [exc.code],
-                          "warnings": []}, "message": exc.message, "activeFileReplaced": False}, indent=2))
-        return 1
+        return {"source": "FYERS", "mode": "REPLACE_ACTIVE" if replace_active else "DRY_RUN",
+                "validation": {"status": "FAIL", "errors": [exc.code], "warnings": []},
+                "message": exc.message, "activeFileReplaced": False,
+                "backendRestartRequired": False}
 
-    # ── 2. Write generated file + report (always; non-active) ─────────────────
     if all_rows:
         fx.write_compact_csv(all_rows, str(gen_file))
     report["generatedFile"] = str(gen_file)
     report["generatedFileSizeBytes"] = gen_file.stat().st_size if gen_file.is_file() else None
     report["generatedChecksum"] = _sha256(gen_file)
     report["activeFileReplaced"] = False
-    report["dryRun"] = not args.replace_active
+    report["dryRun"] = not replace_active
+    report["mode"] = "REPLACE_ACTIVE" if replace_active else "DRY_RUN"
 
     status = report["validation"]["status"]
-
-    # ── 3. Replacement (only with explicit flag + PASS gate) ──────────────────
-    replace_result: dict | None = None
     gate_ok, gate_errors, gate_warnings = replacement_gate(report)
     report["replacementGate"] = {"ok": gate_ok, "errors": gate_errors, "warnings": gate_warnings}
 
-    if args.replace_active:
+    replace_result: dict | None = None
+    if replace_active:
         if status != "PASS":
             report["replacementBlocked"] = "VALIDATION_FAILED"
         elif not gate_ok:
@@ -321,16 +310,28 @@ def main() -> int:
             with open(replace_report_file, "w", encoding="utf-8") as fh:
                 json.dump(replace_result, fh, indent=2)
 
+    report["replaceResult"] = replace_result
+    report["reportFile"] = str(report_file)
+    report["replaceReportFile"] = str(replace_report_file) if replace_result else None
+    report["backendRestartRequired"] = bool(replace_result)
+
     with open(report_file, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2)
+    return report
 
-    # ── Console summary ───────────────────────────────────────────────────────
+
+def _print_summary(report: dict) -> None:
+    """Print the concise console summary from a run_refresh() report."""
+    if "indexes" not in report:  # TransformError early-return shape
+        print(json.dumps(report, indent=2))
+        return
+    replace_result = report.get("replaceResult")
     summary = {
-        "status": status,
-        "mode": "REPLACE_ACTIVE" if args.replace_active else "DRY_RUN",
-        "generatedFile": str(gen_file),
-        "report": str(report_file),
-        "rowCount": len(all_rows),
+        "status": report["validation"]["status"],
+        "mode": report.get("mode"),
+        "generatedFile": report.get("generatedFile"),
+        "report": report.get("reportFile"),
+        "rowCount": report.get("rowCount"),
         "coverage": {idx: {"currentWeekly": report["indexes"][idx]["currentWeekly"],
                            "nextWeekly": report["indexes"][idx]["nextWeekly"],
                            "monthly": report["indexes"][idx]["monthly"],
@@ -344,7 +345,7 @@ def main() -> int:
     if report.get("replacementBlocked"):
         summary["replacementBlocked"] = report["replacementBlocked"]
     if replace_result:
-        summary["replaceReport"] = str(replace_report_file)
+        summary["replaceReport"] = report.get("replaceReportFile")
         summary["backupPath"] = replace_result.get("backupPath")
         summary["newChecksum"] = replace_result.get("newChecksum")
         summary["metadataPath"] = replace_result.get("metadataPath")
@@ -353,7 +354,29 @@ def main() -> int:
                                    "new Symbol Master (symbol_master.py caches on first load).")
     print(json.dumps(summary, indent=2))
 
-    if args.replace_active and not report["activeFileReplaced"]:
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="FYERS symbol master refresh (SM2A generate / SM2B replace)")
+    ap.add_argument("--output-dir", default="data/sm-generated",
+                    help="Directory for generated file + reports (relative to pythonbackend/)")
+    ap.add_argument("--dry-run", action="store_true", default=True,
+                    help="Generate + validate only (default). Never touches active file.")
+    ap.add_argument("--replace-active", action="store_true",
+                    help="SM2B: replace the active CompactScrip.csv after a PASS gate (backup + atomic).")
+    ap.add_argument("--replace", action="store_true", help="(Deprecated) use --replace-active.")
+    ap.add_argument("--timeout", type=int, default=60)
+    args = ap.parse_args()
+
+    if args.replace and not args.replace_active:
+        print(json.dumps({"status": "error", "errorCode": "USE_REPLACE_ACTIVE",
+                          "message": "Use --replace-active (SM2B). The old --replace is deprecated."}, indent=2))
+        return 2
+
+    report = run_refresh(output_dir=args.output_dir, replace_active=args.replace_active, timeout=args.timeout)
+    _print_summary(report)
+
+    status = report["validation"]["status"]
+    if args.replace_active and not report.get("activeFileReplaced"):
         return 1
     return 0 if status == "PASS" else 1
 

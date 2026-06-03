@@ -18,6 +18,7 @@ from app.routes.symbol_validate_routes import router as symbol_validate_router
 from app.routes.auto_strike_routes import router as auto_strike_router
 from app.routes.symbol_master_health_routes import router as symbol_master_health_router
 from app.routes.market_session_routes import router as market_session_router
+from app.routes.market_quotes_routes import router as market_quotes_router
 from app.routes.backtest_routes import router as backtest_router
 
 
@@ -71,6 +72,7 @@ app.include_router(symbol_validate_router)
 app.include_router(auto_strike_router)
 app.include_router(symbol_master_health_router)
 app.include_router(market_session_router)
+app.include_router(market_quotes_router)
 app.include_router(backtest_router)
 
 

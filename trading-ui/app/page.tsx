@@ -282,33 +282,32 @@ export default function Home() {
     }
   };
 
-  // Fetch index prices from table-snapshot — the single source of truth per CLAUDE.md.
-  // NIFTY, BANKNIFTY, and VIX are all fetched by the backend and returned in the snapshot.
+  // Index summary (NIFTY / BankNifty / VIX) from the read-only market-quotes endpoint.
+  // This is informational-only and intentionally independent of the strategy engine:
+  // /api/v1/market/index-quotes attempts a FYERS quote refresh from pre-open (09:00)
+  // onward and does NOT gate on engineRunning or the 09:15 NORMAL_OPEN boundary, so the
+  // header updates during PRE_OPEN_COLLECTION / PRE_OPEN_REFERENCE. Strategy entries are
+  // still blocked by the backend until 09:15 — this display changes no trading behavior.
   useEffect(() => {
-    const fetchNiftySpot = async () => {
+    const fetchIndexQuotes = async () => {
       try {
-        const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
-        const snap = await res.json();
-        // NIFTY: read from any status (engine_down and last_session also carry persisted niftySpot).
-        // Mirrors Navbar.tsx behavior so both header locations stay consistent.
-        if (snap.data?.niftySpot != null) {
-          setNiftyPrice(snap.data.niftySpot);
-          setNiftyChangePercent(snap.data.niftyChangePercent ?? null);
-        }
-        // BN/VIX: only present on success (engine running + market open). No DB fallback exists.
-        // Correct to show '--' when engine is stopped or market is closed.
-        if (snap.status === 'success') {
-          setBankNiftyPrice(snap.data?.bankNiftySpot ?? null);
-          setBankNiftyChangePercent(snap.data?.bankNiftyChangePercent ?? null);
-          setVixPrice(snap.data?.vixPrice ?? null);
-          setVixChangePercent(snap.data?.vixChangePercent ?? null);
+        const res = await fetch('/api/v1/market/index-quotes');
+        const out = await res.json();
+        if (out.status === 'success') {
+          const q = out.data?.quotes ?? {};
+          setNiftyPrice(q.nifty?.ltp ?? null);
+          setNiftyChangePercent(q.nifty?.changePercent ?? null);
+          setBankNiftyPrice(q.bankNifty?.ltp ?? null);
+          setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
+          setVixPrice(q.vix?.ltp ?? null);
+          setVixChangePercent(q.vix?.changePercent ?? null);
         }
       } catch (error) {
-        console.error('Error fetching index prices:', error);
+        console.error('Error fetching index quotes:', error);
       }
     };
-    fetchNiftySpot();
-    const interval = setInterval(fetchNiftySpot, 5000);
+    fetchIndexQuotes();
+    const interval = setInterval(fetchIndexQuotes, 5000);
     return () => clearInterval(interval);
   }, []);
 

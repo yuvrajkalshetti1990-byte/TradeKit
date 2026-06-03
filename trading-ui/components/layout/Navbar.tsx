@@ -44,19 +44,6 @@ const Navbar: React.FC<NavbarProps> = ({
   const [broker, setBroker] = useState<string | null>(null);
   const [tradingMode, setTradingMode] = useState<'paper' | 'live'>('paper');
 
-  const isMarketOpen = (): boolean => {
-    const now = new Date();
-    const dayStr = now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' });
-    if (dayStr === 'Sat' || dayStr === 'Sun') return false;
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Kolkata', hour: 'numeric', minute: 'numeric', hour12: false
-    }).formatToParts(now);
-    const h = parseInt(parts.find(p => p.type === 'hour')?.value ?? '0');
-    const m = parseInt(parts.find(p => p.type === 'minute')?.value ?? '0');
-    const mins = h * 60 + m;
-    return mins >= 9 * 60 && mins <= 15 * 60 + 32;
-  };
-
   useEffect(() => {
     const fetchNavData = async () => {
       try {
@@ -66,27 +53,27 @@ const Navbar: React.FC<NavbarProps> = ({
         setConnected(status.connected ?? false);
         setBroker(status.broker);
 
-        // NIFTY spot from engine snapshot (single source of truth — no separate polling).
-        // Shows '--' when engine is down, which is correct: no engine = no live data.
-        const snapRes = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
-        const snap = await snapRes.json();
-        if (!isMarketOpen()) {
-          setNiftyLocked(true);
-          // Show persisted close price from last session when market is closed.
-          if (snap.data?.niftySpot != null) {
-            setNiftyPrice(snap.data.niftySpot);
-            setLastSpotDate(snap.data.lastSpotDate ?? null);
+        // NIFTY from the read-only market-quotes endpoint. Independent of the engine
+        // and the 09:15 boundary, so the header updates from pre-open (09:00) onward.
+        // `fresh` (last-traded age <= 900s) decides the live vs locked/closed display;
+        // a stale quote is shown with its quote date rather than as live.
+        const qRes = await fetch('/api/v1/market/index-quotes?indexes=NIFTY');
+        const out = await qRes.json();
+        const nifty = out?.data?.quotes?.nifty ?? null;
+        if (nifty?.ltp != null) {
+          setNiftyPrice(nifty.ltp);
+          if (nifty.fresh === true) {
+            setNiftyLocked(false);
+            setLastSpotDate(null);
+            setNiftyChange(nifty.changePercent ?? null);
+          } else {
+            // Stale or closed: show the value with its quote date, not as live.
+            setNiftyLocked(true);
+            setLastSpotDate(nifty.quoteTime ? nifty.quoteTime.slice(0, 10) : null);
           }
         } else {
-          setNiftyLocked(false);
-          setLastSpotDate(null);
-          if (snap.status === 'success' && snap.data?.niftySpot != null) {
-            setNiftyPrice(snap.data.niftySpot);
-            setNiftyChange(snap.data.niftyChangePercent ?? null);
-          } else {
-            setNiftyPrice(null);
-            setNiftyChange(null);
-          }
+          setNiftyPrice(null);
+          setNiftyChange(null);
         }
 
         // Load trading mode from localStorage (synced with modal)
