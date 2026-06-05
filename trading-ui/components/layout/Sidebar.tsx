@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useRef, useEffect } from "react";
+import { usePathname } from "next/navigation";
 import { BarChart3, TrendingUp, Settings, User, ShieldX, FileText, FlaskConical } from "lucide-react";
 
 interface ChatMessage {
@@ -156,52 +157,69 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
     callback?.(); // Execute additional callback if provided
   };
 
+  // Dark-theme nav item classes (styling only — routes/labels unchanged).
+  const pathname = usePathname();
+  const navBase =
+    "flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium transition-colors";
+  const navInactive = "text-slate-300 hover:bg-white/5 hover:text-white";
+  const navActive = "bg-blue-500/15 text-white border border-blue-500/30";
+  const navClass = (href?: string) =>
+    `${navBase} ${href && pathname === href ? navActive : navInactive}`;
+
   return (
-    <aside className={`
-      fixed top-14 left-0 bottom-0 w-56 bg-white/95 border-r border-gray-200 z-50 transition-transform duration-300
+    <aside
+      style={{ background: 'var(--bg-1)', borderRight: '1px solid var(--line)' }}
+      className={`
+      fixed top-14 left-0 bottom-0 w-56 z-50 transition-transform duration-300
       ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}
       ${isSidebarVisible ? 'lg:translate-x-0' : 'lg:-translate-x-full'}
     `}>
       <nav className="h-full overflow-auto px-4 py-6">
         {/* User Account Section */}
-        <div className="mb-6 p-4 bg-gray-50 rounded-lg border">
+        <div
+          className="mb-6 p-4 rounded-lg border"
+          style={{ background: 'var(--bg-2)', borderColor: 'var(--line)' }}
+        >
           <div className="flex items-center space-x-3 mb-3">
             <div className="w-10 h-10 bg-blue-600 rounded-full flex items-center justify-center">
               <User className="w-5 h-5 text-white" />
             </div>
             <div className="flex-1">
-              <div className="font-medium text-gray-900">Yuvraj</div>
-              <div className="text-sm text-gray-500">Premium User</div>
+              <div className="font-semibold" style={{ color: 'var(--text-hi)' }}>Yuvraj</div>
+              <div className="text-sm" style={{ color: 'var(--text-mid)' }}>Premium User</div>
             </div>
             <button
               onClick={() => setShowAccountSwitcher(!showAccountSwitcher)}
-              className="text-gray-600 hover:text-blue-600 font-bold text-lg"
+              className="font-bold text-lg text-slate-400 hover:text-blue-400 transition-colors"
               title="Switch Account"
             >
               ↔️
             </button>
           </div>
-          
+
           <div className="space-y-2 text-xs">
             <div className="flex justify-between">
-              <span className="text-gray-600">Account ID:</span>
-              <span className="font-mono text-gray-900">{selectedAccount}</span>
+              <span style={{ color: 'var(--text-mid)' }}>Account ID:</span>
+              <span className="font-mono" style={{ color: 'var(--text-hi)' }}>{selectedAccount}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-gray-600">Status:</span>
-              <span className={`font-semibold ${killSwitchActive ? 'text-red-600' : 'text-green-600'}`}>
+              <span style={{ color: 'var(--text-mid)' }}>Status:</span>
+              <span className={`font-semibold ${killSwitchActive ? 'text-red-400' : 'text-green-400'}`}>
                 {killSwitchActive ? 'DISABLED' : 'ACTIVE'}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-gray-600">Last Login:</span>
-              <span className="text-gray-900">Today 9:15 AM</span>
+              <span style={{ color: 'var(--text-mid)' }}>Last Login:</span>
+              <span style={{ color: 'var(--text-hi)' }}>Today 9:15 AM</span>
             </div>
           </div>
 
           {/* Account Switcher Dropdown */}
           {showAccountSwitcher && (
-            <div className="mt-3 p-2 bg-white border border-gray-300 rounded-lg space-y-1">
+            <div
+              className="mt-3 p-2 rounded-lg space-y-1 border"
+              style={{ background: 'var(--bg-3)', borderColor: 'var(--line)' }}
+            >
               {accounts.map((account) => (
                 <button
                   key={account.id}
@@ -211,22 +229,22 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                   }}
                   className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors ${
                     selectedAccount === account.id
-                      ? 'bg-blue-100 text-blue-700 font-semibold'
-                      : 'hover:bg-gray-100 text-gray-700'
+                      ? 'bg-blue-500/20 text-blue-300 font-semibold'
+                      : 'text-slate-300 hover:bg-white/5'
                   }`}
                 >
                   <div className="flex items-center justify-between">
                     <span>{account.name}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300">
                       {account.status}
                     </span>
                   </div>
-                  <div className="text-[10px] text-gray-500">{account.id}</div>
+                  <div className="text-[10px] text-slate-500">{account.id}</div>
                 </button>
               ))}
               <button
                 onClick={() => alert('Add new account coming soon!')}
-                className="w-full text-left px-2 py-2 text-xs text-blue-600 hover:bg-blue-50 rounded font-semibold"
+                className="w-full text-left px-2 py-2 text-xs text-blue-400 hover:bg-blue-500/10 rounded font-semibold"
               >
                 + Add New Account
               </button>
@@ -239,12 +257,12 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
           <button
             disabled
             title="Future control: blocks new entries for the trading day. Does not square off active trades."
-            className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border-2 border-red-300 bg-red-50 text-red-400 cursor-not-allowed opacity-60"
+            className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-red-300/70 cursor-not-allowed"
           >
             <ShieldX className="w-5 h-5" />
-            <span className="font-semibold">KILL SWITCH</span>
+            <span className="font-bold tracking-wide">KILL SWITCH</span>
           </button>
-          <p className="text-xs text-gray-400 mt-2 text-center">
+          <p className="text-xs mt-2 text-center" style={{ color: 'var(--text-mid)' }}>
             Future: blocks new entries for the day
           </p>
         </div>
@@ -259,7 +277,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                   <a
                     href={item.href}
                     onClick={() => handleMenuClick()}
-                    className="flex items-center space-x-3 rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+                    className={navClass(item.href)}
                   >
                     <Icon size={18} />
                     <span>{item.name}</span>
@@ -267,7 +285,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                 ) : (
                   <button
                     onClick={() => handleMenuClick(item.action)}
-                    className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+                    className={navClass()}
                   >
                     <Icon size={18} />
                     <span>{item.name}</span>
@@ -281,18 +299,18 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
           <li>
             <button
               onClick={() => handleMenuClick(() => window.location.href = '/trades')}
-              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+              className={navClass('/trades')}
             >
               <FileText size={18} className="w-[18px] h-[18px]" />
               <span>My Trades</span>
             </button>
           </li>
-          
+
           {/* Settings as sidebar item for mobile */}
           <li>
             <button
               onClick={() => handleMenuClick(onSettingsClick)}
-              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+              className={navClass()}
             >
               <Settings size={18} className="w-[18px] h-[18px]" />
               <span>Settings</span>
@@ -304,7 +322,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
             <a
               href="/backtest"
               onClick={() => handleMenuClick()}
-              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 transition-colors"
+              className={navClass('/backtest')}
             >
               <FlaskConical size={18} className="w-[18px] h-[18px]" />
               <span>Backtest Lab</span>
@@ -316,7 +334,11 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
             <a
               href="/ai-analysis"
               onClick={() => handleMenuClick()}
-              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-purple-700 hover:bg-purple-50 transition-colors"
+              className={`flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+                pathname === '/ai-analysis'
+                  ? 'bg-purple-500/15 text-purple-200 border border-purple-500/30'
+                  : 'text-purple-300 hover:bg-purple-500/10 hover:text-purple-200'
+              }`}
             >
               <span className="text-lg">📈</span>
               <span>AI Analysis</span>
@@ -458,28 +480,32 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
 
       {/* Kill Switch Confirmation Modal */}
       {showKillSwitchConfirm && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white rounded-lg p-6 w-80 mx-4">
+        <div className="fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center z-50">
+          <div
+            className="rounded-lg p-6 w-80 mx-4 border"
+            style={{ background: 'var(--bg-1)', borderColor: 'var(--line)' }}
+          >
             <div className="flex items-center space-x-3 mb-4">
-              <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center">
-                <ShieldX className="w-6 h-6 text-red-600" />
+              <div className="w-12 h-12 bg-red-500/15 rounded-full flex items-center justify-center">
+                <ShieldX className="w-6 h-6 text-red-400" />
               </div>
               <div>
-                <h3 className="font-bold text-gray-900">Activate Kill Switch</h3>
-                <p className="text-sm text-gray-600">This action cannot be undone</p>
+                <h3 className="font-bold" style={{ color: 'var(--text-hi)' }}>Activate Kill Switch</h3>
+                <p className="text-sm" style={{ color: 'var(--text-mid)' }}>This action cannot be undone</p>
               </div>
             </div>
-            
-            <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4">
-              <p className="text-sm text-red-800">
+
+            <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 mb-4">
+              <p className="text-sm text-red-300">
                 <strong>Warning:</strong> Activating the kill switch will immediately disable all trading functionality until tomorrow. This action cannot be reversed today.
               </p>
             </div>
-            
+
             <div className="flex space-x-3">
               <button
                 onClick={() => setShowKillSwitchConfirm(false)}
-                className="flex-1 px-4 py-2 border border-gray-300 rounded-md text-gray-700 hover:bg-gray-50 transition-colors"
+                className="flex-1 px-4 py-2 border rounded-md text-slate-300 hover:bg-white/5 transition-colors"
+                style={{ borderColor: 'var(--line)' }}
               >
                 Cancel
               </button>

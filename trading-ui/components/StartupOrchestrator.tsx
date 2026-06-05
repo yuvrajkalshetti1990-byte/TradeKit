@@ -15,9 +15,11 @@ interface StartupStatus {
 const StartupOrchestrator = ({
   selectedIndex = 'NIFTY',
   onStatusChange,
+  compact = false,
 }: {
   selectedIndex: string;
   onStatusChange?: (running: boolean) => void;
+  compact?: boolean;
 }) => {
   const [status, setStatus]           = useState<StartupStatus>({ state: 'LOADING', message: 'Checking...' });
   const [isProcessing, setIsProcessing] = useState(false);
@@ -245,6 +247,130 @@ const StartupOrchestrator = ({
     isAuth                        ? 'bg-orange-500/20 text-orange-400' :
     ['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
     'bg-gray-700 text-gray-400';
+
+  // ── Compact inline control (top command bar) ────────────────────────
+  // Slim Start/Stop/Login action used in the consolidated header command bar.
+  // Same start/stop/auth handlers as the full card — only the chrome differs.
+  // Engine RUNTIME status (RUNNING/WARMING/HALTED/STOPPED) is shown by the
+  // page status badge next to this control, so it is not duplicated here.
+  if (compact) {
+    return (
+      <div className="flex flex-col items-end gap-2">
+        <div className="flex items-center gap-2">
+          {status.state === 'ERROR' && (
+            <button onClick={() => setStatus({ state: 'IDLE', message: 'Stopped' })}
+              className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded-lg text-xs font-bold transition-all">
+              Reset
+            </button>
+          )}
+
+          {isRunning ? (
+            <button onClick={stopEngine} disabled={isProcessing}
+              className="px-4 py-1.5 bg-gray-700 hover:bg-red-600/80 text-white rounded-lg text-sm font-bold transition-all flex items-center gap-2 disabled:opacity-50">
+              <RefreshCw size={15} className={isProcessing ? 'animate-spin' : ''} />
+              Stop Engine
+            </button>
+          ) : isAuth ? (
+            <button onClick={openFyersLogin} disabled={waitingForCallback}
+              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${
+                waitingForCallback
+                  ? 'bg-orange-800/50 text-orange-400 cursor-not-allowed'
+                  : 'bg-orange-600 hover:bg-orange-500 text-white'
+              }`}>
+              {waitingForCallback
+                ? <><Loader2 size={15} className="animate-spin" /> Waiting…</>
+                : <><ExternalLink size={15} /> Login with Fyers</>}
+            </button>
+          ) : (
+            <button
+              onClick={startEngine}
+              disabled={isProcessing || isStarting || isLoading}
+              title={
+                isStarting || isProcessing ? 'Engine starting...' :
+                isLoading ? undefined :
+                'Engine can be started before market open'
+              }
+              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${
+                isProcessing || isStarting || isLoading
+                  ? 'bg-gray-700 text-gray-500 cursor-not-allowed opacity-50'
+                  : 'bg-blue-600 hover:bg-blue-500 text-white'
+              }`}>
+              {isStarting
+                ? <><Loader2 size={15} className="animate-spin" /> Starting…</>
+                : <><Play size={15} fill="currentColor" /> Start Engine</>}
+            </button>
+          )}
+        </div>
+
+        {/* Error detail */}
+        {status.state === 'ERROR' && status.details && (
+          <div className="text-xs text-red-300 text-right max-w-xs">{status.details}</div>
+        )}
+
+        {/* Fyers auth panel — drops below the bar only when login is required */}
+        {isAuth && (
+          <div className="flex flex-col gap-3 w-full max-w-md">
+            <div className="flex flex-col gap-2 p-4 bg-orange-500/10 border border-orange-500/20 rounded-xl">
+              <p className="text-sm text-orange-200/80">
+                Your Fyers session expired. Click below to log in — it opens in a new tab. Come back here after and the engine will start automatically.
+              </p>
+              <div className="flex gap-2">
+                <button onClick={openFyersLogin} disabled={waitingForCallback}
+                  className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+                    waitingForCallback
+                      ? 'bg-orange-800/50 text-orange-400 cursor-not-allowed'
+                      : 'bg-orange-600 hover:bg-orange-500 text-white shadow-lg shadow-orange-900/30'
+                  }`}>
+                  {waitingForCallback
+                    ? <><Loader2 size={15} className="animate-spin" /> Waiting for Fyers login…</>
+                    : <><ExternalLink size={15} /> Login with Fyers</>}
+                </button>
+                <button onClick={() => setStatus({ state: 'IDLE', message: 'Stopped' })}
+                  className="px-4 py-2.5 bg-gray-700 hover:bg-gray-600 text-white text-sm font-bold rounded-xl transition-colors">
+                  Cancel
+                </button>
+              </div>
+            </div>
+
+            {authMsg && (
+              <div className={`text-sm px-3 py-2 rounded-lg font-medium ${
+                authMsg.type === 'success' ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'
+              }`}>
+                {authMsg.text}
+              </div>
+            )}
+
+            <button onClick={() => setShowManualPaste(p => !p)}
+              className="flex items-center gap-1.5 text-xs text-gray-500 hover:text-gray-300 transition-colors self-start">
+              <Key size={12} />
+              {showManualPaste ? 'Hide' : 'Paste token manually instead'}
+              {showManualPaste ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
+
+            {showManualPaste && (
+              <div className="flex flex-col gap-2 p-3 bg-gray-900/60 border border-gray-700 rounded-xl">
+                <p className="text-xs text-gray-400">
+                  Go to <a href="https://myapi.fyers.in/" target="_blank" rel="noopener noreferrer"
+                    className="text-blue-400 underline">myapi.fyers.in</a> → API → Token Generator → copy Access Token
+                </p>
+                <textarea value={manualToken} onChange={e => setManualToken(e.target.value)}
+                  rows={3} placeholder="Paste Fyers access token here…"
+                  className="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-lg text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:border-blue-500 resize-none" />
+                <button onClick={saveManualToken} disabled={manualSaving || !manualToken.trim()}
+                  className={`py-2 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+                    manualSaving || !manualToken.trim()
+                      ? 'bg-gray-700 text-gray-500 cursor-not-allowed'
+                      : 'bg-blue-600 hover:bg-blue-500 text-white'
+                  }`}>
+                  {manualSaving ? <><Loader2 size={14} className="animate-spin" /> Verifying…</> : 'Save & Start'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-3">

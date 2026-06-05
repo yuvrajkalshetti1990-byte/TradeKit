@@ -149,6 +149,33 @@ function formatTrig(raw: string | null | undefined): string {
   return TRIG_LABELS[raw] ?? raw;
 }
 
+function getPnlValue(value: string | number | null | undefined): number {
+  const n = typeof value === 'number' ? value : parseFloat(String(value ?? '0'));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function getPnlClass(value: string | number | null | undefined): 'bull' | 'bear' | 'neutral' {
+  const n = getPnlValue(value);
+  if (n > 0) return 'bull';
+  if (n < 0) return 'bear';
+  return 'neutral';
+}
+
+function getPnlTextClass(value: string | number | null | undefined): string {
+  const tone = getPnlClass(value);
+  if (tone === 'bull') return 'text-green-400';
+  if (tone === 'bear') return 'text-red-400';
+  return 'text-gray-400';
+}
+
+function formatPnlCurrency(value: string | number | null | undefined): string {
+  const n = getPnlValue(value);
+  const formatted = Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  if (n > 0) return `+₹${formatted}`;
+  if (n < 0) return `-₹${formatted}`;
+  return `₹${formatted}`;
+}
+
 const AccountSummary = ({
   className = "",
   index = "NIFTY",
@@ -644,8 +671,8 @@ const AccountSummary = ({
                 }`}
               >
                 {acc.name}
-                <span className={`ml-1 ${parseFloat(acc.dayPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                  ₹{parseFloat(acc.dayPnl).toLocaleString()}
+                <span className={`ml-1 ${getPnlTextClass(acc.dayPnl)}`}>
+                  {formatPnlCurrency(acc.dayPnl)}
                 </span>
               </div>
             ))}
@@ -870,14 +897,14 @@ const AccountSummary = ({
             </div>
             <div className="acct-kpi-cell">
               <span className="k">DAY P&amp;L</span>
-              <span className={`v${parseFloat(stats.dayPnl) >= 0 ? ' bull' : ' bear'}`}>
-                ₹{parseFloat(stats.dayPnl).toLocaleString()}
+              <span className={`v ${getPnlClass(stats.dayPnl)}`}>
+                {formatPnlCurrency(stats.dayPnl)}
               </span>
             </div>
             <div className="acct-kpi-cell">
               <span className="k">TOTAL P&amp;L</span>
-              <span className={`v${parseFloat(stats.totalPnl) >= 0 ? ' bull' : ' bear'}`}>
-                ₹{parseFloat(stats.totalPnl).toLocaleString()}
+              <span className={`v ${getPnlClass(stats.totalPnl)}`}>
+                {formatPnlCurrency(stats.totalPnl)}
               </span>
             </div>
             <div className="acct-kpi-cell">

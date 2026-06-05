@@ -279,6 +279,9 @@ body {
 .acct-kpi-cell { background: var(--bg-1); padding: 6px 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .acct-kpi-cell .k { font-size: 9.5px; color: var(--text-mid); letter-spacing: .08em; text-transform: uppercase; font-weight: 600; font-family: var(--tk-font-sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .acct-kpi-cell .v { font-family: var(--tk-font-mono); font-weight: 700; font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; color: var(--bull); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.acct-kpi-cell .v.bull { color: var(--bull); }
+.acct-kpi-cell .v.bear { color: var(--bear); }
+.acct-kpi-cell .v.neutral { color: var(--text-mid); }
 @media (max-width: 640px) { .acct-kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* P&L History strip */

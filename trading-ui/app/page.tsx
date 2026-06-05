@@ -116,7 +116,11 @@ export default function Home() {
     fetchQtpConfigStrikes(qtpIndex);
   }, [showQTPPopup, qtpIndex]);
 
-  const [qtpSelectedStrikes, setQtpSelectedStrikes] = useState<Record<string, boolean>>({});
+  // QTP-4: leg-aware selection. CE and PE are independent legs keyed by
+  // `${label}:${leg}` — selecting a CE tile never auto-selects its PE tile.
+  type QtpSelectedLeg = { label: string; strike: number; leg: 'CE' | 'PE' };
+  const [qtpSelectedLegs, setQtpSelectedLegs] = useState<Record<string, QtpSelectedLeg>>({});
+  const qtpLegKey = (label: string, leg: 'CE' | 'PE') => `${label}:${leg}`;
   const [qtpQty, setQtpQty] = useState('1');
   const [qtpPrice, setQtpPrice] = useState('');
   const [qtpMarketPrice, setQtpMarketPrice] = useState(true);
@@ -157,13 +161,14 @@ export default function Home() {
   const [saveAccountError, setSaveAccountError] = useState<string | null>(null);
   const dirtyAccountRef = useRef(false);
 
-  // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md)
-  const [niftyPrice, setNiftyPrice] = useState<number | null>(null);
-  const [niftyChangePercent, setNiftyChangePercent] = useState<number | null>(null);
+  // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md).
+  // NIFTY is displayed in the top TradeKit header (Navbar); this page command bar
+  // shows BankNifty / VIX only, so NIFTY price is no longer tracked here.
   const [bankNiftyPrice, setBankNiftyPrice] = useState<number | null>(null);
   const [bankNiftyChangePercent, setBankNiftyChangePercent] = useState<number | null>(null);
   const [vixPrice, setVixPrice] = useState<number | null>(null);
   const [vixChangePercent, setVixChangePercent] = useState<number | null>(null);
+  const [isRefreshingMarketData, setIsRefreshingMarketData] = useState(false);
   const [connected, setConnected] = useState(false);
 
   // Handle HDFC Sky OAuth callback: ?requestToken=xxx lands on this page
@@ -288,28 +293,44 @@ export default function Home() {
   // onward and does NOT gate on engineRunning or the 09:15 NORMAL_OPEN boundary, so the
   // header updates during PRE_OPEN_COLLECTION / PRE_OPEN_REFERENCE. Strategy entries are
   // still blocked by the backend until 09:15 — this display changes no trading behavior.
+  // Read-only loader shared by the 5s poll and the manual Refresh Market Data
+  // button. Updates header summary fields only; never touches engine/trade state.
+  const loadIndexQuotes = async () => {
+    const res = await fetch('/api/v1/market/index-quotes');
+    const out = await res.json();
+    if (out.status === 'success') {
+      const q = out.data?.quotes ?? {};
+      setBankNiftyPrice(q.bankNifty?.ltp ?? null);
+      setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
+      setVixPrice(q.vix?.ltp ?? null);
+      setVixChangePercent(q.vix?.changePercent ?? null);
+    }
+  };
+
   useEffect(() => {
-    const fetchIndexQuotes = async () => {
-      try {
-        const res = await fetch('/api/v1/market/index-quotes');
-        const out = await res.json();
-        if (out.status === 'success') {
-          const q = out.data?.quotes ?? {};
-          setNiftyPrice(q.nifty?.ltp ?? null);
-          setNiftyChangePercent(q.nifty?.changePercent ?? null);
-          setBankNiftyPrice(q.bankNifty?.ltp ?? null);
-          setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
-          setVixPrice(q.vix?.ltp ?? null);
-          setVixChangePercent(q.vix?.changePercent ?? null);
-        }
-      } catch (error) {
-        console.error('Error fetching index quotes:', error);
-      }
+    const tick = () => {
+      loadIndexQuotes().catch((error) => console.error('Error fetching index quotes:', error));
     };
-    fetchIndexQuotes();
-    const interval = setInterval(fetchIndexQuotes, 5000);
+    tick();
+    const interval = setInterval(tick, 5000);
     return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Manual Refresh Market Data — read-only quote refresh. Enabled regardless of
+  // market state / engineRunning / warmup / active trades. Disabled only while
+  // the request is in flight. Failure re-enables the button and never affects
+  // trading state.
+  const handleRefreshMarketData = async () => {
+    setIsRefreshingMarketData(true);
+    try {
+      await loadIndexQuotes();
+    } catch (error) {
+      console.error('Refresh Market Data failed:', error);
+    } finally {
+      setIsRefreshingMarketData(false);
+    }
+  };
 
   // Fetch Strategy Status
   useEffect(() => {
@@ -449,15 +470,6 @@ export default function Home() {
   const [qtpSubmitting, setQtpSubmitting] = useState(false);
   const [qtpResult, setQtpResult] = useState<string | null>(null);
 
-  const _qtpSelectedGroups = () => {
-    const groups = qtpConfigStrikes[qtpIndex] ?? [];
-    const selected = new Set<string>();
-    for (const group of groups) {
-      if (group.strikes.some(s => qtpSelectedStrikes[s])) selected.add(group.group);
-    }
-    return selected;
-  };
-
   const handleQTPEntry = async (direction: 'LONG' | 'SHORT') => {
     if (qtpSubmitting) return;
 
@@ -466,9 +478,10 @@ export default function Home() {
       return;
     }
 
-    const selectedGroups = _qtpSelectedGroups();
-    if (selectedGroups.size === 0) {
-      setQtpResult('❌ Select at least one strike before entering.');
+    // QTP-4: each selected CE/PE tile is one SINGLE_LEG trade.
+    const legs = Object.values(qtpSelectedLegs);
+    if (legs.length === 0) {
+      setQtpResult('❌ Select at least one CE/PE leg before entering.');
       return;
     }
 
@@ -483,13 +496,19 @@ export default function Home() {
     const created: string[] = [];
     const errors: string[] = [];
 
-    for (const label of selectedGroups) {
+    for (const { label, leg } of legs) {
+      const tag = `${label} ${leg}`;
       try {
+        // SINGLE_LEG payload (QTP-2 contract). symbol omitted — backend resolves
+        // the exact CE/PE Fyers symbol from runtime strike state. CE prices off
+        // ce_close, PE off pe_close (never combined straddle close).
         const body: Record<string, unknown> = {
           index: qtpIndex, label, direction, source: 'QTP',
           price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
           market_protection: qtpMarketProtection,
           lots: lotsVal,
+          instrument_type: 'SINGLE_LEG',
+          leg,
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
         const res = await fetch('/api/v1/manual-trades/entry', {
@@ -499,12 +518,12 @@ export default function Home() {
         });
         const data = await res.json();
         if (data.status === 'success') {
-          created.push(`${label} @ ₹${data.data.entry_price}`);
+          created.push(`${tag} @ ₹${data.data.entry_price}`);
         } else {
-          errors.push(`${label}: ${data.detail || data.message || 'Error'}`);
+          errors.push(`${tag}: ${data.detail || data.message || 'Error'}`);
         }
       } catch {
-        errors.push(`${label}: network error`);
+        errors.push(`${tag}: network error`);
       }
     }
 
@@ -513,31 +532,78 @@ export default function Home() {
     setQtpSubmitting(false);
   };
 
+  // QTP-4B: panel LX/SX resolves each selected CE/PE leg to its matching ACTIVE
+  // single-leg manual trade (fetched fresh at click time) and exits by
+  // manual_trade_id. It NEVER does a label+direction close for single-leg rows,
+  // and never touches STRADDLE rows.
   const handleQTPExit = async (direction: 'LONG' | 'SHORT') => {
     if (qtpSubmitting) return;
+    const action = direction === 'LONG' ? 'LX' : 'SX';
 
     if (qtpTriggerEnabled) {
       setQtpResult('❌ Trigger price PAPER simulation not implemented yet.');
       return;
     }
 
-    const selectedGroups = _qtpSelectedGroups();
-    if (selectedGroups.size === 0) {
-      setQtpResult(`❌ Select at least one strike before ${direction === 'LONG' ? 'LX' : 'SX'}.`);
+    const legs = Object.values(qtpSelectedLegs);
+    if (legs.length === 0) {
+      setQtpResult(`❌ Select at least one CE/PE leg before ${action}.`);
       return;
     }
 
     setQtpSubmitting(true);
     setQtpResult(null);
+
+    // Fetch active single-leg trades fresh so the match reflects current truth.
+    let activeTrades: Array<Record<string, unknown>> = [];
+    try {
+      const res = await fetch(`/api/v1/manual-trades?index=${qtpIndex}`);
+      const data = await res.json();
+      if (data.status === 'success') {
+        activeTrades = (data.data?.trades ?? []) as Array<Record<string, unknown>>;
+      } else {
+        setQtpResult(`❌ ${data.detail || data.message || 'Could not load active trades.'}`);
+        setQtpSubmitting(false);
+        return;
+      }
+    } catch {
+      setQtpResult('❌ Network error — could not load active trades.');
+      setQtpSubmitting(false);
+      return;
+    }
+
+    // Match each selected leg to exactly one ACTIVE single-leg trade.
+    const matchTradeId = (leg: QtpSelectedLeg): { id?: string; error?: string } => {
+      const tag = `${leg.label} ${leg.leg}`;
+      const matches = activeTrades.filter(t =>
+        (t.status === 'ACTIVE') &&
+        (t.instrument_type === 'SINGLE_LEG') &&
+        (t.label === leg.label) &&
+        (t.leg === leg.leg) &&
+        (t.direction === direction)
+      );
+      if (matches.length === 0) return { error: `No active ${direction} trade found for ${tag}` };
+      if (matches.length > 1) return { error: `Multiple active ${direction} trades found for ${tag}. Use the row Exit/BOOK button.` };
+      return { id: String(matches[0].manual_trade_id) };
+    };
+
     const closed: string[] = [];
     const errors: string[] = [];
+    let allSucceeded = true;
 
-    for (const label of selectedGroups) {
+    for (const leg of legs) {
+      const tag = `${leg.label} ${leg.leg}`;
+      const { id, error } = matchTradeId(leg);
+      if (error) {
+        errors.push(error);
+        allSucceeded = false;
+        continue;
+      }
       try {
         const body: Record<string, unknown> = {
-          index: qtpIndex, label, direction, source: 'QTP',
+          index: qtpIndex, label: leg.label, direction,
+          manual_trade_id: id, source: 'QTP',
           price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
-          market_protection: qtpMarketProtection,
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
         const res = await fetch('/api/v1/manual-trades/exit', {
@@ -548,17 +614,25 @@ export default function Home() {
         const data = await res.json();
         if (data.status === 'success') {
           const ct = data.data.closed_trades;
-          closed.push(`${label} @ ₹${ct[0]?.exit_price} (P&L ₹${ct[0]?.realized_pnl})`);
+          closed.push(`${tag} @ ₹${ct[0]?.exit_price} (P&L ₹${ct[0]?.realized_pnl})`);
         } else {
-          errors.push(`${label}: ${data.detail || data.message || 'Error'}`);
+          errors.push(`${tag}: ${data.detail || data.message || 'Error'}`);
+          allSucceeded = false;
         }
       } catch {
-        errors.push(`${label}: network error`);
+        errors.push(`${tag}: network error`);
+        allSucceeded = false;
       }
     }
 
-    if (closed.length > 0) setQtpResult(`✅ PAPER ${direction === 'LONG' ? 'LX' : 'SX'} — ${closed.join(', ')}`);
-    if (errors.length > 0) setQtpResult(prev => `${prev ? prev + '\n' : ''}❌ ${errors.join('; ')}`);
+    const parts: string[] = [];
+    if (closed.length > 0) parts.push(`✅ Exited ${closed.length} trade${closed.length > 1 ? 's' : ''} — ${closed.join(', ')}`);
+    if (errors.length > 0) parts.push(`❌ ${errors.join('; ')}`);
+    setQtpResult(parts.join('\n'));
+
+    // Clear selection only when every selected leg exited cleanly; otherwise keep
+    // it so the user can adjust the legs that failed.
+    if (allSucceeded) setQtpSelectedLegs({});
     setQtpSubmitting(false);
   };
 
@@ -566,8 +640,115 @@ export default function Home() {
     return null; // Prevent hydration mismatch
   }
 
+  // Dashboard view tabs — rendered in the top TradeKit header next to the title.
+  // Same activeTab state + setActiveTab handler; only the render location moved.
+  const navTabs = (
+    <div className="flex gap-1 bg-gray-800 rounded-lg p-1 ml-2">
+      <button
+        onClick={() => setActiveTab('dashboard')}
+        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'dashboard'
+            ? 'bg-blue-600 text-white'
+            : 'text-gray-300 hover:text-white hover:bg-gray-700'
+          }`}
+      >
+        📋 Dashboard
+      </button>
+      <button
+        onClick={() => setActiveTab('charts')}
+        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'charts'
+            ? 'bg-blue-600 text-white'
+            : 'text-gray-300 hover:text-white hover:bg-gray-700'
+          }`}
+      >
+        📊 Charts
+      </button>
+      <button
+        onClick={() => setActiveTab('history')}
+        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'history'
+            ? 'bg-blue-600 text-white'
+            : 'text-gray-300 hover:text-white hover:bg-gray-700'
+          }`}
+      >
+        🗂 History
+      </button>
+      <button
+        onClick={() => setActiveTab('validation')}
+        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
+            ? 'bg-blue-600 text-white'
+            : 'text-gray-300 hover:text-white hover:bg-gray-700'
+          }`}
+      >
+        ⚖️ Validation
+      </button>
+    </div>
+  );
+
+  // Dashboard market/engine summary — appended after NIFTY in the header pill so
+  // NIFTY / BANKNIFTY / VIX stay adjacent, then engine status, then timeframe.
+  const navSummary = (
+    <>
+      <div>
+        <span style={{ color: 'var(--text-mid)' }}>BANK NIFTY: </span>
+        <span style={{ color: bankNiftyPrice ? 'var(--accent)' : 'var(--text-lo)', fontFamily: 'JetBrains Mono, monospace', fontWeight: bankNiftyPrice ? 600 : 400 }}>
+          {bankNiftyPrice?.toLocaleString('en-IN') || '--'}
+        </span>
+      </div>
+      <span style={{ color: 'var(--line)' }}>|</span>
+      <div>
+        <span style={{ color: 'var(--text-mid)' }}>VIX: </span>
+        <span style={{ color: vixPrice ? 'var(--amber)' : 'var(--text-lo)', fontFamily: 'JetBrains Mono, monospace', fontWeight: vixPrice ? 600 : 400 }}>
+          {vixPrice?.toFixed(2) || '--'}
+        </span>
+      </div>
+      <span style={{ color: 'var(--line)' }}>|</span>
+      {/* Engine Status Badge — safety-critical, color-coded */}
+      {strategyStatus === null ? (
+        <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Loading engine status">
+          ◌ LOADING
+        </span>
+      ) : strategyStatus.engineRunning ? (
+        strategyStatus.isWarmingUp ? (
+          <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse" title="Engine is gathering data bars">
+            ⏳ WARMING UP
+          </span>
+        ) : strategyStatus.marketOpen ? (
+          <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
+            ● PAPER · Live Data
+          </span>
+        ) : (
+          <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
+            🌙 MARKET CLOSED
+          </span>
+        )
+      ) : strategyStatus.invariant_breach ? (
+        <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine halted — invariant breach">
+          ● HALTED
+        </span>
+      ) : (
+        <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Engine is stopped">
+          ■ STOPPED
+        </span>
+      )}
+      <span style={{ color: 'var(--line)' }}>|</span>
+      {/* Timeframe Selector */}
+      <div className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold">
+        <span className="text-[10px] opacity-70">TF:</span>
+        <select
+          value={timeframe}
+          onChange={(e) => handleTimeframeChange(e.target.value)}
+          className="bg-transparent border-none focus:outline-none text-xs cursor-pointer"
+        >
+          <option value="1" className="bg-[#1e293b]">1m</option>
+          <option value="3" className="bg-[#1e293b]">3m</option>
+          <option value="5" className="bg-[#1e293b]">5m</option>
+          <option value="15" className="bg-[#1e293b]">15m</option>
+        </select>
+      </div>
+    </>
+  );
+
   return (
-    <MainLayout>
+    <MainLayout headerNav={navTabs} headerSummary={navSummary}>
       <div
         className="bg-[#0b1220] min-h-screen text-white p-1 select-none"
         onMouseMove={handleMouseMove}
@@ -575,277 +756,187 @@ export default function Home() {
         onMouseLeave={handleMouseUp}
       >
 
-        {/* Header Controls */}
-        <div className="mb-2 flex flex-wrap gap-3 items-center justify-between">
-          <div className="flex items-center gap-4">
-            {/* Status Bar - moved from bottom */}
-            <div className="flex items-center gap-4 text-xs text-gray-400">
-              <span>📅 {mounted ? new Date().toLocaleDateString('en-GB') : '--'}</span>
-              <span>🕐 Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}</span>
-              <div className="flex items-center gap-1">
-                <div className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
-                <span className={connected ? 'text-green-400' : 'text-red-400'}>
-                  {connected ? 'Connected' : 'Disconnected'}
-                </span>
-              </div>
-            </div>
-            <div className="hidden lg:flex items-center gap-4 text-xs">
-              <span className="text-white">NIFTY:{' '}
-                {niftyPrice ? (
-                  <span className={niftyChangePercent !== null && niftyChangePercent >= 0 ? 'text-green-400' : 'text-red-400'}>
-                    {niftyPrice.toLocaleString('en-IN')} ({niftyChangePercent !== null && niftyChangePercent >= 0 ? '+' : ''}{niftyChangePercent ?? 0}%)
-                  </span>
-                ) : (
-                  <span className="text-gray-500">--</span>
-                )}
+        {/* Mobile mini status — Navbar's date/connection pill is hidden below md,
+            so keep a slim status line for small screens only. */}
+        <div className="flex md:hidden items-center gap-3 text-xs text-gray-400 mb-2">
+          <span>📅 {mounted ? new Date().toLocaleDateString('en-GB') : '--'}</span>
+          <span>🕐 {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}</span>
+          <div className="flex items-center gap-1">
+            <div className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
+            <span className={connected ? 'text-green-400' : 'text-red-400'}>
+              {connected ? 'Connected' : 'Disconnected'}
+            </span>
+          </div>
+        </div>
+
+        {/* Command + workspace bar (desktop). The TradeKit header now owns the view
+            tabs and the full market/engine summary (date / Fyers / PAPER / NIFTY /
+            BANKNIFTY / VIX / status / TF). LEFT workspace = muted Last Data chip +
+            T.MTM (ACCOUNT) panel; RIGHT = engine + action cluster. Index
+            NIFTY/SENSEX/BANKNIFTY tabs sit directly above the strike table. */}
+        <div className="hidden lg:flex items-start justify-between gap-3 mb-3">
+
+          {/* LEFT workspace */}
+          <div className="flex flex-col gap-2 min-w-0 flex-1">
+
+            {/* Last Data — compact muted freshness chip. View tabs, engine status,
+                timeframe and BankNifty/VIX now live in the top TradeKit header. */}
+            <div className="flex items-center">
+              <span
+                className="inline-flex items-center gap-1 text-[11px] text-gray-500 bg-gray-800/40 border border-gray-700/50 rounded px-2 py-0.5"
+                title="Time of the most recent live data bar received from the engine (set once per 3-min candle). Shows Waiting… until the first bar arrives."
+              >
+                ⏱ Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}
               </span>
-
-              {/* Status Badge */}
-              <div className="flex items-center gap-2">
-                {strategyStatus === null ? (
-                  <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Loading engine status">
-                    ◌ LOADING
-                  </span>
-                ) : strategyStatus.engineRunning ? (
-                  strategyStatus.isWarmingUp ? (
-                    <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse" title="Engine is gathering data bars">
-                      ⏳ WARMING UP
-                    </span>
-                  ) : strategyStatus.marketOpen ? (
-                    <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
-                      ● PAPER · Live Data
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
-                      🌙 MARKET CLOSED
-                    </span>
-                  )
-                ) : strategyStatus.invariant_breach ? (
-                  <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine halted — invariant breach">
-                    ● HALTED
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Engine is stopped">
-                    ■ STOPPED
-                  </span>
-                )}
-              </div>
-
-              {/* Timeframe Selector */}
-              <div className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold">
-                <span className="text-[10px] opacity-70">TF:</span>
-                <select
-                  value={timeframe}
-                  onChange={(e) => handleTimeframeChange(e.target.value)}
-                  className="bg-transparent border-none focus:outline-none text-xs cursor-pointer"
-                >
-                  <option value="1" className="bg-[#1e293b]">1m</option>
-                  <option value="3" className="bg-[#1e293b]">3m</option>
-                  <option value="5" className="bg-[#1e293b]">5m</option>
-                  <option value="15" className="bg-[#1e293b]">15m</option>
-                </select>
-              </div>
-
-              <span className="text-white">BANK NIFTY: <span className={bankNiftyPrice ? "text-blue-400 font-bold" : "text-gray-500"}>{bankNiftyPrice?.toLocaleString('en-IN') || '--'}</span></span>
-              <span className="text-white">VIX: <span className={vixPrice ? "text-orange-400 font-bold" : "text-gray-500"}>{vixPrice?.toFixed(2) || '--'}</span></span>
             </div>
 
-            {/* View Switcher */}
-            <div className="hidden lg:flex gap-1 bg-gray-800 rounded-lg p-1">
-              <button
-                onClick={() => setActiveTab('dashboard')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'dashboard'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
+            {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined.
+                Moved into the left workspace (replaces low-value Last Data space). */}
+            <div className="tmtm-pill min-w-0 self-start">
+              {/* Row 1: label + display values + toggle */}
+              <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                <div className="flex flex-col">
+                  <span className="text-gray-300 font-bold text-[9px] tracking-wider">T.MTM (ACCOUNT)</span>
+                  <span className="text-gray-500 text-[8px]">Strategy + Manual/QTP</span>
+                </div>
+                <span className={`font-bold tabular-nums ${
+                  !mtmSummary ? 'text-gray-500' :
+                  mtmSummary.account.protection.halted ? 'text-red-400' :
+                  mtmSummary.account.totalMtm >= 0 ? 'text-green-400' : 'text-red-400'
+                }`}>
+                  {mtmSummary ? (mtmSummary.account.totalMtm >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.account.totalMtm).toLocaleString('en-IN') : '—'}
+                </span>
+                {mtmSummary && (
+                  <>
+                    <span className="text-gray-500 whitespace-nowrap">
+                      Pk <span className="text-blue-400">₹{Math.round(mtmSummary.account.protection.highestMtm).toLocaleString('en-IN')}</span>
+                    </span>
+                    {mtmSummary.account.protection.activeStop != null && (
+                      <span className="text-gray-500 whitespace-nowrap">
+                        Stop <span className="text-orange-400">₹{Math.round(mtmSummary.account.protection.activeStop).toLocaleString('en-IN')}</span>
+                      </span>
+                    )}
+                  </>
+                )}
+                <button
+                  onClick={() => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, enabled: !c.enabled })); }}
+                  className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                    accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
                   }`}
+                >
+                  {accountTopCfg.enabled ? '● ON' : '○ OFF'}
+                </button>
+                {mtmSummary?.account?.protection?.halted && (
+                  <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
+                )}
+              </div>
+              {/* Row 1.5: saved protection config */}
+              {mtmSummary?.account?.savedConfig && (
+                <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
+                  <span className="text-gray-600">Saved:</span>
+                  <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
+                  <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.account.savedConfig.trailTrigger != null ? '₹' + mtmSummary.account.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
+                  <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.account.savedConfig.trailJump != null ? '₹' + mtmSummary.account.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
+                  <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
+                </div>
+              )}
+              {/* Row 2: editable config inputs + save/reset */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <div className="flex items-center gap-1">
+                  <span className="text-gray-500">Target</span>
+                  <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
+                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
+                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-gray-500">Trigger</span>
+                  <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
+                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
+                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-gray-500">Jump</span>
+                  <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
+                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
+                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-gray-500">SL</span>
+                  <input type="number" value={accountTopCfg.mtmSl}
+                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
+                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                </div>
+                <button
+                  onClick={saveAccountMtm}
+                  disabled={savingAccount}
+                  className="btn-save disabled:opacity-50"
+                >
+                  {savingAccount ? '…' : 'SAVE'}
+                </button>
+                <button
+                  onClick={resetAccountMtm}
+                  disabled={resettingAccount}
+                  className="btn-reset disabled:opacity-50"
+                  title="Reset ACCOUNT MTM state (clears halt, peak, stop)"
+                >
+                  {resettingAccount ? '…' : 'RESET'}
+                </button>
+                {saveAccountError && (
+                  <span className="text-[9px] text-red-400">{saveAccountError}</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT command cluster — Row 1 Start/Stop · Row 2 Square Off All · Row 3 QTP | Refresh */}
+          <div className="flex flex-col items-end gap-2 flex-shrink-0">
+            {/* Row 1: Start/Stop Engine (primary) */}
+            <StartupOrchestrator
+              compact
+              selectedIndex={selectedIndex}
+              onStatusChange={(running) => setEngineRunning(running)}
+            />
+
+            {/* Row 2: Square Off All (disabled/handler unchanged) */}
+            <button
+              disabled
+              title="Paper square-off backend ownership pending. No broker orders are placed."
+              className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center gap-2"
+            >
+              ⚡ Square Off All
+            </button>
+
+            {/* Row 3: QTP | Refresh Market Data */}
+            <div className="flex items-center gap-2 justify-end">
+              <button
+                onClick={() => {
+                  setQtpPosition({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
+                  setShowQTPPopup(true);
+                }}
+                title="Future PAPER manual entry panel. LIVE orders are not supported yet."
+                className="qtp-cta flex items-center gap-2"
               >
-                📋 Dashboard
+                🎯 QTP
               </button>
+
               <button
-                onClick={() => setActiveTab('charts')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'charts'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                  }`}
+                onClick={handleRefreshMarketData}
+                disabled={isRefreshingMarketData}
+                title="Read-only: fetches fresh NIFTY / BankNifty / VIX quotes. Does not restart the engine or change trades. Works after market close (shows stale/closed data honestly)."
+                className={`ghostbtn flex items-center gap-2 ${isRefreshingMarketData ? 'cursor-not-allowed opacity-50' : ''}`}
               >
-                📊 Charts
-              </button>
-              <button
-                onClick={() => setActiveTab('history')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'history'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                  }`}
-              >
-                🗂 History
-              </button>
-              <button
-                onClick={() => setActiveTab('validation')}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-gray-300 hover:text-white hover:bg-gray-700'
-                  }`}
-              >
-                ⚖️ Validation
+                🔄 {isRefreshingMarketData ? 'Refreshing…' : 'Refresh Market Data'}
               </button>
             </div>
           </div>
         </div>
 
-        {/* NEW Startup Orchestrator - One-Click Beginner Flow */}
-        <div className="mb-6">
+        {/* Mobile / tablet engine control — full card (compact bar is desktop-only) */}
+        <div className="lg:hidden mb-3">
           <StartupOrchestrator
             selectedIndex={selectedIndex}
             onStatusChange={(running) => setEngineRunning(running)}
           />
-        </div>
-
-        {/* Auto Action Buttons - Desktop (below header) */}
-        <div className="hidden lg:flex flex-wrap gap-2 mb-2 items-center">
-          {/* Index Selector */}
-          <div className="seg-dark">
-            {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
-              <button
-                key={index}
-                onClick={() => setSelectedIndex(index)}
-                className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
-                    ? 'text-white'
-                    : ''
-                  }`}
-                style={selectedIndex === index
-                  ? { background: 'var(--accent)' }
-                  : { color: 'var(--text-mid)' }}
-              >
-                {index}
-              </button>
-            ))}
-          </div>
-
-
-          {/* Square Off All */}
-          <button
-            disabled
-            title="Paper square-off backend ownership pending. No broker orders are placed."
-            className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center gap-2"
-          >
-            ⚡ Square Off All
-          </button>
-
-          {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined */}
-          <div className="tmtm-pill min-w-0">
-            {/* Row 1: label + display values + toggle */}
-            <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-              <div className="flex flex-col">
-                <span className="text-gray-300 font-bold text-[9px] tracking-wider">T.MTM (ACCOUNT)</span>
-                <span className="text-gray-500 text-[8px]">Strategy + Manual/QTP</span>
-              </div>
-              <span className={`font-bold tabular-nums ${
-                !mtmSummary ? 'text-gray-500' :
-                mtmSummary.account.protection.halted ? 'text-red-400' :
-                mtmSummary.account.totalMtm >= 0 ? 'text-green-400' : 'text-red-400'
-              }`}>
-                {mtmSummary ? (mtmSummary.account.totalMtm >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.account.totalMtm).toLocaleString('en-IN') : '—'}
-              </span>
-              {mtmSummary && (
-                <>
-                  <span className="text-gray-500 whitespace-nowrap">
-                    Pk <span className="text-blue-400">₹{Math.round(mtmSummary.account.protection.highestMtm).toLocaleString('en-IN')}</span>
-                  </span>
-                  {mtmSummary.account.protection.activeStop != null && (
-                    <span className="text-gray-500 whitespace-nowrap">
-                      Stop <span className="text-orange-400">₹{Math.round(mtmSummary.account.protection.activeStop).toLocaleString('en-IN')}</span>
-                    </span>
-                  )}
-                </>
-              )}
-              <button
-                onClick={() => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, enabled: !c.enabled })); }}
-                className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
-                  accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
-                }`}
-              >
-                {accountTopCfg.enabled ? '● ON' : '○ OFF'}
-              </button>
-              {mtmSummary?.account?.protection?.halted && (
-                <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
-              )}
-            </div>
-            {/* Row 1.5: saved protection config */}
-            {mtmSummary?.account?.savedConfig && (
-              <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
-                <span className="text-gray-600">Saved:</span>
-                <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
-                <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.account.savedConfig.trailTrigger != null ? '₹' + mtmSummary.account.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
-                <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.account.savedConfig.trailJump != null ? '₹' + mtmSummary.account.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
-                <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
-              </div>
-            )}
-            {/* Row 2: editable config inputs + save/reset */}
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <div className="flex items-center gap-1">
-                <span className="text-gray-500">Target</span>
-                <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
-                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
-                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-              </div>
-              <div className="flex items-center gap-1">
-                <span className="text-gray-500">Trigger</span>
-                <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
-                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
-                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-              </div>
-              <div className="flex items-center gap-1">
-                <span className="text-gray-500">Jump</span>
-                <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
-                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
-                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-              </div>
-              <div className="flex items-center gap-1">
-                <span className="text-gray-500">SL</span>
-                <input type="number" value={accountTopCfg.mtmSl}
-                  onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
-                  className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-              </div>
-              <button
-                onClick={saveAccountMtm}
-                disabled={savingAccount}
-                className="btn-save disabled:opacity-50"
-              >
-                {savingAccount ? '…' : 'SAVE'}
-              </button>
-              <button
-                onClick={resetAccountMtm}
-                disabled={resettingAccount}
-                className="btn-reset disabled:opacity-50"
-                title="Reset ACCOUNT MTM state (clears halt, peak, stop)"
-              >
-                {resettingAccount ? '…' : 'RESET'}
-              </button>
-              {saveAccountError && (
-                <span className="text-[9px] text-red-400">{saveAccountError}</span>
-              )}
-            </div>
-          </div>
-
-          {/* QTP Button */}
-          <button
-            onClick={() => {
-              setQtpPosition({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
-              setShowQTPPopup(true);
-            }}
-            title="Future PAPER manual entry panel. LIVE orders are not supported yet."
-            className="qtp-cta flex items-center gap-2"
-          >
-            🎯 QTP
-          </button>
-
-          <button
-            disabled
-            title="Future action: requests fresh backend market-data snapshot. Does not restart engine or change trades."
-            className="ghostbtn cursor-not-allowed opacity-50 flex items-center gap-2"
-          >
-            🔄 Refresh Market Data
-          </button>
         </div>
 
         {/* Mobile / Tablet Action Bar — index selector + QTP only */}
@@ -885,6 +976,27 @@ export default function Home() {
             <>
               {/* Trading Tables Section */}
               <div>
+                {/* Index Selector — sits directly above the main strike table */}
+                <div className="flex mb-2">
+                  <div className="seg-dark">
+                    {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
+                      <button
+                        key={index}
+                        onClick={() => setSelectedIndex(index)}
+                        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
+                            ? 'text-white'
+                            : ''
+                          }`}
+                        style={selectedIndex === index
+                          ? { background: 'var(--accent)' }
+                          : { color: 'var(--text-mid)' }}
+                      >
+                        {index}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Strike Prices Table and Account Summary - Side by Side */}
                 <div className="flex gap-2 mb-2">
                   {/* Strike Prices Table - Left (60%) */}
@@ -1026,7 +1138,7 @@ export default function Home() {
                       <button
                         onClick={() => handleQTPExit('LONG')}
                         disabled={qtpSubmitting}
-                        title="Closes active PAPER long trade at current backend LTP. No broker order is placed."
+                        title="Exits the selected CE/PE leg's active PAPER long trade by trade id at current leg LTP. No broker order."
                         className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                         style={{ background: 'color-mix(in oklch, var(--bull) 18%, var(--bg-2))', color: 'var(--bull)', border: '1px solid color-mix(in oklch, var(--bull) 35%, var(--line))' }}
                       >
@@ -1044,7 +1156,7 @@ export default function Home() {
                       <button
                         onClick={() => handleQTPExit('SHORT')}
                         disabled={qtpSubmitting}
-                        title="Closes active PAPER short trade at current backend LTP. No broker order is placed."
+                        title="Exits the selected CE/PE leg's active PAPER short trade by trade id at current leg LTP. No broker order."
                         className="py-2.5 rounded-md font-bold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                         style={{ background: 'color-mix(in oklch, var(--bear) 18%, var(--bg-2))', color: 'var(--bear)', border: '1px solid color-mix(in oklch, var(--bear) 35%, var(--line))' }}
                       >
@@ -1062,7 +1174,7 @@ export default function Home() {
                       value={qtpIndex}
                       onChange={(e) => {
                         setQTPIndex(e.target.value);
-                        setQtpSelectedStrikes({});
+                        setQtpSelectedLegs({});
                       }}
                       className="w-full rounded-md px-3 py-2 text-sm focus:outline-none"
                       style={{ background: 'var(--bg-3)', border: '1px solid var(--line)', color: 'var(--text-hi)' }}
@@ -1149,7 +1261,7 @@ export default function Home() {
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-mid)' }}>
-                      Strikes ({Object.values(qtpSelectedStrikes).filter(Boolean).length} selected)
+                      Legs ({Object.keys(qtpSelectedLegs).length} selected)
                     </div>
                   </div>
                   <div style={{ background: 'var(--bg-1)', border: '1px solid var(--line)', borderRadius: 6, padding: 8, maxHeight: 280, overflowY: 'auto' }}>
@@ -1160,13 +1272,19 @@ export default function Home() {
                           const tag = TAG_MAP[group.group] ?? group.group;
                           const isAtm = group.group === 'S3';
                           return group.strikes.map((strike, si) => {
-                            const leg = si === 0 ? 'CE' : 'PE';
-                            const on = !!qtpSelectedStrikes[strike];
+                            const leg: 'CE' | 'PE' = si === 0 ? 'CE' : 'PE';
+                            const key = qtpLegKey(group.group, leg);
+                            const on = !!qtpSelectedLegs[key];
                             return (
                               <div
-                                key={strike}
+                                key={key}
                                 role="button"
-                                onClick={() => setQtpSelectedStrikes(prev => ({ ...prev, [strike]: !prev[strike] }))}
+                                onClick={() => setQtpSelectedLegs(prev => {
+                                  const next = { ...prev };
+                                  if (next[key]) delete next[key];
+                                  else next[key] = { label: group.group, strike: parseFloat(strike), leg };
+                                  return next;
+                                })}
                                 style={{
                                   display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                                   padding: '6px 8px',
@@ -1202,16 +1320,21 @@ export default function Home() {
                   <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                     <button
                       onClick={() => {
-                        const all: Record<string, boolean> = {};
-                        (qtpConfigStrikes[qtpIndex] ?? []).forEach(g => g.strikes.forEach(s => { all[s] = true; }));
-                        setQtpSelectedStrikes(all);
+                        const all: Record<string, QtpSelectedLeg> = {};
+                        (qtpConfigStrikes[qtpIndex] ?? []).forEach(g =>
+                          g.strikes.forEach((s, si) => {
+                            const leg: 'CE' | 'PE' = si === 0 ? 'CE' : 'PE';
+                            all[qtpLegKey(g.group, leg)] = { label: g.group, strike: parseFloat(s), leg };
+                          })
+                        );
+                        setQtpSelectedLegs(all);
                       }}
                       className="ghostbtn"
                       style={{ fontSize: 11, padding: '4px 10px' }}>
                       Select all
                     </button>
                     <button
-                      onClick={() => setQtpSelectedStrikes({})}
+                      onClick={() => setQtpSelectedLegs({})}
                       className="ghostbtn"
                       style={{ fontSize: 11, padding: '4px 10px' }}>
                       Clear

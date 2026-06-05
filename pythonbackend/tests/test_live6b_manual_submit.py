@@ -1,0 +1,605 @@
+"""
+LIVE-6B tests — Manual controlled Zerodha real-submit test path.
+
+All broker calls are mocked. No real order is placed. No network call is made.
+Tests cover: env gate, confirmation gate, rejected order shapes, reconciliation
+block, active-order block, mocked submit lifecycle, ambiguous submit,
+DB-write failure after broker success, cancel lifecycle, ambiguous cancel,
+and StrategyRunner isolation.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.adapters import zerodha_live_adapter as zla
+
+FIXTURE = Path(__file__).parent / "fixtures" / "zerodha_instruments_sample.csv"
+
+# ── Shared helpers ────────────────────────────────────────────────────────────
+
+VALID_CONFIRM = zla.REQUIRED_CONFIRMATION_TEXT
+BAD_CONFIRM = "wrong_text"
+
+# Mocked Kite success response
+_MOCK_BROKER_ORDER_ID = "KITE123456"
+_MOCK_PLACE_SUCCESS: tuple[int, dict[str, Any]] = (
+    200,
+    {"status": "success", "data": {"order_id": _MOCK_BROKER_ORDER_ID}},
+)
+_MOCK_PLACE_AMBIGUOUS: tuple[int, dict[str, Any]] = (
+    500,
+    {"status": "error", "message": "internal error"},
+)
+_MOCK_CANCEL_SUCCESS: tuple[int, dict[str, Any]] = (
+    200,
+    {"status": "success", "data": {"order_id": _MOCK_BROKER_ORDER_ID}},
+)
+_MOCK_CANCEL_AMBIGUOUS: tuple[int, dict[str, Any]] = (
+    503,
+    {"status": "error", "message": "gateway timeout"},
+)
+
+
+def _mock_post(response: tuple[int, dict[str, Any]]):
+    """Return a callable that returns the given (status_code, body) tuple."""
+    def _caller(url, headers, form_data):
+        return response
+    return _caller
+
+
+def _mock_delete(response: tuple[int, dict[str, Any]]):
+    def _caller(url, headers):
+        return response
+    return _caller
+
+
+def _submit_kwargs(**overrides) -> dict[str, Any]:
+    base: dict[str, Any] = dict(
+        underlying="NIFTY",
+        expiry=date(2026, 6, 9),
+        strike=23300.0,
+        option_type="CE",
+        limit_price=1.00,
+        lots=1,
+        product="MIS",
+        validity="DAY",
+        api_key="testkey",
+        access_token="testtoken",
+        confirmation=VALID_CONFIRM,
+        source=zla.MANUAL_SUBMIT_SOURCE,
+        master_path=FIXTURE,
+        http_post=_mock_post(_MOCK_PLACE_SUCCESS),
+    )
+    base.update(overrides)
+    return base
+
+
+@pytest.fixture()
+async def db(tmp_path, monkeypatch):
+    """Throwaway DB + env gate enabled + mocked Kite profile."""
+    import db.database as dbase
+    monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "live6b.db")
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    await dbase.init_db()
+
+    # Patch validate_zerodha_profile to return VALID (avoids real network call).
+    from app.adapters import zerodha_auth as za
+    from app.adapters.zerodha_auth import ZerodhaProfileValidationResult, VALID
+    monkeypatch.setattr(
+        za, "validate_zerodha_profile",
+        lambda account, **kw: ZerodhaProfileValidationResult(
+            status=VALID, user_id="U1", broker="ZERODHA",
+        ),
+    )
+    # Patch resolver_readiness to return READY.
+    import app.adapters.zerodha_resolver as zr
+    monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
+
+    return dbase
+
+
+# ── Helper: insert a live_order and advance to a blocking state ───────────────
+
+async def _make_blocking_order(status: str = "SUBMITTED") -> str:
+    import db.live_models as lm
+    oid = await lm.insert_live_order({
+        "execution_broker": "ZERODHA",
+        "broker_symbol": "NIFTY2660923300CE",
+        "order_side": "BUY", "transaction_type": "BUY",
+        "order_type": "LIMIT", "product_type": "MIS", "validity": "DAY",
+        "requested_qty": 65, "pending_qty": 65, "status": "CREATED",
+    })
+    import db.live_models as lm2
+    if status == "SUBMITTED":
+        await lm2.update_live_order_status(oid, "SUBMITTING")
+        await lm2.update_live_order_status(
+            oid, "SUBMITTED", extra={"broker_order_id": "EXISTING123"},
+        )
+    elif status == "UNKNOWN":
+        await lm2.update_live_order_status(
+            oid, "UNKNOWN",
+            extra={"reconciliation_status": "RECONCILIATION_REQUIRED",
+                   "reconciliation_reason": "TEST"},
+        )
+    return oid
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 1. Env gate disabled
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_gate_env_disabled(monkeypatch):
+    """When env gate is false, no broker call and no DB write."""
+    monkeypatch.delenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, raising=False)
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "false")
+    called = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=lambda u, h, d: called.append(1) or (200, {}))
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_TEST_DISABLED
+    assert r["sendOrder"] is False
+    assert called == [], "broker must not be called when gate is disabled"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 2. Bad confirmation text
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_bad_confirmation_rejected(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    called = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(
+            confirmation=BAD_CONFIRM,
+            http_post=lambda u, h, d: called.append(1) or (200, {}),
+        )
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BAD_CONFIRMATION
+    assert called == []
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 3. Rejected order shapes
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_wrong_source_rejected(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(source="STRATEGY")
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BAD_SOURCE
+
+
+@pytest.mark.asyncio
+async def test_lots_not_1_rejected(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(lots=2))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BAD_LOTS
+
+
+@pytest.mark.asyncio
+async def test_unsupported_underlying_rejected(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(underlying="BANKNIFTY"))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BAD_UNDERLYING
+
+
+@pytest.mark.asyncio
+async def test_non_tick_aligned_price_rejected(monkeypatch, tmp_path):
+    """Price not aligned to 0.05 tick must be rejected."""
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    from app.adapters import zerodha_auth as za
+    from app.adapters.zerodha_auth import ZerodhaProfileValidationResult, VALID
+    monkeypatch.setattr(
+        za, "validate_zerodha_profile",
+        lambda account, **kw: ZerodhaProfileValidationResult(status=VALID, broker="ZERODHA"),
+    )
+    import app.adapters.zerodha_resolver as zr
+    monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(limit_price=1.03)  # 1.03 / 0.05 = 20.6 → not aligned
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BAD_TICK
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 4. Reconciliation blocking state
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_reconciliation_blocked(db, monkeypatch):
+    import db.live_models as lm
+    await lm.save_reconciliation_state({
+        "broker": "ZERODHA",
+        "status": "BLOCKING",
+        "reason": "open_unknown_orders",
+    })
+    called = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=lambda u, h, d: called.append(1) or (200, {}))
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_RECONCILIATION_BLOCKED
+    assert called == []
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 5. Active live_order in blocking state
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_active_order_blocks_submit(db):
+    await _make_blocking_order("SUBMITTED")
+    called = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=lambda u, h, d: called.append(1) or (200, {}))
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS
+    assert called == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_order_blocks_submit(db):
+    await _make_blocking_order("UNKNOWN")
+    called = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=lambda u, h, d: called.append(1) or (200, {}))
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS
+    assert called == []
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 6. Successful mocked submit
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_mocked_submit_happy_path(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append({"url": url, "form": form_data})
+        return _MOCK_PLACE_SUCCESS
+
+    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    # One broker call only.
+    assert len(calls) == 1, "exactly one broker call"
+    assert calls[0]["url"] == zla._KITE_PLACE_ORDER_URL
+    form = calls[0]["form"]
+    assert form["transaction_type"] == "BUY"
+    assert form["order_type"] == "LIMIT"
+    assert form["product"] == "MIS"
+    assert form["quantity"] == "65"
+    assert form["price"] == "1.0"
+    assert form["exchange"] == "NFO"
+    assert form["tradingsymbol"] == "NIFTY2660923300CE"
+
+    # Result shape.
+    assert r["accepted"] is True
+    assert r["status"] in ("ACKNOWLEDGED", "SUBMITTED")
+    assert r["brokerOrderId"] == _MOCK_BROKER_ORDER_ID
+    live_id = r["live_order_id"]
+    assert live_id
+
+    # DB state.
+    import db.live_models as lm
+    order = await lm.get_live_orders_for_trade(None)  # no trade_id in this path
+    # Fetch by live_order_id directly.
+    import db.database as dbase
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT * FROM live_orders WHERE id = ?", (live_id,)) as c:
+            row = dict(await c.fetchone())
+    assert row["broker_order_id"] == _MOCK_BROKER_ORDER_ID
+    assert row["status"] in ("ACKNOWLEDGED", "SUBMITTED")
+    assert row["filled_qty"] == 0  # no fills
+    assert row["pending_qty"] == 65
+
+    # Events.
+    events = [e["event_type"] for e in await lm.get_live_order_events(trade_id=None)]
+    # Should contain the transition events (filter by live_order_id).
+    all_evs = await lm.get_live_order_events()
+    ev_types = [e["event_type"] for e in all_evs if e.get("live_order_id") == live_id]
+    assert "ORDER_SUBMITTING" in ev_types
+    assert "ORDER_SUBMITTED" in ev_types
+
+    # No broker fills written.
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT COUNT(*) FROM broker_fills") as c:
+            fills = (await c.fetchone())[0]
+    assert fills == 0
+
+    # No secrets in stored raw_request_json.
+    assert "testkey" not in row.get("raw_request_json", "")
+    assert "testtoken" not in row.get("raw_request_json", "")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 7. Ambiguous broker response → UNKNOWN + reconciliation required
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_ambiguous_submit_sets_unknown(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append(True)
+        return _MOCK_PLACE_AMBIGUOUS
+
+    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert len(calls) == 1, "exactly one broker call even on failure"
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_BROKER_AMBIGUOUS
+    assert r.get("reconciliationRequired") is True
+    assert r.get("sendOrder") is False
+
+    # DB: order must be UNKNOWN with reconciliation_status set.
+    live_id = r["live_order_id"]
+    import db.database as dbase
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT * FROM live_orders WHERE id = ?", (live_id,)) as c:
+            row = dict(await c.fetchone())
+    assert row["status"] == "UNKNOWN"
+    assert row.get("reconciliation_status") == "RECONCILIATION_REQUIRED"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 8. DB write failure after mocked broker success
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_db_write_failure_after_broker_success(db, monkeypatch, tmp_path):
+    """When broker accepts but SUBMITTED DB transition fails, CRITICAL path fires."""
+    import db.live_models as lm
+
+    _original_update = lm.update_live_order_status
+    call_count = {"n": 0}
+
+    async def _patched_update(live_order_id, new_status, **kw):
+        call_count["n"] += 1
+        if new_status == "SUBMITTED":
+            raise RuntimeError("DB_WRITE_FAILURE_SIMULATED")
+        return await _original_update(live_order_id, new_status, **kw)
+
+    monkeypatch.setattr(lm, "update_live_order_status", _patched_update)
+
+    # Also redirect emergency file to tmp_path so we don't litter.
+    monkeypatch.setattr(zla, "_write_emergency_file_6b",
+                        lambda *a, **kw: None)  # suppress file write in test
+
+    broker_calls = []
+    r = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(
+            http_post=lambda u, h, d: broker_calls.append(True) or _MOCK_PLACE_SUCCESS
+        )
+    )
+
+    # One broker call only — no second call on DB failure.
+    assert len(broker_calls) == 1
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_DB_CRITICAL
+    # broker_order_id still returned in result for operator action.
+    assert r.get("brokerOrderId") == _MOCK_BROKER_ORDER_ID
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 9. Mocked cancel — success
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_mocked_cancel_happy_path(db):
+    # First submit to create an ACKNOWLEDGED order.
+    sub_result = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
+    )
+    assert sub_result["accepted"] is True
+    live_id = sub_result["live_order_id"]
+
+    # Cancel it.
+    cancel_calls = []
+
+    def _del(url, headers):
+        cancel_calls.append(url)
+        return _MOCK_CANCEL_SUCCESS
+
+    r = await zla.cancel_manual_test_order(
+        live_order_id=live_id,
+        api_key="testkey",
+        access_token="testtoken",
+        confirmation=VALID_CONFIRM,
+        http_delete=_del,
+    )
+
+    assert len(cancel_calls) == 1, "exactly one cancel call"
+    assert r["accepted"] is True
+    assert r["status"] == "CANCELLED"
+    assert r["brokerOrderId"] == _MOCK_BROKER_ORDER_ID
+    assert r["sendOrder"] is False
+
+    # DB.
+    import db.database as dbase
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT * FROM live_orders WHERE id = ?", (live_id,)) as c:
+            row = dict(await c.fetchone())
+    assert row["status"] == "CANCELLED"
+    assert row["cancelled_at"] is not None
+
+    # No fills.
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT COUNT(*) FROM broker_fills") as c:
+            assert (await c.fetchone())[0] == 0
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 10. Ambiguous cancel → UNKNOWN + reconciliation required
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_ambiguous_cancel(db):
+    sub = await zla.submit_manual_test_limit_order(
+        **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
+    )
+    assert sub["accepted"] is True
+    live_id = sub["live_order_id"]
+
+    cancel_calls = []
+    r = await zla.cancel_manual_test_order(
+        live_order_id=live_id,
+        api_key="testkey",
+        access_token="testtoken",
+        confirmation=VALID_CONFIRM,
+        http_delete=lambda u, h: cancel_calls.append(True) or _MOCK_CANCEL_AMBIGUOUS,
+    )
+
+    assert len(cancel_calls) == 1
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_CANCEL_AMBIGUOUS
+    assert r.get("reconciliationRequired") is True
+
+    import db.database as dbase
+    async with dbase.get_db_connection() as conn:
+        async with conn.execute("SELECT * FROM live_orders WHERE id = ?", (live_id,)) as c:
+            row = dict(await c.fetchone())
+    assert row["status"] == "UNKNOWN"
+    assert row.get("reconciliation_status") == "RECONCILIATION_REQUIRED"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 11. Cancel gate: disabled env
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_cancel_gate_env_disabled(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "false")
+    r = await zla.cancel_manual_test_order(
+        live_order_id="someid",
+        api_key="k", access_token="t",
+        confirmation=VALID_CONFIRM,
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_CANCEL_DISABLED
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 12. Cancel gate: bad confirmation
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_cancel_gate_bad_confirmation(monkeypatch):
+    monkeypatch.setenv(zla.MANUAL_SUBMIT_TEST_ENABLED_VAR, "true")
+    r = await zla.cancel_manual_test_order(
+        live_order_id="someid",
+        api_key="k", access_token="t",
+        confirmation=BAD_CONFIRM,
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_CANCEL_BAD_CONFIRMATION
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 13. Cancel: wrong source — not a MANUAL_TEST_ONLY order
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_cancel_wrong_source_rejected(db):
+    """An order NOT created by MANUAL_TEST_ONLY must be refused for cancel."""
+    import db.live_models as lm
+    # Insert a SUBMITTED order with source=STRATEGY (different source).
+    import json as _json
+    oid = await lm.insert_live_order({
+        "execution_broker": "ZERODHA",
+        "broker_symbol": "NIFTY2660923300CE",
+        "order_side": "BUY", "transaction_type": "BUY",
+        "order_type": "LIMIT", "product_type": "MIS", "validity": "DAY",
+        "requested_qty": 65, "pending_qty": 65, "status": "CREATED",
+        "raw_request_json": _json.dumps({"source": "STRATEGY"}),
+    })
+    await lm.update_live_order_status(oid, "SUBMITTING")
+    await lm.update_live_order_status(
+        oid, "SUBMITTED", extra={"broker_order_id": "STRATEGY_ORDER_1"}
+    )
+
+    r = await zla.cancel_manual_test_order(
+        live_order_id=oid,
+        api_key="k", access_token="t",
+        confirmation=VALID_CONFIRM,
+    )
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_CANCEL_WRONG_SOURCE
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 14. StrategyRunner is not imported or wired
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_strategy_runner_not_imported():
+    """zerodha_live_adapter must not import strategy_runner anywhere."""
+    import sys
+    # Check that strategy_runner module is not transitively imported.
+    assert "app.strategy.strategy_runner" not in sys.modules
+    assert "strategy_runner" not in sys.modules
+    # Check no import statement for it in the adapter source.
+    import inspect
+    src = inspect.getsource(zla)
+    import_lines = [ln for ln in src.splitlines()
+                    if ln.strip().startswith(("import ", "from "))
+                    and "strategy_runner" in ln.lower()]
+    assert import_lines == [], f"adapter imports strategy_runner: {import_lines}"
+
+
+def test_cli_script_no_strategy_runner():
+    """The CLI script must not import strategy_runner."""
+    import os
+    script = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)),
+        "scripts", "live6b_manual_submit.py",
+    )
+    with open(script) as f:
+        lines = f.readlines()
+    import_lines = [ln.rstrip() for ln in lines
+                    if ln.strip().startswith(("import ", "from "))
+                    and "strategy_runner" in ln.lower()]
+    assert import_lines == [], f"CLI imports strategy_runner: {import_lines}"
+
+
+def test_live6b_no_ui_route_imports():
+    """LIVE-6B adapter functions must not reference API routes or FastAPI."""
+    import inspect
+    src = inspect.getsource(zla)
+    for bad in ("fastapi", "APIRouter", "manual_trade_routes",
+                "strategy_routes", "mtm_routes"):
+        assert bad not in src.lower(), f"adapter references UI route: {bad}"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Safety grep: exactly one place_order (http POST) call, one cancel (DELETE)
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_live6b_single_post_call_in_submit():
+    import inspect
+    src = inspect.getsource(zla.submit_manual_test_limit_order)
+    # The single real call is: poster(_KITE_PLACE_ORDER_URL, ...)
+    assert src.count("poster(") == 1, "submit must call poster() exactly once"
+
+
+def test_live6b_single_delete_call_in_cancel():
+    import inspect
+    src = inspect.getsource(zla.cancel_manual_test_order)
+    assert src.count("deleter(") == 1, "cancel must call deleter() exactly once"

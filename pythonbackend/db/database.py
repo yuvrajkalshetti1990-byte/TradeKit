@@ -102,6 +102,77 @@ async def init_db() -> None:
                 except Exception:
                     pass
 
+            # Migration (BA-3): additive broker/data ownership columns. PAPER-only
+            # metadata — no behavior change. Old rows default to NULL and read fine.
+            for col, default_val in [
+                ("market_data_provider", "NULL"),
+                ("historical_data_provider", "NULL"),
+                ("execution_broker", "NULL"),
+                ("execution_account_id", "NULL"),
+                ("execution_mode", "NULL"),
+                ("execution_role", "NULL"),
+            ]:
+                try:
+                    await db.execute(f"ALTER TABLE trades ADD COLUMN {col} TEXT DEFAULT {default_val}")
+                    await db.commit()
+                    logger.info(f"Database Migration (BA-3): Added {col} column to trades table.")
+                except Exception:
+                    pass
+
+            # Migration (LIVE-3): additive LIVE order columns on trades. Storage
+            # only — no LIVE execution. Old PAPER rows default NULL and read/display
+            # unchanged; PAPER P&L math is untouched (LIVE P&L will use broker fills).
+            # PRAGMA-gated so re-running adds nothing and never errors.
+            async with db.execute("PRAGMA table_info(trades)") as _cur:
+                _existing_cols = {row[1] for row in await _cur.fetchall()}
+            _live_trade_cols: list[tuple[str, str]] = [
+                ("canonical_instrument_json", "TEXT"),
+                ("broker_symbol", "TEXT"),
+                ("broker_instrument_token", "TEXT"),
+                ("broker_order_id", "TEXT"),
+                ("broker_exchange_order_id", "TEXT"),
+                ("broker_parent_order_id", "TEXT"),
+                ("client_order_id", "TEXT"),
+                ("correlation_id", "TEXT"),
+                ("order_side", "TEXT"),
+                ("order_type", "TEXT"),
+                ("requested_qty", "INTEGER"),
+                ("filled_qty", "INTEGER DEFAULT 0"),
+                ("pending_qty", "INTEGER"),
+                ("avg_fill_price", "REAL"),
+                ("last_fill_price", "REAL"),
+                ("order_status", "TEXT"),
+                ("order_status_updated_at", "TEXT"),
+                ("broker_rejection_reason", "TEXT"),
+                ("submitted_at", "TEXT"),
+                ("acknowledged_at", "TEXT"),
+                ("filled_at", "TEXT"),
+                ("cancelled_at", "TEXT"),
+                ("last_reconciled_at", "TEXT"),
+                ("reconciliation_status", "TEXT"),
+                ("reconciliation_reason", "TEXT"),
+            ]
+            _added_live: list[str] = []
+            for col, coltype in _live_trade_cols:
+                if col not in _existing_cols:
+                    try:
+                        await db.execute(f"ALTER TABLE trades ADD COLUMN {col} {coltype}")
+                        _added_live.append(col)
+                    except Exception:
+                        pass
+            if _added_live:
+                await db.commit()
+                logger.info(
+                    "Database Migration (LIVE-3): added %d LIVE order columns to trades: %s",
+                    len(_added_live), ", ".join(_added_live),
+                )
+
+            # LIVE-3: additive LIVE order/fill/event/reconciliation schema.
+            # Idempotent (CREATE IF NOT EXISTS + ALTER-when-missing); inserts no rows.
+            from db.live_models import apply_live_schema
+            await apply_live_schema(db)
+            await db.commit()
+
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS engine_sessions (
                     session_id TEXT PRIMARY KEY,

@@ -478,6 +478,13 @@ async def get_trades(
             "slSafe": bool(row["sl_safe"]),
             "trailingSLActive": bool(row["trailing_sl_active"]),
             "trailingSLLevel": round(row["trailing_sl_level"] or 0, 2),
+            # BA-3: broker/data ownership metadata (additive; null on pre-BA-3 rows)
+            "marketDataProvider": row.get("market_data_provider"),
+            "historicalDataProvider": row.get("historical_data_provider"),
+            "executionBroker": row.get("execution_broker"),
+            "executionAccountId": row.get("execution_account_id"),
+            "executionMode": row.get("execution_mode"),
+            "executionRole": row.get("execution_role"),
         })
 
     import logging
@@ -929,6 +936,10 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 getattr(runner, "_market_data_armed", False)
                 and runner.state.is_ready_for_market
             ),
+            # Runtime config scope sync guard (additive). True once start/hot-reload
+            # validation proved persisted scope == runtime scope; false fails closed.
+            "runtimeConfigScopeValid":  bool(getattr(runner, "_runtime_config_scope_valid", True)),
+            "runtimeConfigScopeReason": str(getattr(runner, "_runtime_config_scope_reason", "OK")),
             "barIndex":               runner.state.bar_index,
             "currentTime":            last_bar_ts.isoformat() if last_bar_ts else None,
             "snapshotTs":             _now.isoformat(),

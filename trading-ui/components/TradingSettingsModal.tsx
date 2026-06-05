@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState } from 'react';
+import BrokerRoutingSettings from './BrokerRoutingSettings';
 
 interface TradingSettingsModalProps {
   isOpen: boolean;
@@ -8,7 +9,7 @@ interface TradingSettingsModalProps {
 }
 
 const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) => {
-  const [activeTab, setActiveTab] = useState<'broker' | 'chart' | 'trading' | 'notifications'>('broker');
+  const [activeTab, setActiveTab] = useState<'broker' | 'routing' | 'chart' | 'trading' | 'notifications'>('broker');
   const [settings, setSettings] = useState({
     // Broker API Settings
     brokerApiKey: '',
@@ -107,6 +108,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
             <nav className="flex sm:flex-col gap-1 overflow-x-auto sm:overflow-x-visible">
               {[
                 { id: 'broker', label: '🏦 Broker API', icon: '🔗' },
+                { id: 'routing', label: '🔀 Broker Routing', icon: '🏦' },
                 { id: 'chart', label: '📈 Chart API', icon: '📊' },
                 { id: 'trading', label: '⚡ Trading Rules', icon: '🤖' },
                 { id: 'notifications', label: '🔔 Notifications', icon: '📢' }
@@ -254,6 +256,9 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                 </div>
               </div>
             )}
+
+            {/* Broker Accounts & Routing Tab */}
+            {activeTab === 'routing' && <BrokerRoutingSettings />}
 
             {/* Chart API Tab */}
             {activeTab === 'chart' && (

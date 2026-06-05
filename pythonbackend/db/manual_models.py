@@ -24,8 +24,43 @@ from db.database import get_db_connection
 logger = logging.getLogger(__name__)
 
 
+def _ownership_for_source(source: str) -> dict[str, Any]:
+    """BA-3 read-only ownership metadata for a manual/QTP PAPER trade.
+
+    QTP source → QTP execution role; any other source (ROW = manual row trade)
+    → MANUAL role. Never raises, never blocks a trade — on any failure returns a
+    safe all-None dict so the existing PAPER flow is unaffected.
+    """
+    role = "QTP" if (source or "").upper() == "QTP" else "MANUAL"
+    try:
+        from app.services import broker_registry as _reg
+        return _reg.ownership_for_role(role)
+    except Exception:
+        return {
+            "market_data_provider": None,
+            "historical_data_provider": None,
+            "execution_broker": None,
+            "execution_account_id": None,
+            "execution_mode": "PAPER",
+            "execution_role": role,
+        }
+
+
 async def ensure_manual_trades_table() -> None:
-    """Idempotent — creates manual_trades table if it does not exist."""
+    """Idempotent — creates manual_trades table if it does not exist, and
+    additively migrates the instrument-identity columns (QTP-1) onto any
+    pre-existing table without dropping/recreating it or rewriting old rows.
+
+    Instrument-identity columns (QTP-1):
+      - instrument_type  STRADDLE | SINGLE_LEG   (default STRADDLE)
+      - leg              CE | PE | NULL           (NULL for STRADDLE)
+      - symbol           exact broker symbol | NULL (NULL for STRADDLE)
+      - price_source     STRADDLE_COMBINED | CE_LTP | PE_LTP | LIMIT (default STRADDLE_COMBINED)
+
+    Fresh tables get the columns inline. Pre-existing tables get them via
+    ALTER TABLE ADD COLUMN only when missing, so existing rows remain readable
+    and back-fill to the STRADDLE defaults on read.
+    """
     async with get_db_connection() as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS manual_trades (
@@ -49,24 +84,63 @@ async def ensure_manual_trades_table() -> None:
                 execution_mode  TEXT DEFAULT 'PAPER',
                 session_date    TEXT,
                 created_at      TEXT,
-                updated_at      TEXT
+                updated_at      TEXT,
+                instrument_type TEXT DEFAULT 'STRADDLE',
+                leg             TEXT,
+                symbol          TEXT,
+                price_source    TEXT DEFAULT 'STRADDLE_COMBINED',
+                market_data_provider     TEXT,
+                historical_data_provider TEXT,
+                execution_broker         TEXT,
+                execution_account_id     TEXT,
+                execution_role           TEXT
             )
         """)
+
+        # Additive migration for pre-existing tables (no drop/recreate, no row rewrite).
+        async with db.execute("PRAGMA table_info(manual_trades)") as cursor:
+            existing_cols = {row[1] for row in await cursor.fetchall()}
+
+        migrations = {
+            "instrument_type": "ALTER TABLE manual_trades ADD COLUMN instrument_type TEXT DEFAULT 'STRADDLE'",
+            "leg":             "ALTER TABLE manual_trades ADD COLUMN leg TEXT",
+            "symbol":          "ALTER TABLE manual_trades ADD COLUMN symbol TEXT",
+            "price_source":    "ALTER TABLE manual_trades ADD COLUMN price_source TEXT DEFAULT 'STRADDLE_COMBINED'",
+            # BA-3: additive broker/data ownership columns (PAPER metadata only).
+            "market_data_provider":     "ALTER TABLE manual_trades ADD COLUMN market_data_provider TEXT",
+            "historical_data_provider": "ALTER TABLE manual_trades ADD COLUMN historical_data_provider TEXT",
+            "execution_broker":         "ALTER TABLE manual_trades ADD COLUMN execution_broker TEXT",
+            "execution_account_id":     "ALTER TABLE manual_trades ADD COLUMN execution_account_id TEXT",
+            "execution_role":           "ALTER TABLE manual_trades ADD COLUMN execution_role TEXT",
+        }
+        added: list[str] = []
+        for col, ddl in migrations.items():
+            if col not in existing_cols:
+                await db.execute(ddl)
+                added.append(col)
+
         await db.commit()
-        logger.info("manual_trades table ensured.")
+        if added:
+            logger.info("manual_trades table migrated — added columns: %s", ", ".join(added))
+        else:
+            logger.info("manual_trades table ensured.")
 
 
 async def save_manual_trade(trade: dict[str, Any]) -> None:
     """Insert a new manual PAPER trade record. manual_trade_id must be unique."""
     now_str = datetime.now().isoformat()
+    _own = _ownership_for_source(trade.get("source", ""))
     async with get_db_connection() as db:
         await db.execute(
             """INSERT INTO manual_trades
                (manual_trade_id, index_name, strike_label, strike_price,
                 direction, source, price_mode, entry_price, entry_time,
                 lots, lot_size, qty, status, realized_pnl,
-                execution_mode, session_date, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                execution_mode, session_date, created_at, updated_at,
+                instrument_type, leg, symbol, price_source,
+                market_data_provider, historical_data_provider, execution_broker,
+                execution_account_id, execution_role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 trade["manual_trade_id"],
                 trade["index"],
@@ -86,6 +160,18 @@ async def save_manual_trade(trade: dict[str, Any]) -> None:
                 trade.get("session_date"),
                 now_str,
                 now_str,
+                # Instrument identity (QTP-1) — default to legacy STRADDLE semantics
+                # so the existing combined-premium entry flow is unchanged.
+                trade.get("instrument_type") or "STRADDLE",
+                trade.get("leg"),
+                trade.get("symbol"),
+                trade.get("price_source") or "STRADDLE_COMBINED",
+                # BA-3 ownership metadata (additive; PAPER only).
+                _own["market_data_provider"],
+                _own["historical_data_provider"],
+                _own["execution_broker"],
+                _own["execution_account_id"],
+                _own["execution_role"],
             ),
         )
         await db.commit()
@@ -94,6 +180,142 @@ async def save_manual_trade(trade: dict[str, Any]) -> None:
         trade["manual_trade_id"], trade["index"], trade["label"],
         trade["direction"], trade["entry_price"],
     )
+
+
+async def upsert_single_leg_trade(trade: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Aggregate repeated SINGLE_LEG entries into one ACTIVE row (QTP-6).
+
+    Aggregation key (SINGLE_LEG only): index_name + strike_label + direction +
+    instrument_type='SINGLE_LEG' + leg + status='ACTIVE'.
+
+    If a matching ACTIVE row exists → augment it (weighted-average entry, summed
+    lots/qty) and return ("AUGMENTED", row). Otherwise insert a new row and
+    return ("CREATED", row).
+
+    Lookup + update/insert run inside a single connection so two near-simultaneous
+    clicks cannot both insert (race-safe; does not rely on frontend debounce).
+
+    NEVER aggregates STRADDLE rows, CLOSED rows, a different leg/direction/label,
+    or a different index — those fall outside the key and create/keep separate rows.
+    """
+    now_str = datetime.now().isoformat()
+    leg = trade.get("leg")
+    new_entry = round(float(trade["entry_price"]), 2)
+    new_lots = int(trade["lots"])
+    new_qty = int(trade["qty"])
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            """SELECT * FROM manual_trades
+               WHERE index_name = ? AND strike_label = ? AND direction = ?
+                 AND instrument_type = 'SINGLE_LEG' AND leg = ? AND status = 'ACTIVE'
+               ORDER BY entry_time ASC""",
+            (trade["index"], trade["label"], trade["direction"], leg),
+        ) as cursor:
+            existing = [dict(r) for r in await cursor.fetchall()]
+
+        if existing:
+            # Augment the oldest active row. If pre-fix duplicates already exist,
+            # only the first is augmented (the rest are left untouched — see
+            # QTP-6 remaining limitations).
+            row = existing[0]
+            old_qty = int(row["qty"])
+            old_lots = int(row["lots"])
+            old_entry = float(row["entry_price"])
+            total_qty = old_qty + new_qty
+            total_lots = old_lots + new_lots
+            weighted_entry = round(
+                ((old_qty * old_entry) + (new_qty * new_entry)) / total_qty, 2
+            ) if total_qty > 0 else old_entry
+
+            await db.execute(
+                """UPDATE manual_trades
+                   SET lots = ?, qty = ?, entry_price = ?, updated_at = ?
+                   WHERE manual_trade_id = ?""",
+                (total_lots, total_qty, weighted_entry, now_str, row["manual_trade_id"]),
+            )
+            await db.commit()
+
+            merged = {
+                **row,
+                "lots": total_lots,
+                "qty": total_qty,
+                "entry_price": weighted_entry,
+                # price_source is kept as the row's original — it identifies the
+                # leg pricing basis of the position, not the latest add.
+                "current_price": new_entry,
+                "unrealized_pnl": 0.0,
+                "updated_at": now_str,
+            }
+            logger.info(
+                "MANUAL_TRADE_AUGMENTED | id=%s | label=%s | leg=%s | dir=%s | "
+                "lots %d->%d | qty %d->%d | entry %.2f->%.2f",
+                row["manual_trade_id"], trade["label"], leg, trade["direction"],
+                old_lots, total_lots, old_qty, total_qty, old_entry, weighted_entry,
+            )
+            return ("AUGMENTED", _db_row_to_api(merged))
+
+        # No active match → insert a fresh row (same columns as save_manual_trade).
+        _own = _ownership_for_source(trade.get("source", ""))
+        await db.execute(
+            """INSERT INTO manual_trades
+               (manual_trade_id, index_name, strike_label, strike_price,
+                direction, source, price_mode, entry_price, entry_time,
+                lots, lot_size, qty, status, realized_pnl,
+                execution_mode, session_date, created_at, updated_at,
+                instrument_type, leg, symbol, price_source,
+                market_data_provider, historical_data_provider, execution_broker,
+                execution_account_id, execution_role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                trade["manual_trade_id"],
+                trade["index"],
+                trade["label"],
+                trade.get("strike_price", 0),
+                trade["direction"],
+                trade["source"],
+                trade.get("price_mode", "MARKET"),
+                new_entry,
+                trade["entry_time"],
+                new_lots,
+                trade["lot_size"],
+                new_qty,
+                "ACTIVE",
+                0.0,
+                "PAPER",
+                trade.get("session_date"),
+                now_str,
+                now_str,
+                "SINGLE_LEG",
+                leg,
+                trade.get("symbol"),
+                trade.get("price_source") or "LIMIT",
+                # BA-3 ownership metadata (additive; PAPER only).
+                _own["market_data_provider"],
+                _own["historical_data_provider"],
+                _own["execution_broker"],
+                _own["execution_account_id"],
+                _own["execution_role"],
+            ),
+        )
+        await db.commit()
+        logger.info(
+            "MANUAL_TRADE_PERSISTED | id=%s | index=%s | label=%s | leg=%s | dir=%s | entry=%.2f (SINGLE_LEG CREATED)",
+            trade["manual_trade_id"], trade["index"], trade["label"], leg,
+            trade["direction"], new_entry,
+        )
+        created = _db_row_to_api({
+            **trade,
+            "index_name": trade["index"],
+            "strike_label": trade["label"],
+            "entry_price": new_entry,
+            "lots": new_lots,
+            "qty": new_qty,
+            "status": "ACTIVE",
+            "current_price": new_entry,
+            "unrealized_pnl": 0.0,
+        })
+        return ("CREATED", created)
 
 
 async def close_matching_manual_trades(
@@ -105,9 +327,13 @@ async def close_matching_manual_trades(
     exit_reason: str,
 ) -> list[dict[str, Any]]:
     """
-    Close ALL ACTIVE manual trades matching index + label + direction.
+    Close ALL ACTIVE LEGACY/STRADDLE manual trades matching index + label + direction.
     Returns list of closed trade dicts (response-ready, with index/label keys).
     P&L formula: LONG = (exit - entry) × qty  |  SHORT = (entry - exit) × qty
+
+    QTP-3: SINGLE_LEG rows are EXCLUDED from this label+direction close — they
+    must be closed by manual_trade_id (close_manual_trade_by_id). Only rows with
+    instrument_type NULL (pre-QTP-1) or 'STRADDLE' are eligible here.
     """
     now_str = datetime.now().isoformat()
     ep = round(exit_price, 2)
@@ -116,6 +342,7 @@ async def close_matching_manual_trades(
         async with db.execute(
             """SELECT * FROM manual_trades
                WHERE index_name = ? AND strike_label = ? AND direction = ? AND status = 'ACTIVE'
+                 AND (instrument_type IS NULL OR instrument_type = 'STRADDLE')
                ORDER BY entry_time ASC""",
             (index_name, strike_label, direction),
         ) as cursor:
@@ -158,6 +385,75 @@ async def close_matching_manual_trades(
 
         await db.commit()
         return closed
+
+
+async def close_manual_trade_by_id(
+    manual_trade_id: str,
+    exit_price: float,
+    exit_time: str,
+    exit_reason: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Close exactly ONE manual trade by manual_trade_id. Works for both STRADDLE
+    and SINGLE_LEG rows. Never touches any other row.
+
+    P&L formula: LONG = (exit - entry) × qty  |  SHORT = (entry - exit) × qty
+    (identical to the label+direction close — direction is read from the row.)
+
+    Returns (status, closed_dict):
+      ("OK", <api dict>)        — closed successfully
+      ("NOT_FOUND", None)       — no row with that id
+      ("NOT_ACTIVE", None)      — row exists but is already CLOSED
+    """
+    now_str = datetime.now().isoformat()
+    ep = round(exit_price, 2)
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT * FROM manual_trades WHERE manual_trade_id = ?",
+            (manual_trade_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        if row is None:
+            return ("NOT_FOUND", None)
+        row = dict(row)
+        if row["status"] != "ACTIVE":
+            return ("NOT_ACTIVE", None)
+
+        qty = row["qty"]
+        entry = row["entry_price"]
+        direction = row["direction"]
+        if direction == "LONG":
+            realized_pnl = round((ep - entry) * qty, 2)
+        else:
+            realized_pnl = round((entry - ep) * qty, 2)
+
+        await db.execute(
+            """UPDATE manual_trades
+               SET status = 'CLOSED', exit_price = ?, exit_time = ?,
+                   exit_reason = ?, realized_pnl = ?, updated_at = ?
+               WHERE manual_trade_id = ?""",
+            (ep, exit_time, exit_reason, realized_pnl, now_str, manual_trade_id),
+        )
+        await db.commit()
+
+        closed = _db_row_to_api({
+            **row,
+            "status": "CLOSED",
+            "exit_price": ep,
+            "exit_time": exit_time,
+            "exit_reason": exit_reason,
+            "realized_pnl": realized_pnl,
+            "current_price": ep,
+            "unrealized_pnl": 0.0,
+        })
+        logger.info(
+            "MANUAL_TRADE_CLOSED_BY_ID | id=%s | label=%s | inst=%s | leg=%s | dir=%s | exit=%.2f | pnl=%.2f",
+            manual_trade_id, row.get("strike_label"), row.get("instrument_type") or "STRADDLE",
+            row.get("leg") or "-", direction, ep, realized_pnl,
+        )
+        return ("OK", closed)
 
 
 async def list_manual_trades(index_name: str) -> tuple[list[dict], list[dict]]:
@@ -272,6 +568,18 @@ def _db_row_to_api(row: dict[str, Any]) -> dict[str, Any]:
         "entry_time":      row["entry_time"],
         "status":          row["status"],
         "execution_mode":  row.get("execution_mode", "PAPER"),
+        # Instrument identity (QTP-1) — additive. Old rows (NULL columns) and
+        # pre-migration rows both back-fill to legacy STRADDLE semantics.
+        "instrument_type": row.get("instrument_type") or "STRADDLE",
+        "leg":             row.get("leg"),
+        "symbol":          row.get("symbol"),
+        "price_source":    row.get("price_source") or "STRADDLE_COMBINED",
+        # BA-3 broker/data ownership metadata (additive; null on pre-BA-3 rows).
+        "market_data_provider":     row.get("market_data_provider"),
+        "historical_data_provider": row.get("historical_data_provider"),
+        "execution_broker":         row.get("execution_broker"),
+        "execution_account_id":     row.get("execution_account_id"),
+        "execution_role":           row.get("execution_role"),
         "storage":         "DB",
         "restartSafe":     True,
     }

@@ -291,6 +291,40 @@ class StrategyConfig:
         """Return only strikes that are enabled."""
         return [s for s in self.strikes if s.enabled]
 
+    def scope_fingerprint(self) -> dict[str, Any]:
+        """Normalized, ENTRY-SCOPE-CRITICAL fingerprint for runtime/persisted sync
+        validation (used to fail closed if runtime scope drifts from saved scope).
+
+        Includes ONLY fields that determine which strikes a leg may trade:
+          - per-leg enabled + restrict_scope + per-strike scope flags (S1..S5)
+          - per-strike enabled + strike price
+          - index + expiry
+        Excludes noisy/non-scope fields: visuals, indicator toggles, MTM,
+        time-exit, SL/TGT, trailing, days, and all UI-only values.
+        """
+        def _leg(leg: Any) -> dict[str, Any]:
+            return {
+                "enabled": bool(leg.enabled),
+                "restrictScope": bool(leg.restrict_scope),
+                "s1": bool(leg.scope.s1),
+                "s2": bool(leg.scope.s2),
+                "s3": bool(leg.scope.s3),
+                "s4": bool(leg.scope.s4),
+                "s5": bool(leg.scope.s5),
+            }
+
+        idx = self.index.value if hasattr(self.index, "value") else str(self.index)
+        return {
+            "index": idx,
+            "expiry": f"{self.expiry_yy:02d}-{self.expiry_mm:02d}-{self.expiry_dd:02d}",
+            "short": _leg(self.short),
+            "long": _leg(self.long),
+            "strikes": {
+                s.label: {"enabled": bool(s.enabled), "price": float(s.price)}
+                for s in self.strikes
+            },
+        }
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dict for API responses."""
         return {
