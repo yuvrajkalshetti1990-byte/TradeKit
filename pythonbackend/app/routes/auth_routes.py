@@ -1,3 +1,6 @@
+import threading
+import time
+import uuid as _uuid
 from typing import Any
 from urllib.parse import urlencode
 
@@ -19,6 +22,40 @@ from app.models.auth_model import (
 
 
 from app.models import auth_model, fyers_model, zerodha_model
+
+
+# ── Zerodha pending-callback store ──────────────────────────────────────────
+# Stores request_token server-side for 5 minutes behind an opaque callback_id.
+# Raw request_token is never forwarded to the frontend URL.
+_CALLBACK_TTL = 300  # seconds
+_pending_lock = threading.Lock()
+_pending_callbacks: dict[str, tuple[str, float]] = {}  # id → (token, expires_at)
+
+
+def _purge_expired() -> None:
+    """Remove expired entries. Must be called under _pending_lock."""
+    now = time.monotonic()
+    for k in [k for k, (_, exp) in _pending_callbacks.items() if exp <= now]:
+        del _pending_callbacks[k]
+
+
+def create_pending_callback(request_token: str) -> str:
+    """Store request_token and return an opaque one-time callback_id (5-min TTL)."""
+    callback_id = str(_uuid.uuid4())
+    with _pending_lock:
+        _purge_expired()
+        _pending_callbacks[callback_id] = (request_token, time.monotonic() + _CALLBACK_TTL)
+    return callback_id
+
+
+def resolve_pending_callback(callback_id: str) -> str | None:
+    """Consume a pending callback. Returns request_token, or None if missing/expired."""
+    with _pending_lock:
+        entry = _pending_callbacks.pop(callback_id, None)
+    if entry is None:
+        return None
+    request_token, expires_at = entry
+    return None if time.monotonic() > expires_at else request_token
 
 
 router = APIRouter()
@@ -58,14 +95,20 @@ async def zerodha_login():
 
 
 @router.get("/zerodha/callback")
-async def zerodha_callback(request_token: str | None = Query(None), code: str | None = Query(None)):
+async def zerodha_callback(
+    request_token: str | None = Query(None),
+    code: str | None = Query(None),
+    status: str | None = Query(None),
+):
+    """Receive the Kite OAuth callback. Stores request_token server-side behind a
+    short-lived opaque callback_id and redirects the frontend with only that ID.
+    Raw request_token is never forwarded in a URL query parameter.
+    """
     token_to_use = request_token or code
     if not token_to_use:
-        return JSONResponse({"status": "error", "message": "No code provided"}, status_code=400)
-    res = zerodha_model.handle_callback(token_to_use)
-    if res["status"] == "success":
-        return RedirectResponse(FRONTEND_URL)
-    return JSONResponse(res, status_code=400)
+        return JSONResponse({"status": "error", "message": "No request_token from Zerodha"}, status_code=400)
+    callback_id = create_pending_callback(token_to_use)
+    return RedirectResponse(f"{FRONTEND_URL}?zerodha_callback={callback_id}")
 
 
 @router.get("/login")

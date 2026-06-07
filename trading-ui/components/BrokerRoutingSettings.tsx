@@ -191,6 +191,8 @@ const BrokerRoutingSettings = () => {
   const [accountMsg, setAccountMsg] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [validatingId, setValidatingId] = useState<string | null>(null);
+  const [loginLoadingId, setLoginLoadingId] = useState<string | null>(null);
+  const [exchangingId, setExchangingId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -230,6 +232,81 @@ const BrokerRoutingSettings = () => {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  // Detect zerodha_callback from Kite OAuth callback redirect.
+  // Backend stores the raw request_token and forwards only an opaque callback_id here.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const callbackId = params.get('zerodha_callback');
+    if (!callbackId) return;
+    // Remove the param from the URL immediately (one-time use).
+    params.delete('zerodha_callback');
+    const newSearch = params.toString();
+    window.history.replaceState({}, '', newSearch ? `?${newSearch}` : window.location.pathname);
+    // Wait for accounts to load, then find the first enabled Zerodha account.
+    const doExchange = async () => {
+      let accts = accounts;
+      if (accts.length === 0) {
+        try {
+          const res = await fetch('/api/v1/broker/accounts');
+          const json = await res.json();
+          accts = json.data || [];
+        } catch { return; }
+      }
+      const zerodhaAcct = accts.find((a) => a.broker === 'ZERODHA');
+      if (!zerodhaAcct) {
+        setAccountMsg('⚠️ Zerodha login completed but no Zerodha account found — add a Zerodha account first.');
+        return;
+      }
+      await exchangeZerodhaToken(zerodhaAcct.id, callbackId);
+    };
+    doExchange();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);  // run once on mount only — accounts may not be loaded yet, handled inside
+
+  const loginZerodha = async (accountId: string) => {
+    setLoginLoadingId(accountId);
+    setAccountMsg(null);
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/login-url`);
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to get login URL');
+      const loginUrl: string = json.data?.loginUrl;
+      if (!loginUrl) throw new Error('Backend returned no loginUrl');
+      window.open(loginUrl, '_blank', 'noopener,noreferrer');
+      setAccountMsg('Zerodha login opened in a new tab. Complete login and return here — the token will be auto-linked.');
+    } catch (e: any) {
+      setAccountMsg(`❌ ${e?.message || 'Failed to get Zerodha login URL'}`);
+    } finally {
+      setLoginLoadingId(null);
+    }
+  };
+
+  const exchangeZerodhaToken = async (accountId: string, callbackId: string) => {
+    setExchangingId(accountId);
+    setAccountMsg('Exchanging Zerodha token…');
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/exchange-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_id: callbackId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Token exchange failed');
+      const d = json.data;
+      setAccountMsg(
+        d?.tokenStatus === 'VALID'
+          ? `✅ Zerodha token VALID — profile linked`
+          : `⚠️ Token exchanged but status: ${d?.tokenStatus || 'UNKNOWN'}`
+      );
+      await loadAll();
+    } catch (e: any) {
+      setAccountMsg(`❌ Token exchange failed: ${e?.message || 'Unknown error'}`);
+    } finally {
+      setExchangingId(null);
+    }
+  };
 
   const setRoutingField = (field: keyof Routing, value: string) =>
     setRouting((prev) => (prev ? { ...prev, [field]: value } : prev));
@@ -591,14 +668,24 @@ const BrokerRoutingSettings = () => {
               </div>
               <div className="flex gap-2 flex-shrink-0">
                 {a.broker === 'ZERODHA' && (
-                  <button
-                    onClick={() => validateAccount(a.id)}
-                    disabled={validatingId === a.id}
-                    className="px-3 py-1 bg-indigo-700 hover:bg-indigo-600 disabled:opacity-50 text-white rounded text-xs"
-                    title="Read-only Zerodha profile/token check. Does not enable LIVE."
-                  >
-                    {validatingId === a.id ? 'Validating…' : 'Validate'}
-                  </button>
+                  <>
+                    <button
+                      onClick={() => loginZerodha(a.id)}
+                      disabled={loginLoadingId === a.id || exchangingId === a.id}
+                      className="px-3 py-1 bg-green-700 hover:bg-green-600 disabled:opacity-50 text-white rounded text-xs"
+                      title="Open Zerodha Kite login. After login, the token is auto-linked to this account."
+                    >
+                      {loginLoadingId === a.id ? 'Opening…' : exchangingId === a.id ? 'Linking…' : 'Login / Token'}
+                    </button>
+                    <button
+                      onClick={() => validateAccount(a.id)}
+                      disabled={validatingId === a.id}
+                      className="px-3 py-1 bg-indigo-700 hover:bg-indigo-600 disabled:opacity-50 text-white rounded text-xs"
+                      title="Read-only Zerodha profile/token check. Does not enable LIVE."
+                    >
+                      {validatingId === a.id ? 'Validating…' : 'Validate'}
+                    </button>
+                  </>
                 )}
                 <button
                   onClick={() => startEdit(a)}
@@ -652,18 +739,28 @@ const BrokerRoutingSettings = () => {
                   placeholder="e.g. AB1234"
                 />
               </div>
-              <div>
-                <label className="block text-sm text-gray-400 mb-1">Token Status</label>
-                <select
-                  className={selectCls}
-                  value={form.tokenStatus}
-                  onChange={(e) => setForm({ ...form, tokenStatus: e.target.value as TokenStatus })}
-                >
-                  {(['UNKNOWN', 'MISSING', 'VALID', 'EXPIRED', 'INVALID'] as TokenStatus[]).map((s) => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
-                </select>
-              </div>
+              {form.broker !== 'ZERODHA' ? (
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
+                  <select
+                    className={selectCls}
+                    value={form.tokenStatus}
+                    onChange={(e) => setForm({ ...form, tokenStatus: e.target.value as TokenStatus })}
+                  >
+                    {(['UNKNOWN', 'MISSING', 'VALID', 'EXPIRED', 'INVALID'] as TokenStatus[]).map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
+                  <div className="flex items-center gap-2 mt-1">
+                    <span className={`text-sm font-medium ${tokenBadge(form.tokenStatus)}`}>{form.tokenStatus}</span>
+                    <span className="text-xs text-gray-500">— set automatically via Login / Token button</span>
+                  </div>
+                </div>
+              )}
               <div>
                 <label className="block text-sm text-gray-400 mb-1">API Key {form.id && <span className="text-gray-600">(blank = keep)</span>}</label>
                 <input

@@ -49,6 +49,10 @@ _FNO_EXCHANGE = {"NSE": "NFO", "BSE": "BFO"}
 # options to a different lot size, readiness surfaces a non-blocking warning so a
 # stale master (e.g. old 75) does not pass silently.
 EXPECTED_NIFTY_LOT_SIZE = 65
+
+# Zerodha instruments dump is regenerated once daily. A file older than this
+# threshold is considered stale for LIVE-6B preflight purposes.
+STALE_THRESHOLD_HOURS: float = 25.0
 ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED = "ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED"
 
 # Current expected BANKNIFTY F&O lot size (per Zerodha reference). Same read-only
@@ -191,19 +195,42 @@ def master_freshness(path: str | Path | None = None) -> dict[str, Any]:
         "rowCount": 0,
         "optionRowCount": 0,
         "lastModifiedAt": None,
+        "ageHours": None,
+        "stale": None,
+        "nfoOptionsCount": 0,
+        "niftyOptionsCount": 0,
+        "niftyLotSize": None,
         "parsedOk": False,
         "reason": None,
+        "warnings": [],
     }
     if not present:
         out["reason"] = ZERODHA_INSTRUMENT_MASTER_MISSING
         return out
     try:
         mtime = p.stat().st_mtime
+        now_ts = datetime.now(tz=timezone.utc).timestamp()
+        age_hours = (now_ts - mtime) / 3600.0
         out["lastModifiedAt"] = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+        out["ageHours"] = round(age_hours, 2)
+        out["stale"] = age_hours > STALE_THRESHOLD_HOURS
         rows = load_instruments(p)
         out["optionRowCount"] = len(rows)
         out["rowCount"] = len(rows)
+        out["nfoOptionsCount"] = sum(1 for r in rows if r["exchange"] == "NFO")
+        nifty_rows = [r for r in rows if r["name"] == "NIFTY"]
+        out["niftyOptionsCount"] = len(nifty_rows)
+        if nifty_rows:
+            out["niftyLotSize"] = nifty_rows[0]["lot_size"]
         out["parsedOk"] = True
+        if out["stale"]:
+            out["warnings"].append(
+                f"ZERODHA_MASTER_STALE ageHours={out['ageHours']} threshold={STALE_THRESHOLD_HOURS}"
+            )
+        if out["niftyLotSize"] is not None and out["niftyLotSize"] != EXPECTED_NIFTY_LOT_SIZE:
+            out["warnings"].append(
+                f"{ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED} expected={EXPECTED_NIFTY_LOT_SIZE} actual={out['niftyLotSize']}"
+            )
     except ZerodhaResolutionError as exc:
         out["reason"] = exc.code
     except Exception as exc:  # defensive
@@ -283,8 +310,13 @@ def resolver_readiness(path: str | Path | None = None) -> dict[str, Any]:
         "masterPath": fresh["masterPath"],
         "rowCount": fresh["rowCount"],
         "lastModifiedAt": fresh["lastModifiedAt"],
+        "ageHours": fresh["ageHours"],
+        "stale": fresh["stale"],
+        "nfoOptionsCount": fresh["nfoOptionsCount"],
+        "niftyOptionsCount": fresh["niftyOptionsCount"],
         "niftyOptionResolution": "NOT_TESTED",
         "reason": fresh["reason"],
+        "warnings": list(fresh.get("warnings", [])),
     }
     if not fresh["masterPresent"]:
         out["reason"] = ZERODHA_INSTRUMENT_MASTER_MISSING
@@ -314,13 +346,12 @@ def resolver_readiness(path: str | Path | None = None) -> dict[str, Any]:
             out["sampleTradingsymbol"] = ref.tradingsymbol
             out["niftyLotSize"] = ref.lot_size
             out["expectedNiftyLotSize"] = EXPECTED_NIFTY_LOT_SIZE
-            # Non-blocking sanity guard — flags a stale/wrong lot size (e.g. old 75)
-            # without blocking. LIVE remains blocked by execution gating regardless.
-            out["warnings"] = []
+            # Lot-size warning already added by master_freshness; only add from probe
+            # if freshness didn't already catch it (avoids duplicates).
             if ref.lot_size is not None and ref.lot_size != EXPECTED_NIFTY_LOT_SIZE:
-                out["warnings"].append(
-                    f"{ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED} expected={EXPECTED_NIFTY_LOT_SIZE} actual={ref.lot_size}"
-                )
+                warn = f"{ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED} expected={EXPECTED_NIFTY_LOT_SIZE} actual={ref.lot_size}"
+                if warn not in out["warnings"]:
+                    out["warnings"].append(warn)
 
             # Non-blocking BANKNIFTY lot-size sanity probe — ONLY when the master
             # carries BANKNIFTY options. Best-effort: a BANKNIFTY hiccup must never

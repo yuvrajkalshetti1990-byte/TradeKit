@@ -73,7 +73,7 @@ async def _get_manual_pnl(idx: IndexType) -> tuple[float, float, bool, int, int]
     When LTP unavailable, that trade's floating contribution is 0 (not faked).
     """
     from db.manual_models import list_manual_trades as _list_from_db
-    from app.strategy.types import StrikeLabel
+    from app.strategy.manual_price_resolver import resolve_manual_ltp
 
     active_rows, closed_rows = await _list_from_db(idx.value)
     today = datetime.now(IST).strftime("%Y-%m-%d")
@@ -95,13 +95,9 @@ async def _get_manual_pnl(idx: IndexType) -> tuple[float, float, bool, int, int]
         direction = trade["direction"]
         ltp = None
         if engine_running:
-            try:
-                sl = StrikeLabel(trade["label"])
-                strike = runner.strikes.get(sl)
-                if strike and strike.close and strike.close > 0:
-                    ltp = float(strike.close)
-            except (ValueError, AttributeError):
-                pass
+            # MTM-FIX-1: leg-aware pricing (SINGLE_LEG → ce_close/pe_close,
+            # STRADDLE → combined close). Fail-closed → None.
+            ltp = resolve_manual_ltp(runner, trade)
         if ltp is None:
             price_reliable = False
             continue  # DO NOT fall back to entry_price

@@ -20,12 +20,13 @@ NEVER logged — every read goes through to_public()/mask helpers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from app.config import DATA_DIR
 
@@ -288,6 +289,191 @@ def validate_account(account_id: str, *, http_get: Any = None) -> dict[str, Any]
             "BROKER_ACCOUNT_VALIDATED id=%s status=%s", account_id, result.status
         )
         return {"account": to_public(account), "validation": result.to_dict()}
+
+
+# ── LIVE-6B-PRE1B: instrument-refresh credential source ─────────────────────
+def get_zerodha_instrument_refresh_creds() -> tuple[str, str] | None:
+    """Read-only: return (api_key, access_token) for instrument master refresh.
+
+    Finds the best enabled ZERODHA account: prefers strategyExecution=True and
+    tokenStatus=VALID. Accounts with tokenStatus EXPIRED or INVALID are excluded
+    because a download with a known-bad token wastes a network round-trip.
+    UNKNOWN is included (token may be valid but not yet checked).
+
+    Returns (api_key, access_token) or None if nothing usable is found.
+    Never raises. Never logs credentials. Caller must not log the returned values.
+    """
+    try:
+        data = _load()
+        candidates: list[tuple[int, int, dict]] = []
+        for acct in data.get("accounts", []):
+            if not acct.get("enabled"):
+                continue
+            if (acct.get("broker") or "").upper() != "ZERODHA":
+                continue
+            ts = acct.get("tokenStatus", "UNKNOWN")
+            if ts in ("EXPIRED", "INVALID"):
+                continue  # known-bad — skip
+            api_key = (acct.get("apiKey") or "").strip()
+            access_token = (acct.get("accessToken") or acct.get("tokenRef") or "").strip()
+            if not api_key or not access_token:
+                continue
+            # Lower sort key = higher preference
+            roles = acct.get("roles") or {}
+            prio_role = 0 if roles.get("strategyExecution") else 1
+            prio_token = 0 if ts == "VALID" else 1   # VALID before UNKNOWN
+            candidates.append((prio_role, prio_token, acct))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        best = candidates[0][2]
+        api_key = (best.get("apiKey") or "").strip()
+        access_token = (best.get("accessToken") or best.get("tokenRef") or "").strip()
+        return api_key, access_token
+    except Exception:  # defensive — never break the caller
+        return None
+
+
+# ── BA-ZERODHA-AUTH: login URL + token exchange ─────────────────────────────
+_KITE_LOGIN_URL_TPL = "https://kite.zerodha.com/connect/login?v=3&api_key={api_key}"
+_KITE_SESSION_URL = "https://api.kite.trade/session/token"
+_KITE_VERSION = "3"
+
+# Injectable: (url, headers, form_data) -> (status_code, json_body)
+HttpPost = Callable[[str, dict[str, str], dict[str, str]], tuple[int, dict[str, Any]]]
+
+
+def _default_kite_post(
+    url: str, headers: dict[str, str], form_data: dict[str, str]
+) -> tuple[int, dict[str, Any]]:
+    import httpx  # lazy — not at module level
+    with httpx.Client(timeout=10.0) as client:
+        resp = client.post(url, headers=headers, data=form_data)
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        return resp.status_code, body
+
+
+def zerodha_login_url(account_id: str) -> dict[str, Any]:
+    """Return the Zerodha Kite login URL for a registry account.
+
+    Never returns apiSecret. Never makes a network call.
+    Raises RegistryError when account not found, not ZERODHA, or apiKey missing.
+    """
+    data = _load()
+    account = next((a for a in data["accounts"] if a.get("id") == account_id), None)
+    if account is None:
+        raise RegistryError(f"Account not found: {account_id}")
+    if (account.get("broker") or "").upper() != "ZERODHA":
+        raise RegistryError(f"Account {account_id} is not a ZERODHA account.")
+    api_key = (account.get("apiKey") or "").strip()
+    if not api_key:
+        raise RegistryError("Account has no API key — save the API key before generating a login URL.")
+    return {
+        "loginUrl": _KITE_LOGIN_URL_TPL.format(api_key=api_key),
+        "apiKeyMasked": _mask(api_key),
+        "accountId": account_id,
+        "accountName": account.get("accountName"),
+    }
+
+
+def exchange_zerodha_token(
+    account_id: str,
+    request_token: str,
+    *,
+    http_post: HttpPost | None = None,
+    http_get: Any = None,
+) -> dict[str, Any]:
+    """BA-ZERODHA-AUTH: exchange a Zerodha request_token for an access_token.
+
+    Computes the Kite checksum (SHA256(api_key + request_token + api_secret)),
+    POSTs to /session/token, stores the access_token in the registry account
+    (never returned/logged), then runs read-only profile validation.
+
+    Returns a PUBLIC result — no raw token, no apiSecret. LIVE stays blocked.
+    Raises RegistryError for missing account, wrong broker, or missing creds.
+    """
+    from app.adapters.zerodha_auth import validate_zerodha_profile
+
+    poster = http_post or _default_kite_post
+    rt = (request_token or "").strip()
+    if not rt:
+        raise RegistryError("request_token is required.")
+
+    with _lock:
+        data = _load()
+        account = next((a for a in data["accounts"] if a.get("id") == account_id), None)
+        if account is None:
+            raise RegistryError(f"Account not found: {account_id}")
+        if (account.get("broker") or "").upper() != "ZERODHA":
+            raise RegistryError(f"Account {account_id} is not a ZERODHA account.")
+
+        api_key = (account.get("apiKey") or "").strip()
+        api_secret = (account.get("apiSecret") or "").strip()
+        if not api_key or not api_secret:
+            raise RegistryError(
+                "Account is missing API key or API secret — save credentials before exchanging token."
+            )
+
+        # Kite checksum: SHA256(api_key + request_token + api_secret) — NEVER logged
+        checksum = hashlib.sha256(
+            f"{api_key}{rt}{api_secret}".encode("utf-8")
+        ).hexdigest()
+
+        headers = {"X-Kite-Version": _KITE_VERSION}
+        form_data = {"api_key": api_key, "request_token": rt, "checksum": checksum}
+
+        try:
+            status_code, body = poster(_KITE_SESSION_URL, headers, form_data)
+        except Exception as exc:
+            logger.warning("ZERODHA_TOKEN_EXCHANGE_NETWORK_ERROR %s", type(exc).__name__)
+            raise RegistryError(f"Network error during token exchange: {type(exc).__name__}")
+
+        if status_code != 200 or (body.get("status") != "success"):
+            error_type = (body.get("error_type") or "")
+            message = (body.get("message") or f"HTTP {status_code}")
+            logger.warning("ZERODHA_TOKEN_EXCHANGE_FAILED status=%s error=%s", status_code, error_type)
+            raise RegistryError(f"Token exchange failed: {message} ({error_type or status_code})")
+
+        token_data = body.get("data") or {}
+        access_token = (token_data.get("access_token") or "").strip()
+        if not access_token:
+            raise RegistryError("Token exchange succeeded but access_token was empty in response.")
+
+        # Store access token — NEVER log it
+        account["accessToken"] = access_token
+        account["tokenRef"] = access_token
+        account["tokenSavedAt"] = _now_iso()
+        account["tokenStatus"] = "UNKNOWN"  # will be updated by profile validation below
+        account["updatedAt"] = _now_iso()
+
+        # Run read-only profile validation immediately
+        result = validate_zerodha_profile(account, http_get=http_get)
+        account["tokenStatus"] = result.status
+        account["lastValidatedAt"] = result.last_validated_at
+        if result.status == "VALID":
+            account["profile"] = result.profile_metadata()
+
+        account["updatedAt"] = _now_iso()
+        _save(data)
+        logger.info(
+            "ZERODHA_TOKEN_EXCHANGED id=%s tokenStatus=%s", account_id, result.status
+        )
+
+        return {
+            "accepted": True,
+            "accountId": account_id,
+            "hasAccessToken": True,
+            "tokenStatus": result.status,
+            "lastValidatedAt": result.last_validated_at,
+            "profileValidated": result.status == "VALID",
+            "liveAllowed": False,
+            "liveBlockedReason": LIVE_BLOCKED_REASON,
+            "account": to_public(account),
+        }
 
 
 # ── Public API: routing ─────────────────────────────────────────────────────

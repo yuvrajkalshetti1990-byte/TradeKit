@@ -15,6 +15,9 @@ Proves:
 from __future__ import annotations
 
 import inspect
+import os
+import shutil
+import time
 from datetime import date
 from pathlib import Path
 
@@ -24,6 +27,22 @@ from app.adapters.instruments import Broker, CanonicalInstrument, Segment
 from app.adapters import zerodha_resolver as zr
 
 FIXTURE = Path(__file__).parent / "fixtures" / "zerodha_instruments_sample.csv"
+
+
+def _fresh_fixture(tmp_path) -> Path:
+    """Copy the checked-in fixture to a temp file stamped with mtime=now.
+
+    The checked-in fixture's mtime drifts past STALE_THRESHOLD_HOURS over time,
+    which would make master_freshness() emit a ZERODHA_MASTER_STALE warning.
+    Tests asserting a clean (no-warning) freshness state must use a freshly
+    stamped copy so the production staleness logic is still exercised (now =>
+    not stale) without depending on the fixture file's age on disk.
+    """
+    dest = tmp_path / "zerodha_instruments_fresh.csv"
+    shutil.copy(FIXTURE, dest)
+    now = time.time()
+    os.utime(dest, (now, now))
+    return dest
 
 
 def _canon(underlying="NIFTY", strike=23300, ot="CE", exp=date(2026, 6, 9), exch="NSE"):
@@ -145,14 +164,17 @@ def test_freshness_metadata():
     assert missing["reason"] == zr.ZERODHA_INSTRUMENT_MASTER_MISSING
 
 
-def test_resolver_readiness_pass():
-    rd = zr.resolver_readiness(FIXTURE)
+def test_resolver_readiness_pass(tmp_path):
+    # Use a freshly stamped copy so the production staleness check (>25h) does
+    # not emit a ZERODHA_MASTER_STALE warning due to the checked-in fixture age.
+    rd = zr.resolver_readiness(_fresh_fixture(tmp_path))
     assert rd["status"] == "READY"
     assert rd["niftyOptionResolution"] == "PASS"
     assert rd["masterPresent"] is True
     # Lot-size sanity guard: correct fixture (65) emits NO warning.
     assert rd["niftyLotSize"] == 65
     assert rd["expectedNiftyLotSize"] == 65
+    assert rd["stale"] is False
     assert rd.get("warnings") == []
 
 
@@ -171,10 +193,10 @@ def test_resolver_readiness_warns_on_stale_lot_size(tmp_path):
     assert any(zr.ZERODHA_NIFTY_LOT_SIZE_UNEXPECTED in w for w in rd["warnings"])
 
 
-def test_resolver_readiness_banknifty_lot_size_30_no_warning():
+def test_resolver_readiness_banknifty_lot_size_30_no_warning(tmp_path):
     """Standard fixture has BANKNIFTY lot 30 → readiness probes it, reports 30,
     and emits NO BANKNIFTY warning (and stays READY)."""
-    rd = zr.resolver_readiness(FIXTURE)
+    rd = zr.resolver_readiness(_fresh_fixture(tmp_path))
     assert rd["status"] == "READY"
     assert rd["bankniftyLotSize"] == 30
     assert rd["expectedBankniftyLotSize"] == 30

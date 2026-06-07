@@ -877,7 +877,7 @@ export default function Home() {
                   onClick={resetAccountMtm}
                   disabled={resettingAccount}
                   className="btn-reset disabled:opacity-50"
-                  title="Reset ACCOUNT MTM state (clears halt, peak, stop)"
+                  title="Reset ACCOUNT MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
                 >
                   {resettingAccount ? '…' : 'RESET'}
                 </button>

@@ -850,7 +850,7 @@ const AccountSummary = ({
                   onClick={() => resetMtm('strategy')}
                   disabled={resettingScope === 'strategy'}
                   className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
-                  title="Reset STRATEGY MTM state (clears halt, peak, stop)"
+                  title="Reset STRATEGY MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
                 >
                   {resettingScope === 'strategy' ? '…' : 'RESET'}
                 </button>

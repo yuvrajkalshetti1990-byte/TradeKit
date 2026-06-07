@@ -43,6 +43,7 @@ from app.strategy.regime_engine import (
 )
 from app.strategy.signal_engine import proc_signal, BarData, SignalResult
 from app.strategy.strike_state import StrikeState, PINE_LABEL_MAP
+from app.strategy.manual_price_resolver import resolve_manual_ltp
 from app.strategy.trade_state import (
     close_trade,
     create_trade,
@@ -4302,14 +4303,9 @@ class StrategyRunner:
             entry = float(trade["entry_price"])
             qty = int(trade["qty"])
             direction = trade["direction"]
-            ltp = None
-            try:
-                sl = StrikeLabel(trade["label"])
-                strike = self.strikes.get(sl)
-                if strike and strike.close and strike.close > 0:
-                    ltp = float(strike.close)
-            except (ValueError, AttributeError):
-                pass
+            # MTM-FIX-1: SINGLE_LEG rows price off ce_close/pe_close, STRADDLE off
+            # combined close. resolve_manual_ltp owns this branch (fail-closed → None).
+            ltp = resolve_manual_ltp(self, trade)
             if ltp is not None:
                 if direction == "SHORT":
                     floating += (entry - ltp) * qty
@@ -4330,12 +4326,10 @@ class StrategyRunner:
                         return False
         if scope in ("manual", "account"):
             for trade in self._mtm_manual_active_cache:
-                try:
-                    sl = StrikeLabel(trade["label"])
-                    strike = self.strikes.get(sl)
-                    if not strike or not strike.close or strike.close <= 0:
-                        return False
-                except (ValueError, AttributeError):
+                # MTM-FIX-1: per-trade reliability uses the same leg-aware resolver
+                # as floating P&L (SINGLE_LEG → ce_close/pe_close, STRADDLE → close).
+                ltp = resolve_manual_ltp(self, trade)
+                if ltp is None:
                     return False
         return True
 
@@ -4480,21 +4474,46 @@ class StrategyRunner:
                     strategy_failed += 1
 
         if scope in ("account", "manual"):
+            from db.manual_models import close_manual_trade_by_id
             active_rows, _ = await _list_from_db(self.index_name)
+            # MTM-FIX-1: SINGLE_LEG rows must be closed per-ID off their leg LTP;
+            # STRADDLE/legacy rows keep the label+direction close path (deduped).
             seen: set[tuple[str, str]] = set()
             for trade in active_rows:
+                instrument_type = (trade.get("instrument_type") or "STRADDLE").upper()
+
+                if instrument_type == "SINGLE_LEG":
+                    ltp = resolve_manual_ltp(self, trade)
+                    if ltp is None:
+                        manual_skipped += 1
+                        logger.warning(
+                            "MTM_HALT_MANUAL_SKIP | no_ltp | id=%s | label=%s | leg=%s | dir=%s",
+                            trade.get("manual_trade_id"), trade["label"], trade.get("leg"), trade["direction"],
+                        )
+                        continue
+                    now_iso = datetime.now(MARKET_TZ).isoformat()
+                    status, _closed = await close_manual_trade_by_id(
+                        trade["manual_trade_id"],
+                        ltp,
+                        now_iso,
+                        f"MTM_{scope.upper()}_HALT",
+                    )
+                    if status == "OK":
+                        manual_closed += 1
+                    else:
+                        manual_skipped += 1
+                        logger.warning(
+                            "MTM_HALT_MANUAL_SKIP | close_failed=%s | id=%s | label=%s | leg=%s",
+                            status, trade.get("manual_trade_id"), trade["label"], trade.get("leg"),
+                        )
+                    continue
+
+                # STRADDLE / legacy — dedup by (label, direction) and close all matching.
                 pair = (trade["label"], trade["direction"])
                 if pair in seen:
                     continue
                 seen.add(pair)
-                ltp = None
-                try:
-                    sl = StrikeLabel(trade["label"])
-                    strike = self.strikes.get(sl)
-                    if strike and strike.close and strike.close > 0:
-                        ltp = float(strike.close)
-                except (ValueError, AttributeError):
-                    pass
+                ltp = resolve_manual_ltp(self, trade)
                 if ltp is None:
                     manual_skipped += 1
                     logger.warning(

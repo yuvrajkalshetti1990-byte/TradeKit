@@ -26,6 +26,7 @@ from typing import Any
 from fastapi import APIRouter, Body
 from fastapi.exceptions import HTTPException
 
+from app.routes.auth_routes import resolve_pending_callback
 from app.services import broker_registry as reg
 
 router = APIRouter(prefix="/api/v1/broker", tags=["broker-registry"])
@@ -105,6 +106,59 @@ async def routing_readiness() -> dict[str, Any]:
 @router.get("/constraints")
 async def constraints() -> dict[str, Any]:
     return _ok(reg.get_constraints())
+
+
+# ── BA-ZERODHA-AUTH: login URL + token exchange ─────────────────────────────
+@router.get("/accounts/{account_id}/zerodha/login-url")
+async def zerodha_login_url(account_id: str) -> dict[str, Any]:
+    """Return the Zerodha Kite login URL for a registry account.
+
+    Read-only — never exposes apiSecret. No network call. No order/position API.
+    """
+    try:
+        return _ok(reg.zerodha_login_url(account_id))
+    except reg.RegistryError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc))
+
+
+@router.post("/accounts/{account_id}/zerodha/exchange-token")
+async def zerodha_exchange_token(
+    account_id: str, payload: dict[str, Any] = Body(...)
+) -> dict[str, Any]:
+    """BA-ZERODHA-AUTH: exchange a Zerodha request_token for an access_token.
+
+    Accepts either:
+      - callback_id  — opaque one-time ID from the OAuth callback redirect (preferred).
+                       Backend resolves it to request_token without exposing the token.
+      - request_token — raw token (direct API / testing only; never sent from the UI).
+
+    Stores access_token internally (never returned), runs profile validation,
+    updates tokenStatus + lastValidatedAt + profile metadata in the registry.
+    No order/position/trade API is called. LIVE stays blocked.
+    """
+    callback_id = (payload.get("callback_id") or "").strip()
+    request_token = (payload.get("request_token") or "").strip()
+
+    if callback_id:
+        resolved = resolve_pending_callback(callback_id)
+        if not resolved:
+            raise HTTPException(
+                status_code=400,
+                detail="Zerodha callback ID not found or expired — please log in again.",
+            )
+        request_token = resolved
+    elif not request_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Either callback_id or request_token is required in request body.",
+        )
+
+    try:
+        return _ok(reg.exchange_zerodha_token(account_id, request_token))
+    except reg.RegistryError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc))
 
 
 # ── Zerodha instrument resolution (LIVE-2, read-only) ───────────────────────

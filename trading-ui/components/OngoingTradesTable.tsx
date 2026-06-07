@@ -369,7 +369,7 @@ const OngoingTradesTable = ({
               <span style={{ fontSize: 9, color: 'var(--tk-down)' }}>{saveMtmError}</span>
             )}
             <button onClick={resetManualMtm} disabled={resettingManual}
-              title="Reset MANUAL MTM state (clears halt, peak, stop)"
+              title="Reset MANUAL MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
               className="rounded-[4px] disabled:opacity-50 transition-opacity"
               style={{ fontSize: 9, padding: '2px 9px', background: 'var(--tk-bg-3)', color: 'var(--tk-fg-2)', border: '1px solid var(--tk-border-2)', cursor: 'pointer' }}>
               {resettingManual ? '…' : 'RESET'}

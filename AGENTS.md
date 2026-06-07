@@ -8,6 +8,44 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ---
 
+## Agent Routing Rule
+
+For any non-trivial project task, classify before work starts:
+
+- **Class A: small safe UI/text/display/read-only change**
+  - Route: Code -> Test only.
+
+- **Class B: limited-risk backend/frontend change**
+  - Route: Planner Lite -> Code -> Test.
+
+- **Class C: strategy, signal, MTM, DB, broker, execution, LIVE, market-data ownership, adapter runtime, or trade lifecycle**
+  - Route: Planner -> approval gate -> Code -> Test -> Audit/Live.
+  - Stop before code until user approval.
+
+- **Live-validation-only: read-only runtime/market checks**
+  - Route: Audit-only read-only.
+  - No code changes, no broker orders, no execution mode changes.
+
+Mandatory Step 0 before broad file reads or agent delegation:
+
+1. Run graph freshness check.
+2. Run `python3 -m blast_context.cli scan-project` if relevant files changed.
+3. Run `python3 -m blast_context.cli radius <target_file>` and `python3 -m blast_context.cli context <target_file>` for target files.
+4. If the target file is unknown, perform a focused owner lookup using task-specific terms, then run radius/context on the likely owner file. Ask one clarification only if multiple unclear owners remain.
+5. Read only returned files/functions first.
+6. Use broad Grep/Glob only if graph context is empty or insufficient, and briefly explain why.
+
+Do not bypass this routing unless the user explicitly says: no agents, direct answer only, audit only, no code, or skip workflow.
+
+Slash commands remain preferred for explicit control:
+
+- `/paper-lite <task>`
+- `/paper-workflow <task>`
+
+Plain/free-form prompts must still auto-route using the same logic when repo instructions are loaded.
+
+---
+
 ## Project Overview
 
 Production-grade options straddle trading engine for NSE (NIFTY / BANKNIFTY / SENSEX).

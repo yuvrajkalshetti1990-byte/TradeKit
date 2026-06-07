@@ -4,7 +4,7 @@
 >
 > **Authoritative sources:** `pythonbackend/docs/pinescript_row.pine` (Pine baseline) and `pythonbackend/parity/reference_pine.py` (Pine-parity ground truth in Python). If Python diverges, Python changes.
 >
-> **Snapshot contract:** Frontend consumes one endpoint only — `GET /api/v1/strategy/table-snapshot`. No fallback, no derivation. (See "Critical Risks" — current route registration is broken.)
+> **Snapshot contract:** Frontend consumes one engine snapshot endpoint — `GET /api/v1/strategy/table-snapshot`. No fallback, no frontend derivation. Deprecated market strike routes must hard-fail instead of serving alternate data paths.
 
 ---
 
@@ -13,10 +13,10 @@
 ```
 tradingUi-main 2/
 ├── pythonbackend/          # FastAPI engine, Pine-parity strategy core, parity tooling
-├── trading-ui/             # Next.js 15 frontend (view-only renderer)
+├── trading-ui/             # Next.js 16 frontend (view-only renderer)
 ├── data/                   # Repo-root data dir (empty placeholder)
 ├── strategy_data.db        # SQLite — engine state + trades (8 MB at scan time)
-├── .claude/agents/         # Repo-local agent prompts (pine-script-analyst, etc.)
+├── .claude/agents/         # Repo-local agent prompts/workflow agents
 ├── testbfile.py            # Loose scratch — not part of runtime
 ├── replace_market_strikes.py / rewrite_strike_table.py  # Loose scripts — flag for cleanup
 └── ARCHITECTURE.md         # This file
@@ -31,18 +31,44 @@ pythonbackend/
 ├── main.py                       # FastAPI entry. Mounts routers, init_db lifespan.
 ├── app/
 │   ├── config.py                 # CORS_ORIGINS, PORT, DATA_DIR, broker keys
+│   ├── adapters/                 # Broker/runtime adapters and resolvers
+│   │   ├── contracts.py / interfaces.py / models.py
+│   │   ├── paper_adapter.py      # PAPER execution adapter
+│   │   ├── fyers_adapter.py      # Fyers adapter
+│   │   ├── zerodha_resolver.py   # Read-only Zerodha instrument master resolver
+│   │   ├── zerodha_auth.py       # Zerodha OAuth/token helper layer
+│   │   ├── zerodha_dry_run.py    # Readiness/dry-run helpers; no order placement
+│   │   ├── zerodha_live_adapter.py # LIVE adapter scaffold; execution still blocked by policy
+│   │   ├── live_order_ownership.py / live_reconciliation.py / live_squareoff.py
+│   │   └── resolver.py / symbol_resolver.py / instruments.py
 │   ├── models/                   # Broker + market + indicator wrappers
 │   │   ├── auth_model.py         # HDFC Sky auth flow
 │   │   ├── fyers_model.py        # Fyers token + REST client
 │   │   ├── hdfc_sky_model.py     # HDFC Sky REST client
 │   │   ├── zerodha_model.py      # Zerodha (Kite) token plumbing
 │   │   ├── market_model.py       # is_market_open, fetch_nifty_* helpers
-│   │   ├── indicator_model.py    # ⚠ MISSING ON DISK — only .pyc exists (see Risks)
-│   │   └── price_calculator.py   # ⚠ MISSING ON DISK — only .pyc exists (see Risks)
+│   │   ├── indicator_model.py    # calc_rsi, calc_roc, calc_dmi_adx, calc_chop
+│   │   ├── price_calculator.py   # Price helper utilities
+│   │   ├── symbol_master.py      # Symbol master data helpers
+│   │   └── market_session.py     # Market session calendar/session helpers
 │   ├── routes/
-│   │   ├── api_routes.py         # /api/v1/market/* + /api/v1/auth/status
+│   │   ├── api_routes.py         # /api/v1/market/* + deprecated hard-fail routes
 │   │   ├── auth_routes.py        # /auth/* — Fyers, Zerodha, HDFC OAuth
-│   │   └── strategy_routes.py    # /api/v1/strategy/* — engine control + snapshot
+│   │   ├── strategy_routes.py    # /api/v1/strategy/* — engine control + snapshot
+│   │   ├── manual_trade_routes.py # /api/v1/manual-trades/* — manual/QTP trade lifecycle
+│   │   ├── mtm_routes.py         # /api/v1/mtm/* — MTM summary/config/reset
+│   │   ├── broker_account_routes.py # /api/v1/broker/* — account registry + role routing
+│   │   ├── broker_readiness_routes.py # /api/v1/broker/* — read-only broker readiness
+│   │   ├── market_data_health_routes.py # /api/v1/market-data/* — data health
+│   │   ├── market_quotes_routes.py # Market quote helpers
+│   │   ├── market_session_routes.py # Market session/status helpers
+│   │   ├── symbol_validate_routes.py # /api/v1/broker/symbols/* — symbol validation
+│   │   ├── auto_strike_routes.py # Auto-strike helpers
+│   │   ├── symbol_master_health_routes.py
+│   │   ├── backtest_routes.py    # /api/v1/backtest/* — backtest lab
+│   │   └── ai_analysis_routes.py # /api/v1/ai-analysis/*
+│   ├── services/
+│   │   └── broker_registry.py    # Broker accounts, routing, readiness state storage
 │   └── strategy/                 # ─── Pine-parity strategy core ───
 │       ├── strategy_runner.py    # StrategyRunner — bar-by-bar, per-strike loop
 │       ├── data_engine.py        # CE+PE candle fetch, synthetic straddle build
@@ -90,15 +116,18 @@ pythonbackend/
 
 ---
 
-## 3. Frontend — `trading-ui/` (Next.js 15 App Router)
+## 3. Frontend — `trading-ui/` (Next.js 16 App Router)
 
 ```
 trading-ui/
 ├── app/
 │   ├── page.tsx                  # Home — dashboard tabs (dashboard|charts|history|validation)
 │   ├── layout.tsx                # Root layout
+│   ├── settings.tsx              # Settings implementation
 │   ├── settings/page.tsx         # Settings UI
 │   ├── trades/page.tsx           # Trade history view
+│   ├── ai-analysis/page.tsx      # AI analysis view
+│   ├── backtest/page.tsx         # Backtest lab view
 │   ├── auth/{exchange,status}/route.ts   # OAuth bounce + status proxy
 │   └── api/market/
 │       ├── nifty-price/route.ts          # Proxy → backend /api/v1/market/nifty-price
@@ -112,6 +141,9 @@ trading-ui/
 │   ├── AccountSummary.tsx        # Account cards
 │   ├── ValidationDashboard.tsx   # Telemetry view
 │   ├── StartupOrchestrator.tsx   # Engine boot coordinator
+│   ├── BrokerRoutingSettings.tsx # Broker account/routing/readiness UI
+│   ├── SystemHealthPanel.tsx     # System/broker/data health UI
+│   ├── TradingHistory.tsx        # History view component
 │   ├── MobileTradingDashboard.tsx
 │   ├── StrategySettingsModal.tsx / TradingSettingsModal.tsx / LoginModal.tsx
 │   ├── AITradingChat.tsx
@@ -152,6 +184,9 @@ flowchart LR
         SNAP["routes/strategy_routes.py<br/>GET /api/v1/strategy/<br/>table-snapshot"]
         VAL["validation_engine.py<br/>+ stats_engine.py"]
         PAR["parity/reference_pine.py<br/>AUTHORITATIVE"]
+        BREG["services/broker_registry.py<br/>+ routes/broker_account_routes.py<br/>account routing/readiness"]
+        MTM["routes/mtm_routes.py<br/>MTM summary/config/reset"]
+        MAN["routes/manual_trade_routes.py<br/>Manual/QTP trades"]
         DB[("strategy_data.db<br/>(SQLite via db/models.py)")]
     end
 
@@ -159,6 +194,7 @@ flowchart LR
         FX["app/page.tsx + tabs"]
         SPT["components/<br/>StrikePricesTable.tsx<br/>(view-only)"]
         OT["OngoingTradesTable<br/>PinePnLTable<br/>ValidationDashboard"]
+        BRS["BrokerRoutingSettings<br/>SystemHealthPanel"]
         SO["StartupOrchestrator"]
         FP["app/api/market/* proxy"]
     end
@@ -175,14 +211,19 @@ flowchart LR
     RUN -.orchestrates.-> ENT
     STK --> SNAP
     TRD --> DB
+    MAN --> DB
+    MTM --> DB
     DB --> SNAP
     VAL --> SNAP
+    BREG -. readiness/config only .-> BRS
     PINE -. parity ref .-> PAR
     PAR -. validates .-> IND
     PAR -. validates .-> SIG
 
     SNAP -- "JSON snapshot" --> SPT
     SNAP --> OT
+    MTM --> OT
+    MAN --> OT
     FX --> SO
     SO -. start/stop .-> RUN
     FP -- "proxy" --> SNAP
@@ -192,14 +233,14 @@ flowchart LR
 
 ## 5. Critical Risks (read before touching anything)
 
-### R1 — Source files referenced but missing on disk (CRITICAL)
-`app/models/indicator_model.py` and `app/models/price_calculator.py` do **not exist** as source, but their compiled bytecode lives in `app/models/__pycache__/`. `main.py:13` imports `from app.models.indicator_model import calc_rsi, calc_roc, calc_dmi_adx, calc_chop`. Several engine modules import it too. The engine currently runs on **orphaned bytecode**. A clean `find . -name __pycache__ -exec rm -rf` will brick the system. A fresh `git clone` cannot start. **Restore source from git history before any other work.**
+### R1 — Source files referenced but missing on disk (FIXED/OBSOLETE)
+Historical note retained because older docs referenced this risk. As of 2026-06-07, `app/models/indicator_model.py` and `app/models/price_calculator.py` both exist as source files. Do not treat these sources as missing.
 
-### R2 — Table-snapshot route path is double-prefixed (HIGH)
-`strategy_routes.py` declares `router = APIRouter(prefix="/api/v1/strategy")`. `main.py:53` mounts it with no extra prefix. The route is defined as `@router.get("/v1/strategy/table-snapshot")` — final URL = `/api/v1/strategy/v1/strategy/table-snapshot`. Frontend (`StrikePricesTable.tsx:423`) calls `/api/v1/strategy/table-snapshot`. Either the route works only because something else is serving the URL the frontend hits, or the dashboard has been silently 404'ing on snapshot and falling back somewhere. Verify in logs **before** "fixing" — see also R3.
+### R2 — Table-snapshot route path is double-prefixed (FIXED/OBSOLETE)
+Historical note retained. As of 2026-06-07, `strategy_routes.py` owns `router = APIRouter(prefix="/api/v1/strategy")` and `@router.get("/table-snapshot")`; `main.py` mounts it without an extra prefix. Canonical final URL: `GET /api/v1/strategy/table-snapshot`.
 
-### R3 — `api_routes.py:228` explicitly redirects to `/v1/strategy/table-snapshot`
-A 410-style message says `"REMOVED: Use /v1/strategy/table-snapshot"` — the deprecation message references a path that doesn't actually exist either. Two route names in flight; pick one and hard-fail the other.
+### R3 — Deprecated market route points at wrong table-snapshot path (FIXED/OBSOLETE)
+Historical note retained. As of 2026-06-07, `api_routes.py` hard-fails `GET /api/v1/market/strikes` with HTTP 410 and references `Use /api/v1/strategy/table-snapshot`.
 
 ### R4 — Parity baseline files coexist
 `pythonbackend/app/strategy/parity_diff.py` and `pythonbackend/parity/parity_diff.py` both exist. Confirm which is authoritative and delete the other (per global rule: no dual pipelines).
@@ -212,6 +253,9 @@ A 410-style message says `"REMOVED: Use /v1/strategy/table-snapshot"` — the de
 
 ### R7 — Frontend has no engine-down rendering review yet
 `StrikePricesTable.tsx` was not exhaustively audited in this pass. Project rule says it must render explicit OFFLINE state with no fallback. Needs a dedicated audit before broker work continues.
+
+### R8 — Broker account/routing readiness is config/readiness only
+`broker_account_routes.py`, `broker_registry.py`, and `zerodha_resolver.py` are architecture-relevant current files. They must stay broker-auth/readiness/routing documentation and storage paths until an approved execution workflow exists. Current architecture still treats true LIVE broker execution as blocked.
 
 ---
 
@@ -273,14 +317,13 @@ Migration must be **incremental and additive**. No big-bang rename.
 
 ## 8. Safe Implementation Roadmap (priority order)
 
-1. **R1 — restore missing source files** for `indicator_model.py` + `price_calculator.py` from git history. Without this, restart is broken.
-2. **R2/R3 — collapse to one canonical snapshot route** and hard-fail the deprecated path with HTTP 410.
-3. **R4 — delete the duplicate `parity_diff.py`** (pick one; remove the other).
-4. **Audit `StrikePricesTable.tsx` for engine-down / transport-error rendering paths** (no fallback values).
-5. **Fyers MCP integration in `broker_adapters.FyersAdapter`** — keep the adapter signature; do not refactor surrounding code.
-6. **Introduce `app/brokers/` package additively** — re-export existing models so old import paths still work. Then migrate imports in a second pass.
-7. **Stand up `app/execution/`** before second broker goes live.
-8. **Move loose audit/scratch scripts** into `tools/`.
+1. **R4 — resolve duplicate `parity_diff.py` ownership** (pick one authoritative comparator; remove or clearly demote the other only with approval).
+2. **Audit `StrikePricesTable.tsx` for engine-down / transport-error rendering paths** (no fallback values).
+3. **Keep broker account/routing work read-only until LIVE execution is explicitly approved** — broker readiness is not order placement.
+4. **Fyers/Zerodha adapter work must stay behind broker-specific adapter boundaries** — do not import broker auth into `StrategyRunner`.
+5. **Introduce `app/brokers/` package additively** — re-export existing models so old import paths still work. Then migrate imports in a second pass.
+6. **Stand up `app/execution/`** before true LIVE broker order routing goes live.
+7. **Move loose audit/scratch scripts** into `tools/`.
 
 Every step above ships independently. None of them touch Pine logic.
 
@@ -293,4 +336,4 @@ Every step above ships independently. None of them touch Pine logic.
 - **When you change Pine-touching code:** update §6 (parity risk register) and re-run `pythonbackend/parity/test_restart_parity.py`.
 - **When you discover a new risk:** add it to §5 with severity (CRITICAL / HIGH / MED) and a fix owner.
 
-Last verified against repo state: 2026-05-15.
+Last verified against repo state: 2026-06-07.
