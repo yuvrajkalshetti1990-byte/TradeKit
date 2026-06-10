@@ -144,3 +144,42 @@ After close — Export TradingView 3-min S3 CSV, run parity diff
 - Reviewer rejects once → Generator fixes and resubmits
 - Reviewer rejects twice → escalate to human
 - Human reviews REVIEW.md before any further changes
+
+---
+
+## Mission: Trading Engine Hardening (started 2026-06-10)
+
+Branch: `claude/trading-engine-hardening-706c1i` | PRD: `HARDENING_PRD.md` (repo root)
+
+### Phase status
+- Phase 0 (PRD + repo audit): COMPLETE — awaiting Yuvi sign-off
+- Phase 1 (parity registry/classifier): NOT STARTED — gated
+- Phase 2 (capture/replay): NOT STARTED — gated
+- Phase 3 (prod-readiness audit): NOT STARTED — gated
+
+### Decisions made (Phase 0)
+- Reuse-first: existing parity/ tools are kept as-is; Phase 1 adds
+  divergence_registry.yaml + BUG/WHITELISTED/UNCLASSIFIED classifier
+  + entry/exit signal diff + JSON report as additive layers.
+- Existing app/replay/ is a diagnostic lab, NOT capture-substitute
+  replay; Phase 2 adds raw JSONL capture at fyers_model boundary and
+  REPLAY_DATE adapter substitution (interfaces.py seam already exists).
+- Where this file conflicts with CLAUDE.md (Session 19), CLAUDE.md wins.
+
+### STALE entries in this file (do not trust; corrections pending Q7)
+- DIV-001 "Confirmed Correct" body-only H/L: superseded by Session 15
+  4-candidate Pine formula (data_engine.py:265-266). ohlc_audit.py
+  docstring "KNOWN BUG" is likewise stale.
+- "indicator_model.py — DELETED": file exists and is imported by
+  app/strategy/indicators.py:14 (CLAUDE.md lists it as a key file).
+- "Long ignore_logic not implemented": forced-entry ignore_logic path
+  implemented per CLAUDE.md Session 12 (tick-authority, 7s window
+  Session 19).
+- "Replay certification / Parity diff engine (Phase 3)" frozen list:
+  parity tools now exist and are certified per FINAL_PARITY_REPORT.md.
+
+### Open threads (blocking, owner: Yuvi)
+- Q1–Q8 in HARDENING_PRD.md §9 — especially: whitelist confirmation
+  for 11 divergence candidates, WS tick capture scope, injectable-clock
+  approval for strategy_runner.py.
+- TradingView full-day export CSV needed for Phase 1 success criteria.
