@@ -1,0 +1,6 @@
+#!/bin/sh
+# Backup graph refresh after every commit.
+# Primary update mechanism: pre-workflow git status check in /paper-lite and /paper-workflow.
+# This hook keeps the graph current for non-workflow uses (direct radius queries, etc.).
+cd "$(git rev-parse --show-toplevel)"
+python3 -m blast_context.cli scan-project 2>&1 | tail -2

@@ -252,12 +252,16 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     else:
         overall_status = "OK"
 
+    from app.services import raw_capture as _raw_capture
+
     return {
         "status": "success",
         "data": {
             "index": idx.value,
             "engineRunning": engine_running,
             "overallStatus": overall_status,
+            # Phase 2A — read-only raw-capture observability (RAW_CAPTURE flag; default off)
+            "rawCapture": _raw_capture.status(),
             "marketCalendar": {
                 "isSessionOpen": is_session_open,
                 "isHoliday": is_holiday,

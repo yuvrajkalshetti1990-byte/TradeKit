@@ -59,7 +59,9 @@ async def auth_status():
 async def nifty_price():
     try:
         from app.models import fyers_model, zerodha_model
-        
+
+        provider_attempts: list[dict] = []
+
         # Try Fyers first if connected
         # Symbol: NSE:NIFTY50-INDEX (NSE spot index, NOT futures)
         # Price type: LTP (last traded price, REST quote — not a candle close)
@@ -80,15 +82,20 @@ async def nifty_price():
                         "changePercent": fyers_data["changePercent"],
                         "timestamp": ts,
                         "source": "fyers",
+                        "selectedProvider": "FYERS",
                     },
                 }
+            provider_attempts.append({"provider": "FYERS", "status": "FAILED", "reason": "FYERS_FETCH_FAILED"})
+        else:
+            provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
 
-        # Try Zerodha
+        # Try Zerodha (read-only index quote fallback — not used for strategy execution)
         if zerodha_model._access_token:
             kite_data = await asyncio.to_thread(zerodha_model.fetch_nifty_price)
             if kite_data:
                 ts = _iso_now()
-                logger.info(f"NIFTY_PRICE [zerodha] price={kite_data['price']} ts={ts}")
+                provider_attempts.append({"provider": "ZERODHA", "status": "SUCCESS"})
+                logger.info(f"NIFTY_PRICE [zerodha_fallback] price={kite_data['price']} ts={ts}")
                 return {
                     "status": "success",
                     "connected": True,
@@ -100,9 +107,13 @@ async def nifty_price():
                         "change": kite_data["change"],
                         "changePercent": kite_data["changePercent"],
                         "timestamp": ts,
-                        "source": "zerodha",
+                        "source": "ZERODHA_REST",
+                        "selectedProvider": "ZERODHA",
+                        "providerAttempts": provider_attempts,
+                        "warning": "FYERS_UNAVAILABLE_USED_ZERODHA_FALLBACK",
                     },
                 }
+            provider_attempts.append({"provider": "ZERODHA", "status": "FAILED", "reason": "ZERODHA_FETCH_FAILED"})
 
         nifty = await fetch_nifty_data()
         if nifty:
@@ -122,6 +133,9 @@ async def nifty_price():
                     "changePercent": round(_to_float(nifty.get("pChange")) or 0, 1),
                     "timestamp": ts,
                     "source": "nse",
+                    "selectedProvider": "NSE_SCRAPER",
+                    "providerAttempts": provider_attempts,
+                    "warning": "FYERS_AND_ZERODHA_UNAVAILABLE_USED_NSE_SCRAPER",
                 },
             }
 
@@ -133,13 +147,34 @@ async def nifty_price():
 async def banknifty_price():
     try:
         from app.models import fyers_model, zerodha_model
+
+        provider_attempts: list[dict] = []
+
         if fyers_model._access_token:
             data = await asyncio.to_thread(fyers_model.fetch_market_price, "NSE:NIFTYBANK-INDEX")
-            if data: return {"status": "success", "data": data}
+            if data:
+                return {"status": "success", "data": {**data, "selectedProvider": "FYERS"}}
+            provider_attempts.append({"provider": "FYERS", "status": "FAILED", "reason": "FYERS_FETCH_FAILED"})
+        else:
+            provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
+
+        # Read-only index quote fallback — not used for strategy execution
         if zerodha_model._access_token:
             data = await asyncio.to_thread(zerodha_model.fetch_market_price, "NSE:NIFTY BANK")
-            if data: return {"status": "success", "data": data}
-        
+            if data:
+                provider_attempts.append({"provider": "ZERODHA", "status": "SUCCESS"})
+                return {
+                    "status": "success",
+                    "data": {
+                        **data,
+                        "source": "ZERODHA_REST",
+                        "selectedProvider": "ZERODHA",
+                        "providerAttempts": provider_attempts,
+                        "warning": "FYERS_UNAVAILABLE_USED_ZERODHA_FALLBACK",
+                    },
+                }
+            provider_attempts.append({"provider": "ZERODHA", "status": "FAILED", "reason": "ZERODHA_FETCH_FAILED"})
+
         # Fallback to NSE Scraper
         bn = await fetch_market_index_data("NIFTY BANK")
         if bn:
@@ -150,8 +185,11 @@ async def banknifty_price():
                     "price": bn.get("lastPrice"),
                     "change": round(_to_float(bn.get("change")) or 0, 2),
                     "changePercent": round(_to_float(bn.get("pChange")) or 0, 1),
-                    "source": "nse"
-                }
+                    "source": "nse",
+                    "selectedProvider": "NSE_SCRAPER",
+                    "providerAttempts": provider_attempts,
+                    "warning": "FYERS_AND_ZERODHA_UNAVAILABLE_USED_NSE_SCRAPER",
+                },
             }
         return {"status": "error", "message": "No BANKNIFTY data"}
     except Exception as e:
@@ -162,13 +200,34 @@ async def banknifty_price():
 async def vix_price():
     try:
         from app.models import fyers_model, zerodha_model
+
+        provider_attempts: list[dict] = []
+
         if fyers_model._access_token:
             data = await asyncio.to_thread(fyers_model.fetch_market_price, "NSE:INDIAVIX-INDEX")
-            if data: return {"status": "success", "data": data}
+            if data:
+                return {"status": "success", "data": {**data, "selectedProvider": "FYERS"}}
+            provider_attempts.append({"provider": "FYERS", "status": "FAILED", "reason": "FYERS_FETCH_FAILED"})
+        else:
+            provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
+
+        # Read-only index quote fallback — not used for strategy execution
         if zerodha_model._access_token:
             data = await asyncio.to_thread(zerodha_model.fetch_market_price, "NSE:INDIA VIX")
-            if data: return {"status": "success", "data": data}
-            
+            if data:
+                provider_attempts.append({"provider": "ZERODHA", "status": "SUCCESS"})
+                return {
+                    "status": "success",
+                    "data": {
+                        **data,
+                        "source": "ZERODHA_REST",
+                        "selectedProvider": "ZERODHA",
+                        "providerAttempts": provider_attempts,
+                        "warning": "FYERS_UNAVAILABLE_USED_ZERODHA_FALLBACK",
+                    },
+                }
+            provider_attempts.append({"provider": "ZERODHA", "status": "FAILED", "reason": "ZERODHA_FETCH_FAILED"})
+
         # Fallback to NSE Scraper
         vix = await fetch_market_index_data("INDIA VIX")
         if vix:
@@ -179,8 +238,11 @@ async def vix_price():
                     "price": vix.get("lastPrice"),
                     "change": round(_to_float(vix.get("change")) or 0, 2),
                     "changePercent": round(_to_float(vix.get("pChange")) or 0, 1),
-                    "source": "nse"
-                }
+                    "source": "nse",
+                    "selectedProvider": "NSE_SCRAPER",
+                    "providerAttempts": provider_attempts,
+                    "warning": "FYERS_AND_ZERODHA_UNAVAILABLE_USED_NSE_SCRAPER",
+                },
             }
         return {"status": "error", "message": "No VIX data"}
     except Exception as e:

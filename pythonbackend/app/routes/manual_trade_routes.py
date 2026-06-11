@@ -36,6 +36,8 @@ _VALID_LABELS = {sl.value for sl in StrikeLabel}
 _VALID_DIRECTIONS = {"LONG", "SHORT"}
 _VALID_SOURCES = {"QTP", "ROW"}
 _VALID_PRICE_MODES = {"MARKET", "LIMIT", "TRIGGER"}
+_VALID_INSTRUMENT_TYPES = {"STRADDLE", "SINGLE_LEG"}
+_VALID_LEGS = {"CE", "PE"}
 
 
 class ManualEntryRequest(BaseModel):
@@ -47,6 +49,11 @@ class ManualEntryRequest(BaseModel):
     price: float | None = None
     market_protection: bool = False
     lots: int | None = None
+    # Instrument identity (QTP-2) — additive. Omitting these keeps the exact
+    # legacy STRADDLE (combined CE+PE premium) behavior.
+    instrument_type: str = "STRADDLE"
+    leg: str | None = None
+    symbol: str | None = None
 
 
 class ManualExitRequest(BaseModel):
@@ -57,6 +64,13 @@ class ManualExitRequest(BaseModel):
     price_mode: str = "MARKET"
     price: float | None = None
     market_protection: bool = False
+    # Additive (QTP-2). Single-leg exit must go through manual_trade_id (QTP-3);
+    # a SINGLE_LEG label+direction exit without an id is rejected.
+    instrument_type: str = "STRADDLE"
+    # Additive (QTP-3). When provided, closes exactly that one row by id
+    # (STRADDLE or SINGLE_LEG). When omitted, legacy label+direction close runs
+    # (STRADDLE/legacy rows only — SINGLE_LEG rows are excluded by the DB helper).
+    manual_trade_id: str | None = None
 
 
 def _validate_request(
@@ -122,6 +136,72 @@ def _get_strike_price(runner: Any, label_str: str) -> float:
     return 0.0
 
 
+def _get_leg_ltp(runner: Any, label_str: str, leg: str) -> float | None:
+    """Return the single-leg LTP for the strike: CE → strike.ce_close, PE → strike.pe_close.
+    None if the strike is missing or the leg price is not yet available (<= 0).
+    NEVER returns the combined strike.close — single-leg trades must price off the leg.
+    """
+    try:
+        sl = StrikeLabel(label_str)
+        strike = runner.strikes.get(sl)
+        if strike is None:
+            return None
+        leg_price = strike.ce_close if leg == "CE" else strike.pe_close
+        if leg_price and leg_price > 0:
+            return float(leg_price)
+    except (ValueError, AttributeError):
+        pass
+    return None
+
+
+def _build_leg_symbol(runner: Any, label_str: str, leg: str) -> str | None:
+    """Resolve the exact Fyers CE/PE symbol for the strike from runner config.
+    Single source: build_fyers_symbol() — the same builder the WS subscription uses.
+    """
+    try:
+        sl = StrikeLabel(label_str)
+        strike = runner.strikes.get(sl)
+        if strike is None or not strike.strike_price:
+            return None
+        from app.strategy.data_engine import build_fyers_symbol
+        cfg = runner.config
+        return build_fyers_symbol(
+            cfg.index.value,
+            strike.strike_price,
+            leg,
+            cfg.expiry_yy,
+            cfg.expiry_mm,
+            cfg.expiry_dd,
+        )
+    except (ValueError, AttributeError):
+        return None
+
+
+def _resolve_trade_current_price(runner: Any, trade: dict[str, Any]) -> float | None:
+    """Single price resolver for a manual trade's current/exit price (QTP-3).
+
+    STRADDLE (or legacy/missing instrument_type) → combined strike.close.
+    SINGLE_LEG CE → strike.ce_close.   SINGLE_LEG PE → strike.pe_close.
+
+    Returns None (fail-closed) if the strike is missing, the leg is invalid, or
+    the relevant price is missing/<=0. NEVER falls back to the combined price
+    for a SINGLE_LEG trade.
+    """
+    label_str = trade.get("label")
+    if not label_str:
+        return None
+    instrument_type = (trade.get("instrument_type") or "STRADDLE").upper()
+
+    if instrument_type == "SINGLE_LEG":
+        leg = (trade.get("leg") or "").upper()
+        if leg not in _VALID_LEGS:
+            return None
+        return _get_leg_ltp(runner, label_str, leg)
+
+    # STRADDLE / legacy
+    return _get_current_ltp(runner, label_str)
+
+
 @router.post("/entry")
 async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
     """Create a PAPER manual trade entry. No broker order is placed. Persisted to DB."""
@@ -155,17 +235,83 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
             detail="Engine not running — cannot create manual trade. Start the engine first.",
         )
 
-    if price_mode == "MARKET":
-        entry_price = _get_current_ltp(runner, label_str)
-        if entry_price is None:
+    # --- Instrument identity (QTP-2) ---------------------------------------
+    # STRADDLE = legacy combined CE+PE premium model (unchanged).
+    # SINGLE_LEG = CE-only or PE-only trade priced off the leg LTP.
+    instrument_type = (request.instrument_type or "STRADDLE").upper()
+    if instrument_type not in _VALID_INSTRUMENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"INVALID_INSTRUMENT_TYPE — must be STRADDLE or SINGLE_LEG (got {request.instrument_type}).",
+        )
+
+    leg: str | None = None
+    symbol: str | None = None
+
+    if instrument_type == "STRADDLE":
+        # Legacy behavior, unchanged. leg/symbol must not be set.
+        if request.leg:
             raise HTTPException(
                 status_code=400,
-                detail=f"No LTP available for {label_str}. Engine may still be warming up.",
+                detail="INVALID_LEG — leg must be omitted for STRADDLE.",
             )
-    else:  # LIMIT
-        if request.price is None or request.price <= 0:
-            raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
-        entry_price = request.price
+        if price_mode == "MARKET":
+            entry_price = _get_current_ltp(runner, label_str)
+            if entry_price is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No LTP available for {label_str}. Engine may still be warming up.",
+                )
+            price_source = "STRADDLE_COMBINED"
+        else:  # LIMIT
+            if request.price is None or request.price <= 0:
+                raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
+            entry_price = request.price
+            price_source = "LIMIT"
+    else:  # SINGLE_LEG
+        if not request.leg:
+            raise HTTPException(
+                status_code=400,
+                detail="LEG_REQUIRED_FOR_SINGLE_LEG — leg (CE or PE) is required for SINGLE_LEG.",
+            )
+        leg = request.leg.upper()
+        if leg not in _VALID_LEGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"INVALID_LEG — leg must be CE or PE (got {request.leg}).",
+            )
+
+        # Resolve the exact broker symbol from runtime strike state/config.
+        symbol = _build_leg_symbol(runner, label_str, leg)
+        if not symbol:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SINGLE_LEG_PRICE_UNAVAILABLE — cannot resolve {leg} symbol for {label_str} "
+                       f"(strike state missing or strike price not seeded).",
+            )
+
+        # If the client supplied a symbol, it must match the runtime symbol exactly.
+        if request.symbol and request.symbol.upper() != symbol.upper():
+            raise HTTPException(
+                status_code=400,
+                detail=f"SINGLE_LEG_SYMBOL_MISMATCH — provided symbol {request.symbol} "
+                       f"does not match runtime {leg} symbol {symbol} for {label_str}.",
+            )
+
+        if price_mode == "MARKET":
+            entry_price = _get_leg_ltp(runner, label_str, leg)
+            if entry_price is None or entry_price <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"SINGLE_LEG_PRICE_UNAVAILABLE — no {leg} LTP for {label_str}. "
+                           f"Engine may still be warming up.",
+                )
+            price_source = "CE_LTP" if leg == "CE" else "PE_LTP"
+        else:  # LIMIT
+            if request.price is None or request.price <= 0:
+                raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
+            entry_price = request.price
+            price_source = "LIMIT"
 
     strike_price = _get_strike_price(runner, label_str)
     if request.lots is not None:
@@ -193,6 +339,10 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
         lot_size=lot_size,
         qty=qty,
         market_protection=request.market_protection,
+        instrument_type=instrument_type,
+        leg=leg,
+        symbol=symbol,
+        price_source=price_source,
     )
     if not adapter_result.accepted:
         raise HTTPException(
@@ -202,8 +352,9 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
     trade = adapter_result.raw
 
     logger.info(
-        "MANUAL_ENTRY | %s | %s | label=%s | price_mode=%s | entry=%.2f | qty=%d | source=%s",
-        idx.value, direction, label_str, price_mode, entry_price, qty, source,
+        "MANUAL_ENTRY | %s | %s | label=%s | inst=%s | leg=%s | price_mode=%s | src=%s | entry=%.2f | qty=%d | source=%s",
+        idx.value, direction, label_str, instrument_type, leg or "-",
+        price_mode, price_source, entry_price, qty, source,
     )
 
     return {"status": "success", "data": trade}
@@ -211,16 +362,80 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
 
 @router.post("/exit")
 async def exit_manual_trade(request: ManualExitRequest) -> dict[str, Any]:
-    """Close ACTIVE PAPER manual trades matching index+label+direction. Persisted to DB."""
+    """Close ACTIVE PAPER manual trades. Two paths (QTP-3):
+
+    - manual_trade_id provided → close exactly that one row (STRADDLE or SINGLE_LEG),
+      priced off its own leg for MARKET exits.
+    - manual_trade_id omitted → legacy label+direction close (STRADDLE/legacy rows
+      only; SINGLE_LEG rows are never closed this way).
+    """
     idx, label_str, direction, source, price_mode = _validate_request(
         request.index, request.label, request.direction, request.source, request.price_mode
     )
-
     runner = get_runner(idx)
+    engine_running = runner is not None and runner.state.engine_running
+
+    # --- ID-based exit (QTP-3) — closes exactly one row -------------------
+    if request.manual_trade_id is not None:
+        tid = request.manual_trade_id.strip()
+        if not tid:
+            raise HTTPException(status_code=400, detail="INVALID_MANUAL_TRADE_ID — manual_trade_id is empty.")
+
+        from db.manual_models import get_manual_trade
+        trade_row = await get_manual_trade(tid)
+        if trade_row is None:
+            raise HTTPException(status_code=404, detail=f"MANUAL_TRADE_NOT_FOUND — no manual trade with id {tid}.")
+        if trade_row.get("status") != "ACTIVE":
+            raise HTTPException(status_code=400, detail=f"MANUAL_TRADE_NOT_ACTIVE — manual trade {tid} is already closed.")
+
+        row_direction = trade_row["direction"]
+        if price_mode == "MARKET":
+            exit_price: float | None = None
+            if engine_running:
+                exit_price = _resolve_trade_current_price(runner, trade_row)
+            if exit_price is None or exit_price <= 0:
+                _leg = trade_row.get("leg") or "-"
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"SINGLE_LEG_PRICE_UNAVAILABLE — no live price for {trade_row.get('label')} "
+                           f"(inst={trade_row.get('instrument_type')}, leg={_leg}). Engine must be running for MARKET exit.",
+                )
+        else:  # LIMIT
+            if request.price is None or request.price <= 0:
+                raise HTTPException(status_code=400, detail="price must be > 0 for LIMIT mode")
+            exit_price = request.price
+
+        exit_reason = "MANUAL_LX" if row_direction == "LONG" else "MANUAL_SX"
+
+        adapter_result = await _paper_adapter.close_manual_trade_by_id(
+            manual_trade_id=tid,
+            exit_price=exit_price,
+            exit_reason=exit_reason,
+        )
+        if not adapter_result.accepted:
+            # NOT_FOUND/NOT_ACTIVE here would be a race; map to 404.
+            raise HTTPException(status_code=404, detail=adapter_result.message or "Manual trade could not be closed.")
+        closed = adapter_result.raw.get("closed_trades", [])
+
+        logger.info(
+            "MANUAL_EXIT_BY_ID | %s | id=%s | inst=%s | leg=%s | dir=%s | exit=%.2f | source=%s",
+            idx.value, tid, trade_row.get("instrument_type"), trade_row.get("leg") or "-",
+            row_direction, exit_price, source,
+        )
+        return {"status": "success", "data": {"closed_trades": closed}}
+
+    # --- Legacy label+direction exit — STRADDLE/legacy rows only ----------
+    # A SINGLE_LEG request without an id is rejected: single-leg rows must be
+    # closed by manual_trade_id so we never close the wrong leg/row.
+    if (request.instrument_type or "STRADDLE").upper() == "SINGLE_LEG":
+        raise HTTPException(
+            status_code=400,
+            detail="SINGLE_LEG_EXIT_REQUIRES_ID — single-leg exit must supply manual_trade_id.",
+        )
 
     if price_mode == "MARKET":
-        exit_price: float | None = None
-        if runner is not None and runner.state.engine_running:
+        exit_price = None
+        if engine_running:
             exit_price = _get_current_ltp(runner, label_str)
         if exit_price is None:
             raise HTTPException(
@@ -234,9 +449,8 @@ async def exit_manual_trade(request: ManualExitRequest) -> dict[str, Any]:
 
     exit_reason = "MANUAL_LX" if direction == "LONG" else "MANUAL_SX"
 
-    # Exit timestamp + DB close delegation are owned by the PaperExecutionAdapter
-    # (Phase 5B). The route keeps validation, exit-price selection, and exit-reason
-    # selection. close-all-matching semantics are preserved by the DB helper.
+    # close-matching semantics are preserved by the DB helper, which now also
+    # excludes SINGLE_LEG rows (QTP-3) so they cannot be closed by label+direction.
     adapter_result = await _paper_adapter.close_matching_manual_trades(
         index=idx.value,
         label=label_str,
@@ -276,12 +490,13 @@ async def list_manual_trades(index: str = "NIFTY") -> dict[str, Any]:
 
     active_out: list[dict[str, Any]] = []
     for trade in active_rows:
-        label_str = trade["label"]
         current_price = trade["entry_price"]
         ltp_fresh = False
 
         if engine_running:
-            ltp = _get_current_ltp(runner, label_str)
+            # QTP-3: SINGLE_LEG CE floats on ce_close, SINGLE_LEG PE on pe_close,
+            # STRADDLE/legacy on combined close — via the single resolver.
+            ltp = _resolve_trade_current_price(runner, trade)
             if ltp is not None:
                 current_price = round(ltp, 2)
                 ltp_fresh = True

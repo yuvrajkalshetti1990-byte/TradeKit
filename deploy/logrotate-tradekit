@@ -1,0 +1,32 @@
+# TradeKit log rotation (Phase 4) — target: /etc/logrotate.d/tradekit
+# Covers pm2 process logs + backend operational logs. NO secrets in logs by
+# policy (auth middleware and broker registry never log credential values).
+#
+# Apply:  sudo cp logrotate-tradekit /etc/logrotate.d/tradekit
+# Test:   sudo logrotate -d /etc/logrotate.d/tradekit   (dry run)
+#
+# NOTE: also install pm2-logrotate for in-process rotation (see runbook):
+#   pm2 install pm2-logrotate
+#   pm2 set pm2-logrotate:max_size 50M
+#   pm2 set pm2-logrotate:retain 14
+#   pm2 set pm2-logrotate:compress true
+
+/root/.pm2/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+
+/root/TradeKit/pythonbackend/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

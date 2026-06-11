@@ -11,6 +11,7 @@ from fyers_apiv3 import fyersModel
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 from app.config import FYERS_CLIENT_ID, FYERS_SECRET_KEY, FYERS_REDIRECT_URI, DATA_DIR
+from app.services import raw_capture as _raw_capture
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,7 @@ def fetch_market_price(symbol: str):
     
     try:
         response = fyers.quotes(data)
+        _raw_capture.record("spot", data, response)
         if response.get("s") == "ok":
             quotes = response.get("d", [])
             if quotes:
@@ -321,7 +323,9 @@ async def fetch_symbol_history(symbol, resolution="1", range_from=None, range_to
             global _history_429_count_today, _history_429_exhausted_count_today
             _history_last_fetch_at = datetime.now(MARKET_TZ)
             for attempt in range(1, 4):
+                _t0 = time.time()
                 response = await asyncio.to_thread(fyers.history, data)
+                _raw_capture.record("history", {**data, "attempt": attempt}, response, (time.time() - _t0) * 1000)
 
                 if response and response.get("s") == "ok":
                     candles = response.get("candles", [])
@@ -439,8 +443,10 @@ def fetch_quotes(symbols, use_cache: bool = True):
         return None
     
     data = {"symbols": ",".join(symbols)}
+    _t0 = time.time()
     response = fyers.quotes(data)
-    
+    _raw_capture.record("quotes", data, response, (time.time() - _t0) * 1000)
+
     if response and response.get("s") == "ok":
         _quotes_cache[cache_key] = (response, time.time())
         

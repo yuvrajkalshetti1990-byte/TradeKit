@@ -17,6 +17,7 @@ tick exits, SL/TGT/trailing simulation, async jobs. Out of scope for Phase 5.4 w
 from __future__ import annotations
 
 import json
+from datetime import date as _date
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,13 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/v1/backtest", tags=["backtest-lab"])
+
+# Replay-3: NIFTY-only diagnostic weekly batch + safe range cap.
+_WEEKLY_SUPPORTED_INDICES: frozenset[str] = frozenset({"NIFTY"})
+_WEEKLY_VALID_EXPIRY_MODES: frozenset[str] = frozenset(
+    {"CURRENT_WEEKLY", "NEXT_WEEKLY", "MONTHLY", "CUSTOM"}
+)
+_WEEKLY_MAX_CALENDAR_DAYS = 10   # inclusive span cap (REPLAY-3 safety)
 
 
 class ReplayRequest(BaseModel):
@@ -35,6 +43,24 @@ class ReplayRequest(BaseModel):
     fillModel: str = Field(default="SIGNAL_CLOSE", description="Only SIGNAL_CLOSE supported in Phase 5.4")
     simulateTrades: bool = Field(default=True, description="Generate diagnostic trades")
     allowDegraded: bool = Field(default=False, description="If preflight is not recommended, still run replay")
+
+
+class WeeklyReplayRequest(BaseModel):
+    """Request body for POST /api/v1/backtest/weekly-replay (diagnostic only)."""
+    index: str = Field(default="NIFTY", description="NIFTY only in this phase")
+    startDate: str = Field(..., description="Start date YYYY-MM-DD (inclusive)")
+    endDate: str = Field(..., description="End date YYYY-MM-DD (inclusive)")
+    warmupDays: int = Field(default=5, ge=0, le=20, description="NSE trading-day lookback per day")
+    expiryMode: str = Field(
+        default="CURRENT_WEEKLY",
+        description=(
+            "CURRENT_WEEKLY | NEXT_WEEKLY | MONTHLY; resolved separately as of each replay date"
+        ),
+    )
+    allowDegraded: bool = Field(default=False, description="Run a date even if some CE/PE symbols are missing")
+    referenceSource: str = Field(default="REST_INDEX_QUOTE_HISTORY", description="Daily reference price source")
+    fillModel: str = Field(default="SIGNAL_CLOSE", description="Only SIGNAL_CLOSE supported")
+    strategyMode: str | None = Field(default=None, description="Cosmetic — uses saved config")
 
 
 def _trade_to_camel(t: dict[str, Any]) -> dict[str, Any]:
@@ -216,6 +242,91 @@ async def run_backtest_replay(body: ReplayRequest) -> dict[str, Any]:
             (report_json.get("limitations") or _phase_5_4_limitations())
         ),
         "filesGenerated": report_json.get("files_generated", []),
+    }
+
+
+@router.post("/weekly-replay")
+async def run_backtest_weekly_replay(body: WeeklyReplayRequest) -> dict[str, Any]:
+    """Diagnostic weekly / date-range replay (Replay-3). NOT a trusted backtest.
+
+    Each trading day resolves its OWN moneyness ladder (ATM + S1-S5) and expiry.
+    Weekends/holidays are skipped (not failed). Always returns
+    tradeSimulationTrusted=false and headlinePnl=null — P&L is diagnostic only.
+    NIFTY only; SENSEX/BSE is out of scope this phase.
+    """
+    idx = (body.index or "").strip().upper()
+
+    # ── Validation (fail fast, before any work) ──────────────────────────────
+    if idx not in _WEEKLY_SUPPORTED_INDICES:
+        return {
+            "status": "error",
+            "errorCode": "REPLAY_INDEX_NOT_SUPPORTED_IN_PHASE",
+            "message": f"{idx} is out of scope for this replay phase (NIFTY/NSE only).",
+        }
+    if body.fillModel != "SIGNAL_CLOSE":
+        raise HTTPException(status_code=400, detail="fillModel must be SIGNAL_CLOSE")
+    expiry_mode = (body.expiryMode or "").strip().upper()
+    if expiry_mode not in _WEEKLY_VALID_EXPIRY_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported expiryMode '{body.expiryMode}' "
+                   f"(valid: {sorted(_WEEKLY_VALID_EXPIRY_MODES)})",
+        )
+    try:
+        start_d = _date.fromisoformat(body.startDate.strip())
+        end_d = _date.fromisoformat(body.endDate.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="startDate/endDate must be YYYY-MM-DD")
+    if start_d > end_d:
+        raise HTTPException(status_code=400, detail="startDate must be <= endDate")
+    span_days = (end_d - start_d).days + 1
+    if span_days > _WEEKLY_MAX_CALENDAR_DAYS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Date range too large: {span_days} calendar days "
+                   f"(max {_WEEKLY_MAX_CALENDAR_DAYS}).",
+        )
+
+    # ── Run the batch in-process (read-only) ─────────────────────────────────
+    from app.replay.weekly_replay import run_weekly_diagnostic_replay
+    report = await run_weekly_diagnostic_replay(
+        index=idx,
+        start_date=start_d.isoformat(),
+        end_date=end_d.isoformat(),
+        expiry_mode=expiry_mode,
+        reference_source=(body.referenceSource or "REST_INDEX_QUOTE_HISTORY"),
+        allow_degraded=body.allowDegraded,
+        warmup_days=body.warmupDays,
+    )
+
+    # The batch can also short-circuit with REPLAY_INDEX_NOT_SUPPORTED_IN_PHASE.
+    if report.get("errorCode"):
+        return {
+            "status": "error",
+            "errorCode": report["errorCode"],
+            "message": report.get("errorMessage", ""),
+            "data": {"runId": report.get("runId"), "outputDir": report.get("runDir")},
+        }
+
+    return {
+        "status": "success",
+        "data": {
+            "runId": report.get("runId"),
+            "mode": report.get("mode", "DIAGNOSTIC_WEEKLY"),
+            "index": report.get("index"),
+            "startDate": report.get("startDate"),
+            "endDate": report.get("endDate"),
+            "expiryMode": report.get("expiryMode"),
+            "referenceSource": report.get("referenceSource"),
+            "allowDegraded": report.get("allowDegraded"),
+            "warmupDays": report.get("warmupDays"),
+            "tradeSimulationTrusted": False,   # never trusted — enforced here too
+            "headlinePnl": None,               # never a trusted headline
+            "outputDir": report.get("runDir"),
+            "summary": report.get("summary", {}),
+            "days": report.get("days", []),
+            "limitations": _phase_5_4_limitations(),
+        },
     }
 
 

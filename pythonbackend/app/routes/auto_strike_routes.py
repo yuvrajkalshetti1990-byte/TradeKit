@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -36,6 +35,10 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter
 
 import app.models.symbol_master as sm
+from app.services.index_quote_freshness import (
+    INDEX_QUOTE_STALE_SECONDS,
+    evaluate_fyers_index_quote,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +64,6 @@ _DEFAULT_ATM_STEP: dict[str, int] = {
     "BANKNIFTY": 100,
     "SENSEX": 100,
 }
-
-# LIVE_QUOTE staleness threshold (seconds). If the index quote's last-traded
-# time is older than this, the reference is treated as stale and rejected.
-_LIVE_QUOTE_STALE_SECONDS = 900
-
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers — pure functions (deterministic, no I/O)
@@ -229,6 +227,7 @@ def _resolve_reference_price(
     reference_mode: str,
     manual_reference_price: float | None,
     reference_time: str,
+    session_eligible: bool,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Return (reference_dict, error_dict). Exactly one is non-None."""
     mode = (reference_mode or "").strip().upper()
@@ -253,48 +252,50 @@ def _resolve_reference_price(
         try:
             from app.models.fyers_model import fetch_quotes
             resp = fetch_quotes([spot_symbol], use_cache=False)
+            observed_at = datetime.now(_IST) if resp is not None else None
         except Exception as exc:  # broker/client failure
             return None, _err(
                 "REFERENCE_PRICE_UNAVAILABLE",
                 f"LIVE_QUOTE fetch failed for {spot_symbol}: {exc}",
             )
 
-        if not resp or resp.get("s") != "ok" or not resp.get("d"):
-            return None, _err(
-                "REFERENCE_PRICE_UNAVAILABLE",
-                f"No live quote returned for {spot_symbol}.",
+        decision = evaluate_fyers_index_quote(
+            resp,
+            spot_symbol,
+            observed_at,
+            session_eligible,
+        )
+        quote = decision["quote"]
+        if not decision["ok"]:
+            unavailable_codes = {
+                "QUOTE_RESPONSE_INVALID",
+                "QUOTE_SYMBOL_MISSING",
+                "QUOTE_LTP_INVALID",
+                "QUOTE_OBSERVED_AT_MISSING",
+            }
+            error_code = (
+                "REFERENCE_PRICE_UNAVAILABLE"
+                if decision["errorCode"] in unavailable_codes
+                else "REFERENCE_PRICE_STALE"
             )
-
-        v = (resp["d"][0] or {}).get("v", {}) or {}
-        lp = v.get("lp")
-        if lp is None or float(lp) <= 0:
             return None, _err(
-                "REFERENCE_PRICE_UNAVAILABLE",
-                f"Live quote for {spot_symbol} has no usable last price.",
-            )
-
-        # Staleness check using last-traded epoch (tt) if present.
-        tt = v.get("tt")
-        age_seconds: float | None = None
-        if tt:
-            try:
-                age_seconds = time.time() - float(tt)
-            except (TypeError, ValueError):
-                age_seconds = None
-        if age_seconds is not None and age_seconds > _LIVE_QUOTE_STALE_SECONDS:
-            return None, _err(
-                "REFERENCE_PRICE_STALE",
-                f"Live quote for {spot_symbol} is stale ({int(age_seconds)}s old).",
-                ageSeconds=int(age_seconds),
-                staleThresholdSeconds=_LIVE_QUOTE_STALE_SECONDS,
+                error_code,
+                decision["message"] or f"Live quote freshness could not be proven for {spot_symbol}.",
+                ageSeconds=quote["ageSec"],
+                staleThresholdSeconds=INDEX_QUOTE_STALE_SECONDS,
             )
 
         return {
             "mode": "LIVE_QUOTE",
-            "price": float(lp),
+            "price": quote["ltp"],
             "referenceTime": reference_time,
             "source": f"FYERS_QUOTE:{spot_symbol}",
-            "ageSeconds": int(age_seconds) if age_seconds is not None else None,
+            "ageSeconds": quote["ageSec"],
+            "referenceFresh": quote["fresh"],
+            "quoteTime": quote["quoteTime"],
+            "quoteTimeSource": quote["quoteTimeSource"],
+            "providerTime": quote["providerTime"],
+            "providerTimeUsable": quote["providerTimeUsable"],
         }, None
 
     return None, _err(
@@ -516,7 +517,13 @@ async def auto_strikes_preview(
         )
 
     # ── Resolve reference price ───────────────────────────────────────────────
-    reference, ref_err = _resolve_reference_price(idx, referenceMode, manualReferencePrice, referenceTime)
+    reference, ref_err = _resolve_reference_price(
+        idx,
+        referenceMode,
+        manualReferencePrice,
+        referenceTime,
+        bool(session_elig["referenceAllowed"]),
+    )
     if ref_err is not None:
         ref_err["masterStatus"] = master_status
         ref_err["expiry"] = expiry_date.isoformat() if expiry_date else None

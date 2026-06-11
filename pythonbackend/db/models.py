@@ -62,6 +62,17 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
         old_status = existing[0] if existing else None
         
         if not existing:
+            # BA-3: stamp broker/data ownership (read-only routing lookup) on
+            # strategy PAPER trades. Skipped for replay rows so backtest stays
+            # byte-identical and does no per-trade file read. Never blocks a trade.
+            _own: dict | None = None
+            if not getattr(trade, "is_replay", False):
+                try:
+                    from app.services import broker_registry as _reg
+                    _own = _reg.ownership_for_role("STRATEGY")
+                except Exception:
+                    _own = None
+
             # First time save: INSERT
             await db.execute(
                 """
@@ -72,8 +83,10 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                  sl_safe, trailing_sl_active, trailing_sl_level, floating_pnl, date,
                  source, is_replay, prev_regime, execution_score, signal_type,
                  origin_type, resolution_type, created_session_id, resolved_session_id,
-                 entry_snapshot_json, exit_snapshot_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 entry_snapshot_json, exit_snapshot_json,
+                 market_data_provider, historical_data_provider, execution_broker,
+                 execution_account_id, execution_mode, execution_role)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade.trade_id,
@@ -110,6 +123,12 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                     trade.resolved_session_id,
                     getattr(trade, "entry_snapshot_json", None),
                     getattr(trade, "exit_snapshot_json", None),
+                    _own["market_data_provider"] if _own else None,
+                    _own["historical_data_provider"] if _own else None,
+                    _own["execution_broker"] if _own else None,
+                    _own["execution_account_id"] if _own else None,
+                    _own["execution_mode"] if _own else None,
+                    _own["execution_role"] if _own else None,
                 )
             )
             await record_trade_event(trade.trade_id, trade.created_session_id, "TRADE_OPEN", None, status, payload={"origin": trade.origin_type}, db=db)
@@ -341,6 +360,72 @@ async def load_market_data(key: str) -> str | None:
     if row:
         return row["value"] if isinstance(row, dict) else row[0]
     return None
+
+
+# ---------------------------------------------------------------------------
+# PNL-B: per-row (trade-keyed) PAPER-only SL/TARGET risk controls CRUD.
+# Mirrors the save/load_market_data connection style. Values in RUPEES.
+# ---------------------------------------------------------------------------
+
+async def get_row_risk_controls(trade_id: str) -> dict | None:
+    """Return {'sl': float|None, 'target': float|None, 'updated_at': str|None}
+    for the given trade_id, or None if no controls row exists."""
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT sl_value, target_value, updated_at FROM strategy_row_risk_controls WHERE trade_id = ?",
+            (trade_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+    if not row:
+        return None
+    return {
+        "sl": row["sl_value"],
+        "target": row["target_value"],
+        "updated_at": row["updated_at"],
+    }
+
+
+async def upsert_row_risk_controls(trade_id: str, sl: float | None, target: float | None) -> dict:
+    """Insert or update SL/TARGET controls for a trade_id. created_at set on
+    insert, updated_at always refreshed. Stores None for null sides."""
+    now = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            """
+            INSERT INTO strategy_row_risk_controls (trade_id, sl_value, target_value, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(trade_id) DO UPDATE SET
+                sl_value = excluded.sl_value,
+                target_value = excluded.target_value,
+                updated_at = excluded.updated_at
+            """,
+            (trade_id, sl, target, now, now),
+        )
+        await db.commit()
+    return {"sl": sl, "target": target, "updated_at": now}
+
+
+async def delete_row_risk_controls(trade_id: str) -> None:
+    """Remove any SL/TARGET controls row for a trade_id (no-op if absent)."""
+    async with get_db_connection() as db:
+        await db.execute(
+            "DELETE FROM strategy_row_risk_controls WHERE trade_id = ?",
+            (trade_id,),
+        )
+        await db.commit()
+
+
+async def load_all_row_risk_controls() -> dict[str, dict]:
+    """Bulk read for the tick loop: trade_id -> {'sl': float|None, 'target': float|None}."""
+    out: dict[str, dict] = {}
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT trade_id, sl_value, target_value FROM strategy_row_risk_controls"
+        ) as cursor:
+            rows = await cursor.fetchall()
+    for row in rows:
+        out[row["trade_id"]] = {"sl": row["sl_value"], "target": row["target_value"]}
+    return out
 
 
 async def load_trade_history(strike_price: float = None, limit: int = None) -> list[dict]:
@@ -598,6 +683,57 @@ async def cancel_stale_prior_day_active_trades(
                 f"STALE_TRADE_CLEANUP: cancelled {count} prior-day ACTIVE SIGNAL trade(s) "
                 f"for {index_name} (today={today_str})"
             )
+            await db.commit()
+        return count
+
+
+async def cancel_active_trades_by_ids(
+    index_name: str,
+    trade_ids: list[str],
+    exit_reason: str,
+    resolution_type: str,
+    session_id: str | None = None,
+) -> int:
+    """Cancel a SPECIFIC set of ACTIVE SIGNAL trades with an explicit reason.
+
+    Used by PAPER crash-recovery reconciliation to close only the trades proven
+    invalid (label-not-in-config, duplicate-active-for-strike) — never a blanket
+    cancel of valid same-day ACTIVE trades. origin_type='SIGNAL' guard keeps
+    manual/QTP trades untouched. No schema change; mirrors cancel_all_active_trades.
+    """
+    if not trade_ids:
+        return 0
+    now_str = datetime.now().isoformat()
+    placeholders = ",".join("?" for _ in trade_ids)
+    async with get_db_connection() as db:
+        async with db.execute(
+            f"""SELECT trade_id FROM trades
+                WHERE index_name = ? AND status = 'ACTIVE' AND origin_type = 'SIGNAL'
+                AND trade_id IN ({placeholders})""",
+            (index_name, *trade_ids),
+        ) as cursor:
+            ids = [row[0] for row in await cursor.fetchall()]
+
+        count = len(ids)
+        if count > 0:
+            await db.execute(
+                f"""UPDATE trades
+                    SET status = 'CANCELLED', exit_time = ?, exit_reason = ?,
+                        resolution_type = ?, resolved_session_id = ?
+                    WHERE index_name = ? AND status = 'ACTIVE' AND origin_type = 'SIGNAL'
+                    AND trade_id IN ({placeholders})""",
+                (now_str, exit_reason, resolution_type, session_id, index_name, *ids),
+            )
+            for trade_id in ids:
+                await record_trade_event(
+                    trade_id=trade_id,
+                    session_id=session_id,
+                    event_type="SYSTEM_CANCELLATION",
+                    old_status="ACTIVE",
+                    new_status="CANCELLED",
+                    reason=resolution_type,
+                    db=db,
+                )
             await db.commit()
         return count
 

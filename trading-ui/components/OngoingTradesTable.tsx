@@ -47,6 +47,14 @@ interface ManualTrade {
   entry_time: string;
   status: string;
   execution_mode: string;
+  // instrument identity (QTP-1/2/3) — additive; old rows default to STRADDLE
+  instrument_type?: string;
+  leg?: string | null;
+  symbol?: string | null;
+  price_source?: string;
+  // broker/data ownership (BA-3) — additive; null on pre-BA-3 rows
+  execution_broker?: string | null;
+  execution_role?: string | null;
   // exit fields (CLOSED trades only)
   exit_price?: number;
   exit_time?: string;
@@ -178,6 +186,9 @@ const OngoingTradesTable = ({
     setBookingId(trade.manual_trade_id);
     setBookResult(null);
     try {
+      // QTP-3/4: close by manual_trade_id — closes exactly this row and works
+      // for both STRADDLE and SINGLE_LEG. Never a label+direction close, so a
+      // single-leg CE row can never close its PE sibling.
       const res = await fetch('/api/v1/manual-trades/exit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -185,6 +196,7 @@ const OngoingTradesTable = ({
           index: trade.index,
           label: trade.label,
           direction: trade.direction,
+          manual_trade_id: trade.manual_trade_id,
           source: 'ROW',
           price_mode: 'MARKET',
         }),
@@ -357,7 +369,7 @@ const OngoingTradesTable = ({
               <span style={{ fontSize: 9, color: 'var(--tk-down)' }}>{saveMtmError}</span>
             )}
             <button onClick={resetManualMtm} disabled={resettingManual}
-              title="Reset MANUAL MTM state (clears halt, peak, stop)"
+              title="Reset MANUAL MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
               className="rounded-[4px] disabled:opacity-50 transition-opacity"
               style={{ fontSize: 9, padding: '2px 9px', background: 'var(--tk-bg-3)', color: 'var(--tk-fg-2)', border: '1px solid var(--tk-border-2)', cursor: 'pointer' }}>
               {resettingManual ? '…' : 'RESET'}
@@ -424,6 +436,15 @@ const OngoingTradesTable = ({
                         {trade.strike_price > 0 && (
                           <span className="ml-1" style={{ color: 'var(--tk-fg-4)', fontSize: 9 }}>{trade.strike_price}</span>
                         )}
+                        {/* QTP-4: instrument identity — CE/PE leg or STRADDLE */}
+                        {trade.instrument_type === 'SINGLE_LEG' && trade.leg ? (
+                          <span className="ml-1" style={{
+                            fontSize: 9, fontWeight: 700,
+                            color: trade.leg === 'CE' ? 'var(--tk-up)' : 'var(--tk-down)',
+                          }}>{trade.leg}</span>
+                        ) : (
+                          <span className="ml-1" style={{ color: 'var(--tk-fg-4)', fontSize: 9 }}>STR</span>
+                        )}
                       </td>
                       <td className="tk-td font-semibold"
                         style={{ color: trade.direction === 'LONG' ? 'var(--tk-up)' : 'var(--tk-down)' }}>
@@ -443,6 +464,15 @@ const OngoingTradesTable = ({
                       </td>
                       <td className="tk-td">
                         <span className="tk-pill tk-pill-warn">{trade.execution_mode}</span>
+                        {trade.execution_broker && (
+                          <span
+                            className="tk-pill tk-pill-dim"
+                            style={{ marginLeft: 4 }}
+                            title={`Exec: ${trade.execution_broker} ${trade.execution_mode}${trade.execution_role ? ` · ${trade.execution_role}` : ''}`}
+                          >
+                            {trade.execution_broker}
+                          </span>
+                        )}
                       </td>
                       <td className="tk-td text-right">
                         <button

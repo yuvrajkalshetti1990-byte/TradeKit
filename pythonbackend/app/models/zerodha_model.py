@@ -25,6 +25,23 @@ def get_kite_instance():
         return _kite_instance
     return None
 
+def build_readonly_kite_instance(api_key, access_token):
+    """Build a read-only KiteConnect from EXPLICIT credentials (Broker Registry path).
+
+    Used by the LIVE-6B read-only option LTP fallback so the quote uses the SAME
+    validated registry account/token that Zerodha profile/readiness use — NOT the
+    module-level file token (`_access_token`) loaded from zerodha-token.json.
+
+    Does NOT mutate `_access_token` / `_kite_instance`. KiteConnect construction
+    makes no network call; only kite.quote() (called by the caller) does. Returns
+    None when either credential is missing. NEVER places/cancels/modifies orders.
+    """
+    if not api_key or not access_token:
+        return None
+    kite = KiteConnect(api_key=api_key)
+    kite.set_access_token(access_token)
+    return kite
+
 def save_token(token):
     global _access_token
     _access_token = token

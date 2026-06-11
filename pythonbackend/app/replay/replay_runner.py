@@ -101,8 +101,18 @@ async def run_replay(
     cli_args: dict | None = None,
     simulate_trades: bool = False,
     fill_model: str = "SIGNAL_CLOSE",
+    strikes_override: list[dict] | None = None,
+    expiry_override: tuple[int, int, int] | None = None,
 ) -> dict:
-    """Run a target-day isolated replay with warmup; write Phase 5.2 output JSON."""
+    """Run a target-day isolated replay with warmup; write Phase 5.2 output JSON.
+
+    Daily-moneyness replay (Replay-1/2): the weekly batch passes
+    ``strikes_override`` (list of {label, price, enabled}) and ``expiry_override``
+    ((yy, mm, dd)) so each replay date uses ITS OWN resolved S1-S5 ladder and
+    expiry instead of the static config strikes. Overrides are applied to the
+    in-memory StrategyConfig copy only — never saved to disk (no hot-reload, no
+    config mutation on disk). When both are None this behaves exactly as before.
+    """
     assert_replay_safe()
     if not date:
         raise ValueError("date is required (YYYY-MM-DD)")
@@ -115,6 +125,18 @@ async def run_replay(
 
     idx = IndexType(index)
     cfg = StrategyConfig.load_from_disk(idx)
+
+    # ── Daily-moneyness overrides (in-memory only; never persisted) ─────────────
+    if expiry_override is not None:
+        cfg.expiry_yy, cfg.expiry_mm, cfg.expiry_dd = expiry_override
+    if strikes_override is not None:
+        by_label = {str(s["label"]): s for s in strikes_override}
+        for sc in cfg.strikes:
+            ov = by_label.get(sc.label)
+            if ov is not None:
+                sc.price = float(ov["price"])
+                sc.enabled = bool(ov.get("enabled", True))
+
     idx_cfg = get_index_config(idx)
     lot_size = idx_cfg.lot_size
 

@@ -16,9 +16,17 @@ interface User {
   avatar?: string;
 }
 
-type Props = { children: React.ReactNode };
+type Props = {
+  children: React.ReactNode;
+  // Optional header slots rendered inside the top Navbar. Pages that pass these
+  // (the dashboard) get their view tabs next to the TradeKit title and extra
+  // market/engine summary items in the header. Other pages omit them and the
+  // Navbar falls back to its default summary.
+  headerNav?: React.ReactNode;
+  headerSummary?: React.ReactNode;
+};
 
-const MainLayout: React.FC<Props> = ({ children }) => {
+const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [isStrategyOpen, setIsStrategyOpen] = useState(false);
@@ -48,7 +56,7 @@ const MainLayout: React.FC<Props> = ({ children }) => {
 
   return (
     <div className="min-h-screen bg-zinc-900">
-      <Navbar 
+      <Navbar
         onSettingsClick={() => setIsSettingsOpen(true)}
         onMobileMenuToggle={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
         isMobileMenuOpen={isMobileMenuOpen}
@@ -57,6 +65,8 @@ const MainLayout: React.FC<Props> = ({ children }) => {
         user={user || undefined}
         onLogin={() => setIsLoginOpen(true)}
         onLogout={handleLogout}
+        headerNav={headerNav}
+        headerSummary={headerSummary}
       />
       
       <div className="flex">

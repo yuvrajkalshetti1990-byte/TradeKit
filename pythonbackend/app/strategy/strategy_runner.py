@@ -17,6 +17,8 @@ depend on sequential processing.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 from datetime import datetime, timedelta
@@ -43,6 +45,7 @@ from app.strategy.regime_engine import (
 )
 from app.strategy.signal_engine import proc_signal, BarData, SignalResult
 from app.strategy.strike_state import StrikeState, PINE_LABEL_MAP
+from app.strategy.manual_price_resolver import resolve_manual_ltp
 from app.strategy.trade_state import (
     close_trade,
     create_trade,
@@ -77,6 +80,33 @@ from db.database import init_db
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 logger = logging.getLogger(__name__)
+
+_SCOPE_SLOTS = ("s1", "s2", "s3", "s4", "s5")
+
+
+def _configured_scope_labels(leg: Any) -> str:
+    """Human-readable list of selected scope labels for a leg, e.g. 'S3' or 'S2,S4'."""
+    return ",".join(s.upper() for s in _SCOPE_SLOTS if getattr(leg.scope, s, False)) or "NONE"
+
+
+def is_label_allowed_for_direction(label_value: str, is_long: bool, config: Any) -> tuple[bool, str]:
+    """Generic, label-agnostic strategy-scope gate.
+
+    Returns (allowed, configured_scope_str). SHORT entries consult the SHORT leg
+    scope only; LONG entries consult the LONG leg scope only — they never read each
+    other's scope. When a leg's restrict_scope is True (the default and the meaning
+    of selecting specific strikes), an entry is allowed ONLY if its label is in that
+    leg's selected scope. When restrict_scope is False the leg is unrestricted by
+    config and scope is not enforced (the user's explicit setting).
+
+    This is the single source of truth used by the final pre-create guard in
+    _execute_entry, so no S1..S5 label can create a trade outside its selected scope
+    via ANY entry path (signal, forced/timed/ignore, backfill, or direct).
+    """
+    leg = config.long if is_long else config.short
+    if not getattr(leg, "restrict_scope", True):
+        return True, "UNRESTRICTED"
+    return bool(leg.scope.is_in_scope(label_value)), _configured_scope_labels(leg)
 
 # Ordered list of strike labels — processing order matches Pine Script
 STRIKE_ORDER = [StrikeLabel.S1, StrikeLabel.S2, StrikeLabel.S3, StrikeLabel.S4, StrikeLabel.S5]
@@ -127,6 +157,11 @@ class StrategyRunner:
     def __init__(self, config: StrategyConfig) -> None:
         self.config = config
         self.index_name = config.index.value
+        # Runtime config scope sync guard. Validated ONLY at engine start and after
+        # hot reload (never per tick/candle). Entry path reads the cached boolean.
+        # Optimistic default; _validate_config_scope_fingerprint() sets the truth.
+        self._runtime_config_scope_valid: bool = True
+        self._runtime_config_scope_reason: str = "OK"
         self.state = StrategyState(index=config.index)
         self.state.account.initial_capital = config.initial_capital
         self.state.account.current_capital = config.initial_capital
@@ -211,6 +246,11 @@ class StrategyRunner:
         self._mtm_manual_active_cache: list[dict[str, Any]] = []
         self._mtm_manual_realized_cache: float = 0.0
         self._mtm_eval_tick: int = 0
+        # PNL-B: cached per-row (trade_id -> {sl, target}) PAPER risk controls.
+        # Refreshed on a ~30s tick cadence (mirrors the MTM manual cache) so the
+        # tick loop never hits the DB per-trade-per-tick.
+        self._row_risk_cache: dict[str, dict] = {}
+        self._row_risk_eval_tick: int = 0
 
         for label in STRIKE_ORDER:
             self.strikes[label] = StrikeState(label=label)
@@ -311,18 +351,22 @@ class StrategyRunner:
             #    LIVE_RECONCILIATION_REQUIRED logic that blocks new entries instead of
             #    auto-cancelling.
             _execution_is_paper = (self.config.execution_mode != "LIVE")
-            from db.models import cancel_all_active_trades as _cancel_all, cancel_stale_prior_day_active_trades as _cancel_stale
+            from db.models import cancel_stale_prior_day_active_trades as _cancel_stale
 
             if self.startup_classification == "CRASH_RECOVERY":
                 if _execution_is_paper:
-                    _cancelled = await _cancel_all(
-                        self.config.index.value, "ENGINE_CRASH_RECOVERY", "CRASH_RECOVERY", self.session_id
+                    # PAPER crash-recovery: DO NOT blanket-cancel ACTIVE trades.
+                    # Valid same-day ACTIVE PAPER trades must survive restart and be
+                    # restored into runtime by _sync_strike_state_from_db() (below).
+                    # Prior-day / stale orphans are cancelled with an explicit reason by
+                    # _cancel_stale; truly-invalid same-day rows are reconciled afterward
+                    # by _reconcile_paper_active_trades_on_recovery(). The previous
+                    # unconditional cancel_all_active_trades() here was the root cause of
+                    # valid trades being closed with exit_reason=ENGINE_CRASH_RECOVERY.
+                    logger.info(
+                        f"PAPER_RECOVERY: preserving same-day ACTIVE trades for restore "
+                        f"({self.config.index.value}); prior-day orphans handled by stale cleanup."
                     )
-                    if _cancelled:
-                        logger.warning(
-                            f"ORPHAN_PREVENTION: cleared {_cancelled} stale ACTIVE SIGNAL trade(s) "
-                            f"for {self.config.index.value} on CRASH_RECOVERY"
-                        )
                 else:
                     # LIVE guard: do NOT auto-cancel without broker confirmation.
                     logger.critical(
@@ -412,18 +456,11 @@ class StrategyRunner:
                              strike.lSigLong = 0
                              strike.epLong = None
             else:
-                # Paper Mode Reconciliation: Cleanup orphaned trades on crash recovery
+                # Paper Mode Reconciliation: restore valid same-day ACTIVE trades that
+                # _sync_strike_state_from_db() rehydrated above; close ONLY proven-invalid
+                # same-day rows with an explicit reason (never a blanket ENGINE_CRASH_RECOVERY).
                 if self.startup_classification == "CRASH_RECOVERY":
-                    from db.models import cancel_all_active_trades
-                    # Use a distinct exit reason for recovery-time cleanup
-                    await cancel_all_active_trades(
-                        self.config.index.value, 
-                        "ENGINE_CRASH_RECOVERY", 
-                        "CRASH_RECOVERY", 
-                        self.session_id
-                    )
-                    # Re-sync memory state after cleanup
-                    await self._sync_strike_state_from_db()
+                    await self._reconcile_paper_active_trades_on_recovery(date_str)
         except RuntimeError:
             # Re-raise auth/critical errors so they reach the API route
             raise
@@ -481,6 +518,10 @@ class StrategyRunner:
                 self.state.last_data_received_at = _now
                 # IMPORTANT: Re-sync after backfill — daily_reset() inside backfill wipes lSig.
                 await self._sync_strike_state_from_db()
+            # Runtime config scope sync validation (fail closed). Runs once at start —
+            # NOT per tick/candle. On mismatch the engine still runs (observability),
+            # but the entry path is fail-closed via _runtime_config_scope_valid.
+            self._validate_config_scope_fingerprint()
             self.state.is_ready_for_market = True
             logger.info(f"LIFECYCLE: READY_FOR_MARKET [{self.config.index.value}]")
             self._log_startup_timing("READY_FOR_MARKET_TRUE")
@@ -749,6 +790,11 @@ class StrategyRunner:
                     "open": _s.open, "high": _s.high, "low": _s.low,
                     "close": _s.close, "ce_close": _s.ce_close, "pe_close": _s.pe_close,
                 }
+
+        # Phase 2A (D3): candle-close checksum for live-vs-replay log diffing — log-only.
+        logger.info("CANDLE_CLOSE_CHECKSUM | ts=%s | %s", _snap_iso, " ".join(
+            f"{_l.value}={hashlib.sha256(json.dumps({'ts': _snap_iso, **candle_snap[_l]}, sort_keys=True).encode()).hexdigest()[:16]}"
+            for _l in STRIKE_ORDER if _l in candle_snap))
 
         # Session checks (driven by exchange timestamp)
         session_active = is_in_session(target_candle_time)
@@ -1507,6 +1553,10 @@ class StrategyRunner:
                 now = datetime.now(MARKET_TZ)
                 if self._is_market_hours(now):
                     await self._tick_update(self._ltp_cache)
+                    # BROKER_OPTION_OPEN_0915 — set displayed day_open from CE+PE
+                    # broker open_price (product rule), from 09:15:00 onward. Owns the
+                    # displayed OPEN before REST/finalized candle. No-op once acquired.
+                    await self._acquire_broker_option_open(now)
                 # Stale-tick reconnect/resubscribe watchdog (health-only; never touches
                 # candle/signal/exit logic). Runs every loop iteration; internally guarded
                 # by market-hours, subscription, cooldown and already-reconnecting checks.
@@ -1516,6 +1566,177 @@ class StrategyRunner:
             except Exception as e:
                 logger.error(f"TICK_LOOP_ERROR [{self.config.index.value}]: {e}", exc_info=True)
         logger.info(f"TICK_LOOP: stopped [{self.config.index.value}]")
+
+    # ──────────────────────────────────────────────────────────────────────
+    # BROKER_OPTION_OPEN_0915 — displayed day_open owner (product rule)
+    # ----------------------------------------------------------------------
+    # Displayed OPEN = CE.open_price + PE.open_price, taken from the FYERS quote
+    # payload (open_price), NOT LTP / high / low / close / 3-min candle open.
+    # Acquired from 09:15:00 IST (target <= 09:15:03); owns StrikeState.day_open
+    # before REST_CANDLE_0915 / FINALIZED_CANDLE_0915 (those are guarded at their
+    # writers and become diagnostic-only once this source is set). No-op once a
+    # strike is acquired. Read-only w.r.t. broker (quote fetch only, no orders).
+    # ──────────────────────────────────────────────────────────────────────
+    async def _acquire_broker_option_open(self, now: datetime) -> None:
+        # Window: 09:15:00 onward only (no pre-open open_price — that is yesterday's).
+        if (now.hour < 9) or (now.hour == 9 and now.minute < 15):
+            return
+
+        # Strikes still needing broker open: enabled, priced, not already broker-owned.
+        pending_labels = []
+        for label in STRIKE_ORDER:
+            s = self.strikes.get(label)
+            sc = self._get_strike_config(label)
+            if s is None or sc is None or not sc.enabled or s.strike_price <= 0:
+                continue
+            if s.day_open_source == "BROKER_OPTION_OPEN_0915":
+                continue
+            pending_labels.append(label)
+        if not pending_labels:
+            return
+
+        from app.strategy.data_engine import build_fyers_symbol
+
+        sym_map = {}
+        all_syms = []
+        for label in pending_labels:
+            s = self.strikes[label]
+            ce = build_fyers_symbol(self.config.index.value, s.strike_price, "CE",
+                                    self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
+            pe = build_fyers_symbol(self.config.index.value, s.strike_price, "PE",
+                                    self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
+            sym_map[label] = (ce, pe)
+            all_syms.extend([ce, pe])
+
+        try:
+            from app.models.fyers_model import fetch_quotes
+            resp = await asyncio.to_thread(fetch_quotes, all_syms, False)
+        except Exception as exc:  # noqa: BLE001 — never break the tick loop
+            logger.warning(f"BROKER_OPTION_OPEN_PENDING | reason=QUOTE_FETCH_FAILED | err={exc}")
+            return
+        if not resp or resp.get("s") != "ok" or not resp.get("d"):
+            logger.warning("BROKER_OPTION_OPEN_PENDING | reason=QUOTE_PAYLOAD_MISSING")
+            return
+        qmap = {d.get("n"): (d.get("v") or {}) for d in resp["d"] if isinstance(d, dict)}
+
+        _today = now.date()
+
+        def _f(x):
+            try:
+                v = float(x)
+                return v if math.isfinite(v) else None
+            except (TypeError, ValueError):
+                return None
+
+        def _tt_today(v: dict) -> bool:
+            # FYERS option quote `tt` behaves like a SESSION DATE-STAMP (midnight UTC
+            # of the session), NOT a live last-trade epoch — so we check its DATE,
+            # never an age. Absent tt cannot disprove freshness (volume guard covers it).
+            tt = v.get("tt")
+            if not tt:
+                return True
+            try:
+                return datetime.fromtimestamp(int(tt), MARKET_TZ).date() == _today
+            except (OSError, OverflowError, ValueError):
+                return False
+
+        for label in pending_labels:
+            ce_sym, pe_sym = sym_map[label]
+            strike = self.strikes[label]
+            cev = qmap.get(ce_sym)
+            pev = qmap.get(pe_sym)
+            reason = None
+            ce_o = pe_o = None
+            ce_v = pe_v = 0
+            if cev is None or pev is None:
+                reason = "SYMBOL_MISMATCH" if (ce_sym not in qmap or pe_sym not in qmap) else "QUOTE_PAYLOAD_MISSING"
+            else:
+                ce_o = _f(cev.get("open_price"))
+                pe_o = _f(pev.get("open_price"))
+                ce_v = int(_f(cev.get("volume")) or 0)
+                pe_v = int(_f(pev.get("volume")) or 0)
+                if ce_o is None or ce_o <= 0:
+                    reason = "CE_OPEN_MISSING"
+                elif pe_o is None or pe_o <= 0:
+                    reason = "PE_OPEN_MISSING"
+                elif ce_v <= 0:
+                    reason = "CE_VOLUME_ZERO"
+                elif pe_v <= 0:
+                    reason = "PE_VOLUME_ZERO"
+                elif not (_tt_today(cev) and _tt_today(pev)):
+                    reason = "TT_DATE_MISMATCH"
+
+            if reason is not None:
+                # Broker open not available THIS iteration — KEEP RETRYING next tick.
+                # 09:15:03 is the SLA target, NOT a stop: this method runs every tick
+                # loop iteration and re-attempts until the strike becomes broker-owned.
+                # Throttle: log PENDING only when the reason changes per strike.
+                _plog = getattr(self, "_broker_pending_logged", None)
+                if _plog is None:
+                    _plog = {}
+                    self._broker_pending_logged = _plog
+                if _plog.get(label) != reason:
+                    _plog[label] = reason
+                    logger.info(f"BROKER_OPTION_OPEN_PENDING | strike={label.value} | reason={reason}")
+
+                # RARE recovery (Case 1): broker still unavailable AND a FINALIZED 09:15
+                # candle now exists (≈09:18+, after minutes of retries). Recover from the
+                # FINALIZED candle (never early REST), clearly labelled. Preferred over
+                # leaving OPEN pending indefinitely; idempotent via the source guard.
+                _fin = self._finalized_0915_candle(label, _today)
+                if _fin is not None and _fin.get("open") is not None \
+                        and strike.day_open_source != "FINALIZED_CANDLE_0915_RECOVERY":
+                    _old_src = strike.day_open_source
+                    _old_open = strike.day_open
+                    strike.day_open = round(float(_fin["open"]), 2)
+                    strike.ce_day_open = _fin.get("ce_open", strike.ce_day_open)
+                    strike.pe_day_open = _fin.get("pe_open", strike.pe_day_open)
+                    strike.day_open_source = "FINALIZED_CANDLE_0915_RECOVERY"
+                    strike.day_open_confirmed = True
+                    strike.day_open_mismatch = False
+                    strike.day_open_timestamp = now.isoformat()
+                    logger.warning(
+                        f"BROKER_OPTION_OPEN_RECOVERY_USED | strike={label.value} | brokerOpen=None | "
+                        f"finalizedOpen={strike.day_open:.2f} | diff=None | oldSource={_old_src} | "
+                        f"newSource=FINALIZED_CANDLE_0915_RECOVERY | reason=BROKER_OPEN_UNAVAILABLE | "
+                        f"oldOpen={_old_open}"
+                    )
+                elif strike.day_open is None:
+                    # No finalized candle yet — keep pending/unreliable, do NOT set a
+                    # wrong REST/finalized normal-path value. Keep retrying broker.
+                    strike.day_open_source = "OPEN_PENDING_BROKER_OPTION_OPEN"
+                continue
+
+            # Accept — broker option open owns displayed day_open.
+            strike.ce_day_open = ce_o
+            strike.pe_day_open = pe_o
+            strike.day_open = round(ce_o + pe_o, 2)
+            strike.day_open_source = "BROKER_OPTION_OPEN_0915"
+            strike.day_open_confirmed = True
+            strike.day_open_mismatch = False
+            strike.day_open_timestamp = now.isoformat()
+            logger.info(
+                f"BROKER_OPTION_OPEN_ACQUIRED | strike={label.value} | k={strike.strike_price} | "
+                f"ce={ce_sym} pe={pe_sym} | ceOpen={ce_o:.2f} peOpen={pe_o:.2f} "
+                f"dayOpen={strike.day_open:.2f} | ceVol={ce_v} peVol={pe_v} | "
+                f"ceTt={cev.get('tt')} peTt={pev.get('tt')} | ts={strike.day_open_timestamp}"
+            )
+
+    def _finalized_0915_candle(self, label, today_date) -> dict | None:
+        """Read-only lookup of the FINALIZED 09:15 straddle candle for a label (today).
+
+        Returns the candle dict (with 'open'/'ce_open'/'pe_open') from
+        self._finalized_ohlc, or None if not yet present. Used only for the rare
+        broker-open recovery/comparison paths — never mutates anything.
+        """
+        fin = getattr(self, "_finalized_ohlc", None)
+        if not fin:
+            return None
+        _td = today_date.isoformat()
+        for (_lk, _ik), _c in fin.items():
+            if _lk == label and "09:15:00" in _ik and str(_ik)[:10] == _td:
+                return _c
+        return None
 
     async def _tick_update(self, ltp_map: dict[str, float]) -> None:
         """
@@ -2070,6 +2291,95 @@ class StrategyRunner:
         if any(getattr(self.config.mtm, _s).enabled for _s in ("account", "strategy", "manual")):
             await self._evaluate_mtm()
 
+        # PNL-B: per-row (trade-keyed) PAPER SL/TARGET evaluation — runs after the
+        # floating P&L update above so it reads fresh t.floating_pnl (no recompute).
+        await self._evaluate_row_risk_controls(now)
+
+    async def _evaluate_row_risk_controls(self, now: "datetime") -> None:
+        """PNL-B — per-row PAPER SL/TARGET evaluator (tick loop).
+
+        Reads cached controls (trade_id -> {sl, target}), refreshed on a ~30s cadence.
+        For each active SIGNAL trade with controls: TARGET first (floating_pnl >= target
+        → ROW_TARGET_HIT) else SL (floating_pnl <= sl → ROW_SL_HIT). Uses t.floating_pnl
+        directly (rupees) — NO recompute. Delegates close to close_strategy_trade_by_id().
+        Does not touch MTM, account halt, entry gates, or any other trade.
+        """
+        # LIVE mode: row risk requires broker execution — skip entirely.
+        if self.config.execution_mode == "LIVE":
+            return
+
+        # Refresh cache on a ~30s cadence (mirror MTM manual cache).
+        self._row_risk_eval_tick += 1
+        if self._row_risk_eval_tick == 1 or self._row_risk_eval_tick % 30 == 0:
+            try:
+                from db.models import load_all_row_risk_controls
+                self._row_risk_cache = await load_all_row_risk_controls()
+            except Exception as exc:
+                logger.warning("ROW_RISK_CACHE_REFRESH_FAILED | %s", exc)
+
+        if not self._row_risk_cache:
+            return
+
+        # Snapshot active SIGNAL trades; close mutates active_trades so iterate a copy.
+        for t in list(self.state.active_trades):
+            if not getattr(t, "is_active", False):
+                continue
+            origin = getattr(t, "origin_type", None)
+            origin_val = origin.value if hasattr(origin, "value") else str(origin)
+            if origin_val != "SIGNAL":
+                continue
+
+            controls = self._row_risk_cache.get(t.trade_id)
+            if not controls:
+                continue
+
+            sl = controls.get("sl")
+            target = controls.get("target")
+            if sl is None and target is None:
+                continue
+
+            pnl = getattr(t, "floating_pnl", None)
+            if pnl is None:
+                continue
+
+            strike = self.strikes.get(t.strike_label)
+            if strike is None:
+                continue
+            exit_price = strike.close
+
+            # TARGET first (LOCKED DECISION 2).
+            if target is not None and pnl >= target:
+                logger.info(
+                    f"TICK_ROW_TGT | trade_id={t.trade_id} | pnl={round(pnl, 2)} | threshold={target}"
+                )
+                result = await self.close_strategy_trade_by_id(
+                    t.trade_id, "ROW_TARGET_HIT", exit_price, now
+                )
+                if result.get("status") != "success":
+                    logger.warning(
+                        "ROW_TGT_CLOSE_FAILED | trade_id=%s | %s",
+                        t.trade_id, result.get("code"),
+                    )
+                else:
+                    # Drop from cache so we don't re-attempt on a closed trade this cycle.
+                    self._row_risk_cache.pop(t.trade_id, None)
+                continue
+
+            if sl is not None and pnl <= sl:
+                logger.info(
+                    f"TICK_ROW_SL | trade_id={t.trade_id} | pnl={round(pnl, 2)} | threshold={sl}"
+                )
+                result = await self.close_strategy_trade_by_id(
+                    t.trade_id, "ROW_SL_HIT", exit_price, now
+                )
+                if result.get("status") != "success":
+                    logger.warning(
+                        "ROW_SL_CLOSE_FAILED | trade_id=%s | %s",
+                        t.trade_id, result.get("code"),
+                    )
+                else:
+                    self._row_risk_cache.pop(t.trade_id, None)
+
     async def _backfill_strikes(self) -> None:
         """
         Backfill per-strike candle data.
@@ -2575,9 +2885,10 @@ class StrategyRunner:
                     if not new_candle:
                         available = [c["date"] for c in strike_data.straddle_candles[-3:]] if strike_data.straddle_candles else []
                         logger.warning(f"CANDLE_MISS [{label.value}] target={target_iso} | last_3_available={available}")
-                        if "09:15:00" in target_iso:
+                        if "09:15:00" in target_iso and strike.day_open_source != "BROKER_OPTION_OPEN_0915":
                             # Clear stale backfill day_open so UI shows unreliable rather than prior-session open.
                             # Tier 2 recovery (below) will set it once Fyers finalises the 09:15 bar.
+                            # Guard: never clear a BROKER_OPTION_OPEN_0915 anchor (it owns displayed OPEN).
                             strike.day_open = None
                             strike.ce_day_open = None
                             strike.pe_day_open = None
@@ -2774,7 +3085,55 @@ class StrategyRunner:
                     )
                     if _fin_0915 is not None and strike.day_open is not None:
                         _fin_open = _fin_0915["open"]
-                        if abs(strike.day_open - _fin_open) > 0.01:
+                        if strike.day_open_source == "BROKER_OPTION_OPEN_0915":
+                            # Product rule: BROKER_OPTION_OPEN_0915 owns displayed day_open.
+                            # The finalized 09:15 candle is DIAGNOSTIC ONLY by default — log
+                            # the comparison once per strike, never silently overwrite.
+                            _bdiff = strike.day_open - _fin_open
+                            _logged = getattr(self, "_broker_open_compare_logged", None)
+                            if _logged is None:
+                                _logged = set()
+                                self._broker_open_compare_logged = _logged
+                            if label not in _logged:
+                                _logged.add(label)
+                                logger.info(
+                                    f"BROKER_OPTION_OPEN_COMPARE [{label.value}]: "
+                                    f"brokerOpen={strike.day_open:.2f} finalizedOpen={_fin_open:.2f} "
+                                    f"diff={_bdiff:.2f} source=BROKER_OPTION_OPEN_0915 action=diagnostic_only"
+                                )
+                            # RARE correction (Case 2): broker open materially diverges from
+                            # the independent finalized candle (> 1.00) → broker value is
+                            # suspect. Correct to finalized, clearly labelled. Today's audit
+                            # showed exact match, so this is expected to ~never fire.
+                            _BROKER_FINALIZED_CORRECTION_TOL = 1.00
+                            if abs(_bdiff) > _BROKER_FINALIZED_CORRECTION_TOL:
+                                _crl = getattr(self, "_broker_corrected_logged", None)
+                                if _crl is None:
+                                    _crl = set()
+                                    self._broker_corrected_logged = _crl
+                                if label not in _crl:
+                                    _crl.add(label)
+                                    _old_open = strike.day_open
+                                    strike.day_open = _fin_open
+                                    strike.ce_day_open = _fin_0915.get("ce_open", strike.ce_day_open)
+                                    strike.pe_day_open = _fin_0915.get("pe_open", strike.pe_day_open)
+                                    strike.day_open_source = "FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN"
+                                    strike.day_open_confirmed = True
+                                    strike.day_open_mismatch = True
+                                    strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
+                                    logger.warning(
+                                        f"BROKER_OPTION_OPEN_CORRECTED [{label.value}]: "
+                                        f"brokerOpen={_old_open:.2f} finalizedOpen={_fin_open:.2f} "
+                                        f"diff={_old_open - _fin_open:.2f} oldSource=BROKER_OPTION_OPEN_0915 "
+                                        f"newSource=FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN "
+                                        f"reason=BROKER_OPEN_DIVERGENT tol={_BROKER_FINALIZED_CORRECTION_TOL}"
+                                    )
+                        elif strike.day_open_source in ("FINALIZED_CANDLE_0915_RECOVERY",
+                                                        "FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN"):
+                            # Already finalized-based via the rare broker recovery/correction
+                            # path — keep that explicit label; do not relabel to normal finalized.
+                            pass
+                        elif abs(strike.day_open - _fin_open) > 0.01:
                             _prev_open = strike.day_open
                             _prev_source = strike.day_open_source
                             strike.day_open = _fin_open
@@ -2887,6 +3246,51 @@ class StrategyRunner:
         # For simplicity, we just log it as a diagnostic
         logger.debug(f"Telemetry: fetch_ms={self._telemetry['fetch_ms']}")
 
+    def _validate_config_scope_fingerprint(self) -> tuple[bool, str]:
+        """Prove persisted config scope == runtime config scope. FAIL CLOSED on mismatch.
+
+        Runs ONLY at engine start and after hot_reload_config — NEVER per tick/candle/
+        snapshot/MTM. Loads the saved config from disk and deep-compares the
+        entry-scope fingerprint against the in-memory runtime config. Sets the cached
+        boolean `_runtime_config_scope_valid` that the entry path reads (one bool read).
+        Returns (valid, reason).
+        """
+        from app.strategy.config import StrategyConfig as _Cfg
+
+        idx = self.config.index
+        idx_str = idx.value if hasattr(idx, "value") else str(idx)
+        runtime_fp = self.config.scope_fingerprint()
+        try:
+            saved = _Cfg.load_from_disk(idx)
+            saved_fp = saved.scope_fingerprint()
+        except Exception as exc:  # cannot prove sync → fail closed
+            self._runtime_config_scope_valid = False
+            self._runtime_config_scope_reason = "RUNTIME_CONFIG_SCOPE_MISMATCH"
+            logger.error(
+                f"CONFIG_SCOPE_FINGERPRINT_MISMATCH | index={idx_str} | reason=SAVED_LOAD_FAILED | "
+                f"err={exc} | runtime={runtime_fp} | action=FAIL_CLOSED"
+            )
+            return False, "RUNTIME_CONFIG_SCOPE_MISMATCH"
+
+        if saved_fp == runtime_fp:
+            self._runtime_config_scope_valid = True
+            self._runtime_config_scope_reason = "OK"
+            logger.info(
+                f"CONFIG_SCOPE_FINGERPRINT_OK | index={idx_str} | "
+                f"short={saved_fp['short']} | long={saved_fp['long']}"
+            )
+            return True, "OK"
+
+        self._runtime_config_scope_valid = False
+        self._runtime_config_scope_reason = "RUNTIME_CONFIG_SCOPE_MISMATCH"
+        logger.error(
+            f"CONFIG_SCOPE_FINGERPRINT_MISMATCH | index={idx_str} | "
+            f"saved={saved_fp} | runtime={runtime_fp} | "
+            f"source={getattr(_Cfg, '_last_load_path', 'strategy_config_<index>.json')} | "
+            f"action=FAIL_CLOSED"
+        )
+        return False, "RUNTIME_CONFIG_SCOPE_MISMATCH"
+
     async def _execute_entry(
         self,
         label: StrikeLabel,
@@ -2898,6 +3302,18 @@ class StrategyRunner:
     ) -> None:
         """Canonical entry execution logic."""
         # --- Hard Execution Guard ---
+        # Runtime config scope sync guard (fail closed). One cached-boolean read —
+        # validated only at start / hot reload, never recomputed here. Blocks ALL
+        # entries (normal, ignore-logic, forced, backfill) when runtime scope drifted
+        # from saved scope, so an S3-only saved scope cannot produce an S2 trade.
+        if not self._runtime_config_scope_valid:
+            logger.error(
+                f"EXECUTION_BLOCKED | reason=RUNTIME_CONFIG_SCOPE_MISMATCH | "
+                f"action=DROP_TRADE | strike={label.value} | "
+                f"time={current_time.strftime('%H:%M:%S')} IST"
+            )
+            return
+
         if not is_trading_session(current_time):
             logger.error(
                 f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
@@ -2910,6 +3326,23 @@ class StrategyRunner:
         strike = self.strikes[label]
         is_long = signal.buy
         effective_price = override_entry_price if override_entry_price is not None else strike.close
+
+        # ── P0 generic strategy-scope guard (final, authoritative, label-agnostic) ──
+        # Last gate before ANY strike-state mutation or DB trade creation. Catches
+        # every entry path (signal, forced/timed/ignore, backfill, direct) so a label
+        # outside its direction's selected scope can never create a trade — even if an
+        # upstream check is missed. Does not mutate state and does not create a trade.
+        _scope_allowed, _configured_scope = is_label_allowed_for_direction(
+            label.value, is_long, self.config
+        )
+        if not _scope_allowed:
+            logger.warning(
+                f"STRATEGY_SCOPE_BLOCKED | index={self.index_name} | strike={label.value} | "
+                f"direction={'LONG' if is_long else 'SHORT'} | configuredScope={_configured_scope} | "
+                f"sourcePath={getattr(source, 'value', source)} | "
+                f"time={current_time.strftime('%H:%M:%S')} IST"
+            )
+            return
 
         if is_long:
             strike.lSigLong = 2
@@ -2973,6 +3406,16 @@ class StrategyRunner:
                 strike.cnt_short -= 1
             return
 
+        # ── LIVE-5E shadow dry-run (NO-SEND; disabled by default) ──────────────
+        # Runs AFTER the PAPER trade is created/persisted. Never sends an order,
+        # never affects this PAPER entry, never raises (helper is fully guarded;
+        # outer try is belt-and-suspenders). No-op when the flag is off.
+        try:
+            from app.strategy.live_shadow import shadow_strategy_entry
+            await shadow_strategy_entry(self, label, strike, is_long, current_time)
+        except Exception as _shadow_exc:
+            logger.warning(f"ZERODHA_SHADOW_DRY_RUN_FAILED | reason={_shadow_exc} | strike={label.value} | entry")
+
     async def _execute_exit(
         self,
         label: StrikeLabel,
@@ -3018,6 +3461,16 @@ class StrategyRunner:
                 f"trade_id={trade_id} | code={adapter_result.error_code} | "
                 f"reason={adapter_result.message}"
             )
+
+        # ── LIVE-5E shadow dry-run (NO-SEND; disabled by default) ──────────────
+        # Runs AFTER the PAPER trade is closed. Never sends, never affects this
+        # PAPER exit, never raises. No-op when the flag is off. Direction is read
+        # from strike.is_long (set at entry, not reset on exit).
+        try:
+            from app.strategy.live_shadow import shadow_strategy_exit
+            await shadow_strategy_exit(self, label, strike, strike.is_long, trade_id, current_time)
+        except Exception as _shadow_exc:
+            logger.warning(f"ZERODHA_SHADOW_DRY_RUN_FAILED | reason={_shadow_exc} | strike={label.value} | exit")
 
     async def _sync_strike_state_from_db(self) -> None:
         """
@@ -3310,6 +3763,78 @@ class StrategyRunner:
             
         except Exception as e:
             logger.error(f"_sync_strike_state_from_db failed: {e}", exc_info=True)
+
+    async def _reconcile_paper_active_trades_on_recovery(self, _date_str: str | None = None) -> None:
+        """PAPER crash-recovery reconciliation (runs AFTER position rehydration).
+
+        Classifies each same-day ACTIVE SIGNAL trade and acts per CLAUDE.md PAPER rules:
+
+          - VALID  (label in current config, StrikeState exists, and it is the
+                    current_trade_id rehydrated for that strike): leave ACTIVE,
+                    log PAPER_ACTIVE_TRADE_RESTORED. No new trade, no close.
+          - INVALID (strike label not in current config / no StrikeState, or a
+                    duplicate ACTIVE row for a strike that already restored a
+                    different current trade): close with an explicit reason and
+                    log PAPER_ACTIVE_TRADE_INVALID_ON_RECOVERY.
+
+        Prior-day / date-mismatch orphans are already handled separately by
+        cancel_stale_prior_day_active_trades (reason=CANCELLED_BY_STALE_RESTART).
+        Manual/QTP (origin_type!=SIGNAL) and LIVE execution are never touched here.
+        """
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            from db.models import load_active_trades, cancel_active_trades_by_ids
+
+            IST = ZoneInfo("Asia/Kolkata")
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+
+            valid_labels = {sc.label for sc in self.config.strikes}
+            actives = await load_active_trades(self.config.index.value, today_str)
+
+            restored = 0
+            invalid: list[tuple[str, str]] = []   # (trade_id, reason)
+            for t in actives:
+                lbl = t.strike_label.value if hasattr(t.strike_label, "value") else str(t.strike_label)
+                strike = self.strikes.get(t.strike_label)
+                if lbl not in valid_labels or strike is None:
+                    invalid.append((t.trade_id, "STRIKE_LABEL_NOT_IN_CONFIG"))
+                    continue
+                if strike.current_trade_id == t.trade_id:
+                    restored += 1
+                    logger.info(
+                        f"PAPER_ACTIVE_TRADE_RESTORED | index={self.config.index.value} | "
+                        f"strike={lbl} | trade_id={t.trade_id} | direction={t.direction.value} | "
+                        f"entry={t.entry_price} | lSig={strike.lSig}/{strike.lSigLong}"
+                    )
+                else:
+                    # Strike already restored a different current trade — this row is a
+                    # duplicate ACTIVE for the same strike/day (impossible live state).
+                    invalid.append((t.trade_id, "DUPLICATE_ACTIVE_FOR_STRIKE"))
+
+            if invalid:
+                ids = [tid for tid, _ in invalid]
+                cancelled = await cancel_active_trades_by_ids(
+                    self.config.index.value, ids,
+                    "PAPER_ACTIVE_TRADE_INVALID_ON_RECOVERY",
+                    "CANCELLED_INVALID_ON_RECOVERY",
+                    self.session_id,
+                )
+                for tid, reason in invalid:
+                    logger.warning(
+                        f"PAPER_ACTIVE_TRADE_INVALID_ON_RECOVERY | index={self.config.index.value} | "
+                        f"trade_id={tid} | reason={reason}"
+                    )
+                # Re-sync so any memory state tied to a cancelled row is dropped.
+                if cancelled:
+                    await self._sync_strike_state_from_db()
+
+            logger.info(
+                f"PAPER_RECOVERY_RECONCILIATION | index={self.config.index.value} | "
+                f"restored={restored} | invalid={len(invalid)}"
+            )
+        except Exception as e:
+            logger.error(f"_reconcile_paper_active_trades_on_recovery failed: {e}", exc_info=True)
 
     def _get_strike_config(self, label: StrikeLabel) -> Any:
         """Get the strike configuration for a label."""
@@ -3674,6 +4199,26 @@ class StrategyRunner:
 
         asyncio.create_task(_hot_reload_backfill())
 
+        # Runtime config scope sync validation (fail closed). The applied runtime
+        # config must match what was persisted to disk. Runs once per hot reload —
+        # NOT per tick. On mismatch: do NOT report success; entries are blocked via
+        # the cached boolean (full saved-vs-runtime evidence is logged).
+        _scope_ok, _scope_reason = self._validate_config_scope_fingerprint()
+        if not _scope_ok:
+            return {
+                "ok": False,
+                "code": "RUNTIME_CONFIG_SCOPE_MISMATCH",
+                "message": (
+                    "Hot reload applied but runtime config scope does not match the "
+                    "persisted scope — entries blocked (fail closed)."
+                ),
+                "details": {
+                    "runtimeConfigScopeValid": False,
+                    "runtimeConfigScopeReason": _scope_reason,
+                    "runtimeScopeFingerprint": self.config.scope_fingerprint(),
+                },
+            }
+
         return {
             "ok": True,
             "subscribed_symbols": subscribed,
@@ -3830,6 +4375,8 @@ class StrategyRunner:
         self._mtm_manual_active_cache = []
         self._mtm_manual_realized_cache = 0.0
         self._mtm_eval_tick = 0
+        self._row_risk_cache = {}
+        self._row_risk_eval_tick = 0
         self._prov_anchor_logged.clear()
         logger.info("Day reset complete")
 
@@ -3859,14 +4406,9 @@ class StrategyRunner:
             entry = float(trade["entry_price"])
             qty = int(trade["qty"])
             direction = trade["direction"]
-            ltp = None
-            try:
-                sl = StrikeLabel(trade["label"])
-                strike = self.strikes.get(sl)
-                if strike and strike.close and strike.close > 0:
-                    ltp = float(strike.close)
-            except (ValueError, AttributeError):
-                pass
+            # MTM-FIX-1: SINGLE_LEG rows price off ce_close/pe_close, STRADDLE off
+            # combined close. resolve_manual_ltp owns this branch (fail-closed → None).
+            ltp = resolve_manual_ltp(self, trade)
             if ltp is not None:
                 if direction == "SHORT":
                     floating += (entry - ltp) * qty
@@ -3887,12 +4429,10 @@ class StrategyRunner:
                         return False
         if scope in ("manual", "account"):
             for trade in self._mtm_manual_active_cache:
-                try:
-                    sl = StrikeLabel(trade["label"])
-                    strike = self.strikes.get(sl)
-                    if not strike or not strike.close or strike.close <= 0:
-                        return False
-                except (ValueError, AttributeError):
+                # MTM-FIX-1: per-trade reliability uses the same leg-aware resolver
+                # as floating P&L (SINGLE_LEG → ce_close/pe_close, STRADDLE → close).
+                ltp = resolve_manual_ltp(self, trade)
+                if ltp is None:
                     return False
         return True
 
@@ -4007,6 +4547,125 @@ class StrategyRunner:
             },
         }
 
+    async def close_strategy_trade_by_id(
+        self,
+        trade_id: str,
+        reason: str,
+        exit_price: float,
+        ts: "datetime",
+    ) -> dict[str, Any]:
+        """PNL-B — PAPER-only per-row (trade-keyed) SL/TARGET square-off.
+
+        Mirrors the validated structure of book_trade() / _mtm_squareoff_strategy_single():
+        same LIVE guard, TRADE_NOT_FOUND / TRADE_NOT_ACTIVE / NOT_SIGNAL_TRADE /
+        STRIKE_NOT_FOUND validations, same strike-state reset, and the SAME delegation to
+        PaperExecutionAdapter.close_strategy_trade(...). Writes NO new close/banked code.
+
+        Extra safety vs the other two: verifies strike.current_trade_id == trade_id BEFORE
+        any mutation (ROW_RISK_STRIKE_MISMATCH). `reason` (ROW_SL_HIT / ROW_TARGET_HIT) is a
+        log/telemetry label only — the adapter exit_reason stays ExitReason.SQUARE_OFF
+        (no new ExitReason enum, no parity change). On success, the row controls for this
+        trade_id are deleted so they cannot re-fire on a stale/closed trade.
+        """
+        from app.strategy.types import ExitReason
+        from db.models import delete_row_risk_controls
+
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                f"ROW_RISK_LIVE_UNSUPPORTED | trade_id={trade_id} | reason={reason} | "
+                "LIVE mode: per-row SL/TARGET requires broker execution. No DB mutation performed."
+            )
+            return {
+                "status": "error",
+                "code": "ROW_RISK_LIVE_UNSUPPORTED",
+                "message": "LIVE mode: per-row SL/TARGET square-off requires broker execution. No DB mutation.",
+            }
+
+        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
+        if trade is None or not getattr(trade, "is_active", False):
+            return {"status": "error", "code": "TRADE_NOT_FOUND",
+                    "message": f"No active trade with trade_id={trade_id} in runtime state."}
+
+        origin = getattr(trade, "origin_type", None)
+        origin_val = origin.value if hasattr(origin, "value") else str(origin)
+        if origin_val != "SIGNAL":
+            return {"status": "error", "code": "NOT_SIGNAL_TRADE",
+                    "message": f"Trade {trade_id} has origin_type={origin_val}. Row SL/TARGET applies to SIGNAL trades only."}
+
+        strike_label = trade.strike_label
+        strike = self.strikes.get(strike_label)
+        if strike is None:
+            return {"status": "error", "code": "STRIKE_NOT_FOUND",
+                    "message": f"Strike {strike_label} not found in active runner."}
+
+        # PNL-B extra guard: refuse to close if the strike no longer owns this trade_id.
+        if getattr(strike, "current_trade_id", None) != trade_id:
+            logger.warning(
+                f"ROW_RISK_STRIKE_MISMATCH | trade_id={trade_id} | "
+                f"strike={strike_label.value} | current_trade_id={getattr(strike, 'current_trade_id', None)} | "
+                "skipping row close (no mutation)."
+            )
+            return {"status": "error", "code": "ROW_RISK_STRIKE_MISMATCH",
+                    "message": f"Strike {strike_label.value} current_trade_id != {trade_id}. No close performed."}
+
+        if not exit_price or exit_price <= 0:
+            return {"status": "error", "code": "MARKET_PRICE_UNAVAILABLE",
+                    "message": f"No valid market price for {strike_label.value} (exit_price={exit_price}). Cannot square off at zero price."}
+
+        # Strike-state reset (same shape as Book / MTM single — does not go through _execute_exit)
+        if strike.has_short:
+            strike.lSig = 0
+        else:
+            strike.lSigLong = 0
+        strike.xt = ts
+        strike.sl_safe = False
+
+        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+            trade_id=trade_id,
+            label=strike_label,
+            exit_price=exit_price,
+            exit_time=ts,
+            exit_reason=ExitReason.SQUARE_OFF,
+            source=None,
+            resolution_type=None,
+            resolved_session_id=None,
+            build_snapshot=False,
+            do_capture_drift=False,
+            emit_log=False,
+        )
+        if not adapter_result.accepted:
+            return {
+                "status": "error",
+                "code": adapter_result.error_code or "ROW_SQUAREOFF_FAILED",
+                "message": adapter_result.message or "PaperExecutionAdapter.close_strategy_trade failed",
+            }
+
+        # Drop the controls so they can't re-fire / leak onto a now-closed trade_id.
+        try:
+            await delete_row_risk_controls(trade_id)
+        except Exception as exc:
+            logger.warning("ROW_RISK_CONTROLS_CLEANUP_FAILED | trade_id=%s | %s", trade_id, exc)
+
+        lot_size = self._index_config.lot_size or 25
+        logger.warning(
+            f"ROW_RISK_SQUAREOFF | trade_id={trade_id} | label={strike_label.value} | "
+            f"reason={reason} | exit_price={exit_price:.2f} | "
+            f"realized_pnl={trade.realized_pnl:.2f} | banked={strike.banked:.2f}"
+        )
+        return {
+            "status": "success",
+            "data": {
+                "trade_id": trade_id,
+                "status": "CLOSED",
+                "exit_reason": reason,
+                "exit_price": round(exit_price, 2),
+                "exit_time": ts.isoformat(),
+                "realized_pnl": round(trade.realized_pnl or 0.0, 2),
+                "lots": trade.lots,
+                "lot_size": lot_size,
+            },
+        }
+
     async def _mtm_squareoff_scope(self, scope: str, reason: str) -> dict[str, Any]:
         """Square off active PAPER trades for the given scope.
 
@@ -4037,21 +4696,46 @@ class StrategyRunner:
                     strategy_failed += 1
 
         if scope in ("account", "manual"):
+            from db.manual_models import close_manual_trade_by_id
             active_rows, _ = await _list_from_db(self.index_name)
+            # MTM-FIX-1: SINGLE_LEG rows must be closed per-ID off their leg LTP;
+            # STRADDLE/legacy rows keep the label+direction close path (deduped).
             seen: set[tuple[str, str]] = set()
             for trade in active_rows:
+                instrument_type = (trade.get("instrument_type") or "STRADDLE").upper()
+
+                if instrument_type == "SINGLE_LEG":
+                    ltp = resolve_manual_ltp(self, trade)
+                    if ltp is None:
+                        manual_skipped += 1
+                        logger.warning(
+                            "MTM_HALT_MANUAL_SKIP | no_ltp | id=%s | label=%s | leg=%s | dir=%s",
+                            trade.get("manual_trade_id"), trade["label"], trade.get("leg"), trade["direction"],
+                        )
+                        continue
+                    now_iso = datetime.now(MARKET_TZ).isoformat()
+                    status, _closed = await close_manual_trade_by_id(
+                        trade["manual_trade_id"],
+                        ltp,
+                        now_iso,
+                        f"MTM_{scope.upper()}_HALT",
+                    )
+                    if status == "OK":
+                        manual_closed += 1
+                    else:
+                        manual_skipped += 1
+                        logger.warning(
+                            "MTM_HALT_MANUAL_SKIP | close_failed=%s | id=%s | label=%s | leg=%s",
+                            status, trade.get("manual_trade_id"), trade["label"], trade.get("leg"),
+                        )
+                    continue
+
+                # STRADDLE / legacy — dedup by (label, direction) and close all matching.
                 pair = (trade["label"], trade["direction"])
                 if pair in seen:
                     continue
                 seen.add(pair)
-                ltp = None
-                try:
-                    sl = StrikeLabel(trade["label"])
-                    strike = self.strikes.get(sl)
-                    if strike and strike.close and strike.close > 0:
-                        ltp = float(strike.close)
-                except (ValueError, AttributeError):
-                    pass
+                ltp = resolve_manual_ltp(self, trade)
                 if ltp is None:
                     manual_skipped += 1
                     logger.warning(

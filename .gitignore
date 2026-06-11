@@ -68,6 +68,13 @@ pythonbackend/data/fyers-token.json
 pythonbackend/data/fyers_token.local.json
 pythonbackend/data/last-close-strikes.json
 pythonbackend/data/strategy_config_*.json
+# Broker registry holds plaintext broker credentials (apiKey/apiSecret/accessToken).
+# NEVER commit. Local file must be chmod 600. See pythonbackend/docs/SECRETS_RUNBOOK.md.
+pythonbackend/data/broker_registry.json
+pythonbackend/data/broker_registry.json.tmp
+pythonbackend/data/zerodha-token.json
+# Secret-free template stays tracked:
+!pythonbackend/data/broker_registry.sample.json
 
 # ── Blast Context (agent states) ──────────────────────────────
 .blast_context/
@@ -80,3 +87,6 @@ pythonbackend/.blast_context/
 # ── Generated backtest/replay artifacts & runtime logs ─────────
 pythonbackend/data/backtests/
 backend.out
+
+# ── DB backups (Phase 4 — *.db is already ignored; cover the gzipped snapshots) ──
+backups/

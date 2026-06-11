@@ -22,17 +22,23 @@ interface NavbarProps {
   user?: User;
   onLogin: () => void;
   onLogout: () => void;
+  // Optional dashboard slots: view tabs rendered next to the TradeKit title, and
+  // extra market/engine summary items appended after NIFTY in the center pill.
+  headerNav?: React.ReactNode;
+  headerSummary?: React.ReactNode;
 }
 
-const Navbar: React.FC<NavbarProps> = ({ 
-  onSettingsClick, 
-  onMobileMenuToggle, 
+const Navbar: React.FC<NavbarProps> = ({
+  onSettingsClick,
+  onMobileMenuToggle,
   isMobileMenuOpen,
   isSidebarVisible,
   onSidebarToggle,
   user,
   onLogin,
-  onLogout
+  onLogout,
+  headerNav,
+  headerSummary
 }) => {
   const [showUserDropdown, setShowUserDropdown] = useState(false);
   const [showAIChat, setShowAIChat] = useState(false);
@@ -122,8 +128,13 @@ const Navbar: React.FC<NavbarProps> = ({
             <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: 'var(--accent)' }}>
               <span className="text-white font-bold text-sm">T</span>
             </div>
-            <span className="text-lg font-semibold" style={{ color: 'var(--text-hi)' }}>Trading Platform</span>
+            <span className="text-lg font-semibold" style={{ color: 'var(--text-hi)' }}>TradeKit</span>
           </div>
+
+          {/* Dashboard view tabs — rendered immediately after the TradeKit title */}
+          {headerNav && (
+            <div className="hidden lg:flex items-center">{headerNav}</div>
+          )}
         </div>
 
         {/* Center - Market Status */}
@@ -166,6 +177,15 @@ const Navbar: React.FC<NavbarProps> = ({
               <span style={{ color: 'var(--text-lo)' }}>--</span>
             )}
           </div>
+
+          {/* Dashboard summary — BankNifty / VIX (kept adjacent to NIFTY), engine
+              status and timeframe selector. Provided by the dashboard page. */}
+          {headerSummary && (
+            <>
+              <span style={{ color: 'var(--line)' }}>|</span>
+              {headerSummary}
+            </>
+          )}
         </div>
 
         {/* Right side - User & Actions */}

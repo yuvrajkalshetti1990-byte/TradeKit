@@ -1,0 +1,62 @@
+{
+  "_README": "SECRET-FREE TEMPLATE. Copy to broker_registry.json, fill real values via the Broker Registry API/UI (never commit the real file — it is gitignored), then: chmod 600 pythonbackend/data/broker_registry.json. See pythonbackend/docs/SECRETS_RUNBOOK.md.",
+  "accounts": [
+    {
+      "id": "REPLACE_WITH_GENERATED_UUID",
+      "createdAt": "2026-01-01T00:00:00+00:00",
+      "updatedAt": "2026-01-01T00:00:00+00:00",
+      "broker": "ZERODHA",
+      "accountName": "Zerodha",
+      "clientId": "YOUR_ZERODHA_CLIENT_ID",
+      "enabled": false,
+      "roles": {
+        "marketData": false,
+        "historicalData": false,
+        "strategyExecution": false,
+        "qtpExecution": false,
+        "manualExecution": false
+      },
+      "tokenStatus": "TOKEN_MISSING",
+      "lastValidatedAt": null,
+      "notes": "",
+      "tokenFile": null,
+      "apiKey": "YOUR_KITE_CONNECT_API_KEY",
+      "apiSecret": "YOUR_KITE_CONNECT_API_SECRET",
+      "accessToken": null,
+      "tokenRef": null,
+      "tokenSavedAt": null
+    },
+    {
+      "id": "REPLACE_WITH_GENERATED_UUID",
+      "createdAt": "2026-01-01T00:00:00+00:00",
+      "updatedAt": "2026-01-01T00:00:00+00:00",
+      "broker": "FYERS",
+      "accountName": "Fyers",
+      "clientId": "YOUR_FYERS_CLIENT_ID",
+      "enabled": false,
+      "roles": {
+        "marketData": true,
+        "historicalData": true,
+        "strategyExecution": false,
+        "qtpExecution": false,
+        "manualExecution": false
+      },
+      "tokenStatus": "TOKEN_MISSING",
+      "lastValidatedAt": null,
+      "notes": "",
+      "tokenFile": null,
+      "apiKey": "YOUR_FYERS_APP_ID",
+      "apiSecret": "YOUR_FYERS_APP_SECRET"
+    }
+  ],
+  "routing": {
+    "marketDataProvider": "FYERS",
+    "historicalDataProvider": "FYERS",
+    "strategyExecutionBroker": "ZERODHA",
+    "qtpExecutionBroker": "FYERS",
+    "manualExecutionBroker": "FYERS",
+    "strategyExecutionMode": "PAPER",
+    "qtpExecutionMode": "PAPER",
+    "manualExecutionMode": "PAPER"
+  }
+}

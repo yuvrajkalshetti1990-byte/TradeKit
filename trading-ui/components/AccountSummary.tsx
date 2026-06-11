@@ -3,15 +3,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Shield } from 'lucide-react';
 
-interface Account {
+// Public, masked broker account shape from GET /api/v1/broker/accounts.
+// Owned by Settings > Broker Routing. No secrets/tokens are ever read here.
+interface BrokerAccount {
   id: string;
-  name: string;
   broker: string;
-  capital: string;
-  dayPnl: string;
-  totalPnl: string;
-  margin: string;
-  isActive: boolean;
+  accountName: string;
+  clientId?: string;
+  enabled?: boolean;
+  tokenStatus?: string;
+  lastValidatedAt?: string | null;
 }
 
 interface TradeRow {
@@ -149,6 +150,33 @@ function formatTrig(raw: string | null | undefined): string {
   return TRIG_LABELS[raw] ?? raw;
 }
 
+function getPnlValue(value: string | number | null | undefined): number {
+  const n = typeof value === 'number' ? value : parseFloat(String(value ?? '0'));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function getPnlClass(value: string | number | null | undefined): 'bull' | 'bear' | 'neutral' {
+  const n = getPnlValue(value);
+  if (n > 0) return 'bull';
+  if (n < 0) return 'bear';
+  return 'neutral';
+}
+
+function getPnlTextClass(value: string | number | null | undefined): string {
+  const tone = getPnlClass(value);
+  if (tone === 'bull') return 'text-green-400';
+  if (tone === 'bear') return 'text-red-400';
+  return 'text-gray-400';
+}
+
+function formatPnlCurrency(value: string | number | null | undefined): string {
+  const n = getPnlValue(value);
+  const formatted = Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  if (n > 0) return `+₹${formatted}`;
+  if (n < 0) return `-₹${formatted}`;
+  return `₹${formatted}`;
+}
+
 const AccountSummary = ({
   className = "",
   index = "NIFTY",
@@ -166,32 +194,12 @@ const AccountSummary = ({
   const [resettingScope, setResettingScope] = useState<string | null>(null);
   const [saveStrategyError, setSaveStrategyError] = useState<string | null>(null);
   const dirtyStrategyRef = useRef(false);
-  const [showAddAccount, setShowAddAccount] = useState(false);
-  const [newAccountName, setNewAccountName] = useState('');
-  const [newAccountBroker, setNewAccountBroker] = useState('HDFC Sky');
-  const [accounts, setAccounts] = useState<Account[]>([
-    {
-      id: '1',
-      name: 'Fy',
-      broker: 'Fyers',
-      capital: '0',
-      dayPnl: '0',
-      totalPnl: '0',
-      margin: '0',
-      isActive: true
-    },
-    {
-      id: '2',
-      name: 'Primary Account',
-      broker: 'HDFC Sky',
-      capital: '100000',
-      dayPnl: '0',
-      totalPnl: '0',
-      margin: '100000',
-      isActive: false
-    }
-  ]);
-  const [activeAccountId, setActiveAccountId] = useState('1');
+  // Broker accounts are owned by Settings > Broker Routing. This component only
+  // READS the masked/public list from /api/v1/broker/accounts — it never creates,
+  // edits, or stores broker accounts (and never holds any secret/token).
+  const [accounts, setAccounts] = useState<BrokerAccount[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [activeAccountId, setActiveAccountId] = useState<string>('');
   
   // Trigger popup state
   const [triggerPopup, setTriggerPopup] = useState<{
@@ -265,6 +273,13 @@ const AccountSummary = ({
   const [tradeData, setTradeData] = useState<TradeRow[]>([]);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [bookResult, setBookResult] = useState<string | null>(null);
+
+  // PNL-B: per-row (trade-keyed) PAPER SL/TARGET controls. Backend is source of
+  // truth; dirty ref prevents the 5s poll from clobbering unsaved edits.
+  const [rowRisk, setRowRisk] = useState<Record<string, { sl: string; target: string }>>({});
+  const [rowRiskErr, setRowRiskErr] = useState<Record<string, string>>({});
+  const [rowRiskSaving, setRowRiskSaving] = useState<string | null>(null);
+  const dirtyRowRiskRef = useRef<Set<string>>(new Set());
   const [stats, setStats] = useState({
     capital: '0',
     dayPnl: '0',
@@ -373,6 +388,43 @@ const AccountSummary = ({
           };
         });
         setTradeData(mapped);
+
+        // PNL-B: hydrate per-row SL/TARGET for ACTIVE trades from backend.
+        // Skip rows the user is currently editing (dirty ref) so the poll
+        // never overwrites unsaved input.
+        const activeIds: string[] = mapped
+          .filter((m: TradeRow) => m.isActive && m.tradeId)
+          .map((m: TradeRow) => m.tradeId as string);
+        if (activeIds.length > 0) {
+          const results = await Promise.all(
+            activeIds.map(async (id: string) => {
+              try {
+                const r = await fetch(`/api/v1/strategy/trades/${id}/risk-controls`);
+                if (!r.ok) return null;
+                const j = await r.json();
+                return { id, sl: j.sl, target: j.target };
+              } catch {
+                return null;
+              }
+            })
+          );
+          setRowRisk((prev) => {
+            const next = { ...prev };
+            for (const res of results) {
+              if (!res) continue;
+              if (dirtyRowRiskRef.current.has(res.id)) continue; // don't clobber edits
+              next[res.id] = {
+                sl: res.sl != null ? String(res.sl) : '',
+                target: res.target != null ? String(res.target) : '',
+              };
+            }
+            // Drop entries for trades no longer active.
+            for (const key of Object.keys(next)) {
+              if (!activeIds.includes(key)) delete next[key];
+            }
+            return next;
+          });
+        }
       }
 
       // 2. Fetch overall status for capital/summary
@@ -402,6 +454,31 @@ const AccountSummary = ({
     return () => clearInterval(interval);
   }, []);
 
+  // Read-only: load masked broker accounts from Broker Routing. No creation,
+  // no secrets, no broker order calls. Falls back cleanly if the selected
+  // account disappears or none are configured. Must run BEFORE the `!mounted`
+  // early return below — otherwise hook order changes between renders (React #310).
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/v1/broker/accounts')
+      .then((r) => r.json())
+      .then((j) => {
+        if (cancelled) return;
+        const list: BrokerAccount[] = Array.isArray(j?.data) ? j.data : [];
+        setAccounts(list);
+        setActiveAccountId((prev) =>
+          list.some((a) => a.id === prev) ? prev : (list[0]?.id ?? '')
+        );
+        setAccountsLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setAccountsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleBook = async (tradeId: string, label: string) => {
     if (bookingId) return;
     setBookingId(tradeId);
@@ -424,6 +501,94 @@ const AccountSummary = ({
       setBookResult('❌ Network error — backend unreachable');
     } finally {
       setBookingId(null);
+    }
+  };
+
+  // PNL-B handlers — backend is source of truth (no frontend-only persistence).
+  const setRowRiskField = (tradeId: string, field: 'sl' | 'target', value: string) => {
+    dirtyRowRiskRef.current.add(tradeId);
+    setRowRisk((prev) => ({
+      ...prev,
+      [tradeId]: { sl: prev[tradeId]?.sl ?? '', target: prev[tradeId]?.target ?? '', [field]: value },
+    }));
+  };
+
+  const saveRowRisk = async (tradeId: string) => {
+    if (rowRiskSaving) return;
+    const row = rowRisk[tradeId] || { sl: '', target: '' };
+    const slStr = row.sl.trim();
+    const tgtStr = row.target.trim();
+
+    // SL: empty = clear (null); else any finite number (neg/zero/pos allowed).
+    let sl: number | null = null;
+    if (slStr !== '') {
+      const v = Number(slStr);
+      if (!Number.isFinite(v)) {
+        setRowRiskErr((e) => ({ ...e, [tradeId]: 'SL must be a number' }));
+        return;
+      }
+      sl = v;
+    }
+    // TARGET: empty = clear (null); else must be > 0.
+    let target: number | null = null;
+    if (tgtStr !== '') {
+      const v = Number(tgtStr);
+      if (!Number.isFinite(v)) {
+        setRowRiskErr((e) => ({ ...e, [tradeId]: 'Target must be a number' }));
+        return;
+      }
+      if (v <= 0) {
+        setRowRiskErr((e) => ({ ...e, [tradeId]: 'Target must be > 0' }));
+        return;
+      }
+      target = v;
+    }
+
+    setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
+    setRowRiskSaving(tradeId);
+    try {
+      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sl, target }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        dirtyRowRiskRef.current.delete(tradeId);
+        setRowRisk((prev) => ({
+          ...prev,
+          [tradeId]: {
+            sl: data.sl != null ? String(data.sl) : '',
+            target: data.target != null ? String(data.target) : '',
+          },
+        }));
+      } else {
+        setRowRiskErr((e) => ({ ...e, [tradeId]: data.detail || 'Save failed' }));
+      }
+    } catch {
+      setRowRiskErr((e) => ({ ...e, [tradeId]: 'Network error' }));
+    } finally {
+      setRowRiskSaving(null);
+    }
+  };
+
+  const clearRowRisk = async (tradeId: string) => {
+    if (rowRiskSaving) return;
+    setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
+    setRowRiskSaving(tradeId);
+    try {
+      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, { method: 'DELETE' });
+      if (res.ok) {
+        dirtyRowRiskRef.current.delete(tradeId);
+        setRowRisk((prev) => ({ ...prev, [tradeId]: { sl: '', target: '' } }));
+      } else {
+        const data = await res.json();
+        setRowRiskErr((e) => ({ ...e, [tradeId]: data.detail || 'Clear failed' }));
+      }
+    } catch {
+      setRowRiskErr((e) => ({ ...e, [tradeId]: 'Network error' }));
+    } finally {
+      setRowRiskSaving(null);
     }
   };
 
@@ -502,58 +667,36 @@ const AccountSummary = ({
     }
   };
 
-  const addAccount = () => {
-    if (!newAccountName.trim()) return;
-    
-    const newAccount: Account = {
-      id: Date.now().toString(),
-      name: newAccountName,
-      broker: newAccountBroker,
-      capital: '100000',
-      dayPnl: '0',
-      totalPnl: '0',
-      margin: '100000',
-      isActive: true
-    };
-    
-    setAccounts([...accounts, newAccount]);
-    setNewAccountName('');
-    setShowAddAccount(false);
-  };
-
-  const removeAccount = (id: string) => {
-    if (accounts.length <= 1) {
-      alert('Cannot remove the last account');
-      return;
-    }
-    setAccounts(accounts.filter(acc => acc.id !== id));
-    if (activeAccountId === id) {
-      setActiveAccountId(accounts.find(acc => acc.id !== id)?.id || '1');
-    }
-  };
-
-  const activeAccount = accounts.find(acc => acc.id === activeAccountId) || accounts[0];
-
   return (
     <div className={`tk-table-wrap ${className}`}>
       {/* Account Selector Section */}
       <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
         <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs text-gray-400">Account:</span>
-            <select
-              value={activeAccountId}
-              onChange={(e) => setActiveAccountId(e.target.value)}
-              className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-400"
-            >
-              {accounts.map(acc => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.name} ({acc.broker})
-                </option>
-              ))}
-            </select>
+            {accountsLoaded && accounts.length === 0 ? (
+              <span className="text-xs text-gray-400 italic">
+                No broker accounts configured · Add account in Broker Routing
+              </span>
+            ) : (
+              <select
+                value={activeAccountId}
+                onChange={(e) => setActiveAccountId(e.target.value)}
+                disabled={accounts.length === 0}
+                className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-400 disabled:opacity-50"
+              >
+                {accounts.map(acc => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.accountName} ({acc.broker})
+                  </option>
+                ))}
+              </select>
+            )}
+            <span className="text-[10px] text-gray-500 border border-gray-700 rounded px-1.5 py-0.5">
+              Execution: PAPER
+            </span>
           </div>
-          
+
           <div className="flex gap-2">
             <button
               disabled={true}
@@ -565,14 +708,14 @@ const AccountSummary = ({
             </button>
             <button
               disabled
-              title="Future account management. Broker authentication is not implemented yet."
+              title="Add accounts from Settings > Broker Routing"
               className="bg-green-600/40 text-green-300/50 px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1 cursor-not-allowed opacity-50"
             >
               <span className="text-lg">+</span> Add Account
             </button>
             <button
               disabled
-              title="Future account management. Broker authentication is not implemented yet."
+              title="Manage/remove accounts from Settings > Broker Routing"
               className="bg-red-600/40 text-red-300/50 px-3 py-1.5 rounded-md text-xs font-bold cursor-not-allowed opacity-50"
             >
               Remove
@@ -581,56 +724,7 @@ const AccountSummary = ({
           </div>
         </div>
 
-        {/* Add Account Form */}
-        {showAddAccount && (
-          <div className="mt-3 p-3 bg-gray-800 rounded border border-gray-600">
-            <div className="text-xs text-gray-300 font-bold mb-2">Add New Account</div>
-            <div className="flex flex-wrap gap-2 items-end">
-              <div>
-                <label className="block text-[10px] text-gray-400 mb-1">Account Name</label>
-                <input
-                  type="text"
-                  value={newAccountName}
-                  onChange={(e) => setNewAccountName(e.target.value)}
-                  placeholder="e.g., Account 2"
-                  className="w-32 bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-400"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-gray-400 mb-1">Broker</label>
-                <select
-                  value={newAccountBroker}
-                  onChange={(e) => setNewAccountBroker(e.target.value)}
-                  className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-400"
-                >
-                  <option value="HDFC Sky">HDFC Sky</option>
-                  <option value="Fyers">Fyers</option>
-                  <option value="Zerodha">Zerodha</option>
-                  <option value="Angel One">Angel One</option>
-                  <option value="Upstox">Upstox</option>
-                  <option value="Groww">Groww</option>
-                  <option value="ICICI Direct">ICICI Direct</option>
-                  <option value="5Paisa">5Paisa</option>
-                  <option value="Kotak">Kotak</option>
-                </select>
-              </div>
-              <button
-                onClick={addAccount}
-                className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded transition-colors"
-              >
-                Add
-              </button>
-              <button
-                onClick={() => setShowAddAccount(false)}
-                className="px-3 py-1 bg-gray-600 hover:bg-gray-700 text-white text-xs rounded transition-colors"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Account List (when multiple) */}
+        {/* Account List (when multiple) — read-only broker accounts */}
         {accounts.length > 1 && (
           <div className="mt-2 flex flex-wrap gap-1">
             {accounts.map(acc => (
@@ -643,10 +737,8 @@ const AccountSummary = ({
                     : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
                 }`}
               >
-                {acc.name}
-                <span className={`ml-1 ${parseFloat(acc.dayPnl) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                  ₹{parseFloat(acc.dayPnl).toLocaleString()}
-                </span>
+                {acc.accountName}
+                <span className="ml-1 text-gray-400">{acc.broker}</span>
               </div>
             ))}
           </div>
@@ -687,12 +779,52 @@ const AccountSummary = ({
                   {trade.pnl}
                 </td>
                 <td className="px-1 py-1 text-gray-300 font-mono text-[9px]">
-                  <input
-                    type="text"
-                    value={trade.slTrgt}
-                    className="w-14 bg-gray-600 border border-gray-500 rounded px-1 py-0.5 text-gray-100 text-[9px]"
-                    readOnly
-                  />
+                  {trade.isActive && trade.tradeId ? (
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-0.5">
+                        <input
+                          type="number"
+                          step="any"
+                          placeholder="SL"
+                          title="Row SL in ₹ (compared to floating P&L). Empty = no SL."
+                          value={rowRisk[trade.tradeId]?.sl ?? ''}
+                          onChange={(e) => setRowRiskField(trade.tradeId!, 'sl', e.target.value)}
+                          className="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0.5 text-gray-100 text-[9px]"
+                        />
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="TGT"
+                          title="Row Target in ₹ (>0, compared to floating P&L). Empty = no target."
+                          value={rowRisk[trade.tradeId]?.target ?? ''}
+                          onChange={(e) => setRowRiskField(trade.tradeId!, 'target', e.target.value)}
+                          className="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0.5 text-gray-100 text-[9px]"
+                        />
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          onClick={() => saveRowRisk(trade.tradeId!)}
+                          disabled={rowRiskSaving === trade.tradeId}
+                          className="px-1 py-0.5 text-[8px] font-bold rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+                        >
+                          {rowRiskSaving === trade.tradeId ? '…' : 'Save'}
+                        </button>
+                        <button
+                          onClick={() => clearRowRisk(trade.tradeId!)}
+                          disabled={rowRiskSaving === trade.tradeId}
+                          className="px-1 py-0.5 text-[8px] font-bold rounded bg-gray-700 hover:bg-gray-600 text-gray-200 disabled:opacity-50"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      {rowRiskErr[trade.tradeId] && (
+                        <span className="text-red-400 text-[8px] whitespace-nowrap">{rowRiskErr[trade.tradeId]}</span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-gray-700 text-[9px]">—</span>
+                  )}
                 </td>
                 <td className="px-1 py-1 relative">
                   <div className={`font-bold text-black text-center rounded-sm cursor-pointer ${
@@ -823,7 +955,7 @@ const AccountSummary = ({
                   onClick={() => resetMtm('strategy')}
                   disabled={resettingScope === 'strategy'}
                   className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
-                  title="Reset STRATEGY MTM state (clears halt, peak, stop)"
+                  title="Reset STRATEGY MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
                 >
                   {resettingScope === 'strategy' ? '…' : 'RESET'}
                 </button>
@@ -870,14 +1002,14 @@ const AccountSummary = ({
             </div>
             <div className="acct-kpi-cell">
               <span className="k">DAY P&amp;L</span>
-              <span className={`v${parseFloat(stats.dayPnl) >= 0 ? ' bull' : ' bear'}`}>
-                ₹{parseFloat(stats.dayPnl).toLocaleString()}
+              <span className={`v ${getPnlClass(stats.dayPnl)}`}>
+                {formatPnlCurrency(stats.dayPnl)}
               </span>
             </div>
             <div className="acct-kpi-cell">
               <span className="k">TOTAL P&amp;L</span>
-              <span className={`v${parseFloat(stats.totalPnl) >= 0 ? ' bull' : ' bear'}`}>
-                ₹{parseFloat(stats.totalPnl).toLocaleString()}
+              <span className={`v ${getPnlClass(stats.totalPnl)}`}>
+                {formatPnlCurrency(stats.totalPnl)}
               </span>
             </div>
             <div className="acct-kpi-cell">

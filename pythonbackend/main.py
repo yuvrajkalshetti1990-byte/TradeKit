@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS, PORT
+from app.middleware.api_auth import ApiAuthMiddleware, log_auth_mode_at_startup
 from app.models.auth_model import is_connected, load_persisted_token
 from app.models import fyers_model, zerodha_model
 import logging
@@ -14,6 +15,7 @@ from app.routes.manual_trade_routes import router as manual_trade_router
 from app.routes.mtm_routes import router as mtm_router
 from app.routes.market_data_health_routes import router as market_data_health_router
 from app.routes.broker_readiness_routes import router as broker_readiness_router
+from app.routes.broker_account_routes import router as broker_account_router
 from app.routes.symbol_validate_routes import router as symbol_validate_router
 from app.routes.auto_strike_routes import router as auto_strike_router
 from app.routes.symbol_master_health_routes import router as symbol_master_health_router
@@ -52,6 +54,13 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={"status": "error", "message": "Internal Server Error", "detail": str(exc)},
     )
 
+# API-key auth (Phase 1B). MUST be added BEFORE CORSMiddleware: Starlette
+# makes the LAST add_middleware call the OUTERMOST layer, and CORS must wrap
+# auth so 401 responses still carry CORS headers (otherwise the browser shows
+# an opaque CORS failure instead of the real auth error).
+app.add_middleware(ApiAuthMiddleware)
+log_auth_mode_at_startup()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -68,6 +77,7 @@ app.include_router(manual_trade_router)
 app.include_router(mtm_router)
 app.include_router(market_data_health_router)
 app.include_router(broker_readiness_router)
+app.include_router(broker_account_router)
 app.include_router(symbol_validate_router)
 app.include_router(auto_strike_router)
 app.include_router(symbol_master_health_router)

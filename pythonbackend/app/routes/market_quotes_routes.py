@@ -15,21 +15,21 @@ header/market-summary display. PURE + READ-ONLY:
     during PRE_OPEN_COLLECTION / PRE_OPEN_REFERENCE. Strategy entries remain
     blocked elsewhere; this display is informational only.
 
-Freshness is derived from the FYERS quote last-traded epoch `tt`. When `tt` is
-missing the quote is marked timestampUnavailable with fresh=null — never faked
-as live. The stale threshold matches the auto-strike LIVE_QUOTE guard (900s).
+Freshness is derived from the backend observation time of a successful FYERS
+REST index quote. FYERS `tt` is preserved as providerTime but is not trusted as
+a freshness source because it can remain frozen while index LTP changes.
 """
 
 from __future__ import annotations
 
-import time as _time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter
 
 import app.models.market_session as ms
+from app.services.index_quote_freshness import evaluate_fyers_index_quote
 
 router = APIRouter(tags=["market-quotes"])
 
@@ -54,66 +54,10 @@ _ALIAS: dict[str, str] = {
     "INDIAVIX": "vix",
 }
 
-# Matches auto_strike_routes._LIVE_QUOTE_STALE_SECONDS.
-_STALE_SECONDS = 900
-
 # Session states in which a live market-summary refresh is expected.
 _SUMMARY_ALLOWED_STATES = frozenset(
     {"PRE_OPEN_COLLECTION", "PRE_OPEN_REFERENCE", "NORMAL_OPEN"}
 )
-
-
-def _build_quote(symbol: str, v: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Shape one FYERS quote `v` block into the display contract.
-
-    Returns None when no usable last price is present (caller records a warning).
-    """
-    if not v:
-        return None
-    lp = v.get("lp")
-    if lp is None:
-        return None
-    try:
-        lp_f = float(lp)
-    except (TypeError, ValueError):
-        return None
-
-    tt = v.get("tt")
-    age_sec: int | None = None
-    quote_time: str | None = None
-    timestamp_unavailable = True
-    fresh: bool | None = None
-    if tt:
-        try:
-            tt_f = float(tt)
-            age_sec = int(_time.time() - tt_f)
-            quote_time = datetime.fromtimestamp(tt_f, tz=timezone.utc).astimezone(_IST).isoformat()
-            timestamp_unavailable = False
-            fresh = age_sec <= _STALE_SECONDS
-        except (TypeError, ValueError, OSError):
-            age_sec = None
-            quote_time = None
-            timestamp_unavailable = True
-            fresh = None
-
-    def _num(x: Any) -> float | None:
-        try:
-            return float(x)
-        except (TypeError, ValueError):
-            return None
-
-    return {
-        "symbol": symbol,
-        "ltp": lp_f,
-        "change": _num(v.get("ch")),
-        "changePercent": _num(v.get("chp")),
-        "quoteTime": quote_time,
-        "ageSec": age_sec,
-        "fresh": fresh,
-        "timestampUnavailable": timestamp_unavailable,
-        "source": "FYERS_REST",
-    }
-
 
 @router.get("/api/v1/market/index-quotes")
 async def index_quotes(indexes: str | None = None) -> dict[str, Any]:
@@ -140,8 +84,14 @@ async def index_quotes(indexes: str | None = None) -> dict[str, Any]:
         keys = list(_INDEX_SYMBOLS.keys())
 
     # ── Session block (NSE reference via NIFTY) — read-only, not a trade gate ─
+    live_reference_allowed = False
     try:
         session = ms.compute_session_state("NIFTY")
+        live_reference_allowed = bool(
+            session["capabilities"]["autoStrikeReferenceAllowed"]
+            and session["isHoliday"] is not True
+            and session["holidaySourceStatus"] == "AVAILABLE"
+        )
         session_block = {
             "sessionState": session["sessionState"],
             "nowIst": session["nowIst"],
@@ -160,9 +110,12 @@ async def index_quotes(indexes: str | None = None) -> dict[str, Any]:
     quotes: dict[str, Any] = {k: None for k in keys}
     symbols = [_INDEX_SYMBOLS[k] for k in keys]
     resp = None
+    observed_at: datetime | None = None
     try:
         from app.models.fyers_model import fetch_quotes
         resp = fetch_quotes(symbols, use_cache=True)
+        if resp is not None:
+            observed_at = datetime.now(_IST)
     except Exception as exc:  # broker/client failure — honest degrade
         warnings.append(f"QUOTE_FETCH_FAILED:{exc}")
 
@@ -171,16 +124,17 @@ async def index_quotes(indexes: str | None = None) -> dict[str, Any]:
     elif resp.get("s") != "ok" or not resp.get("d"):
         warnings.append("NO_QUOTE_DATA")
     else:
-        by_symbol: dict[str, dict[str, Any]] = {}
-        for entry in resp.get("d", []) or []:
-            name = (entry or {}).get("n")
-            if name:
-                by_symbol[name] = (entry or {}).get("v", {}) or {}
         for k in keys:
             sym = _INDEX_SYMBOLS[k]
-            q = _build_quote(sym, by_symbol.get(sym))
-            quotes[k] = q
-            if q is None:
+            decision = evaluate_fyers_index_quote(
+                resp,
+                sym,
+                observed_at,
+                live_reference_allowed,
+            )
+            quote = decision["quote"]
+            quotes[k] = quote if quote["ltp"] is not None else None
+            if quote["ltp"] is None:
                 warnings.append(f"QUOTE_UNAVAILABLE:{sym}")
 
     return {

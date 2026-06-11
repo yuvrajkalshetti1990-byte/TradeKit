@@ -250,6 +250,10 @@ class PaperExecutionAdapter(ExecutionAdapter):
         lot_size: int,
         qty: int,
         market_protection: bool = False,
+        instrument_type: str = "STRADDLE",
+        leg: str | None = None,
+        symbol: str | None = None,
+        price_source: str = "STRADDLE_COMBINED",
     ) -> OrderResult:
         """Create + persist a PAPER manual/QTP trade.
 
@@ -275,7 +279,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         from datetime import datetime
         from zoneinfo import ZoneInfo
 
-        from db.manual_models import save_manual_trade
+        from db.manual_models import save_manual_trade, upsert_single_leg_trade
 
         now = datetime.now(ZoneInfo("Asia/Kolkata"))
         trade: dict[str, Any] = {
@@ -297,7 +301,30 @@ class PaperExecutionAdapter(ExecutionAdapter):
             "price_mode": price_mode,
             "market_protection": market_protection,
             "session_date": now.strftime("%Y-%m-%d"),
+            # Instrument identity (QTP-1 schema / QTP-2 wiring). The route owns
+            # resolution and validation: STRADDLE → combined CE+PE premium with
+            # no leg/symbol; SINGLE_LEG → CE/PE-only priced off the leg LTP with
+            # the resolved broker symbol. Defaults keep legacy STRADDLE callers
+            # unchanged.
+            "instrument_type": instrument_type or "STRADDLE",
+            "leg": leg,
+            "symbol": symbol,
+            "price_source": price_source or "STRADDLE_COMBINED",
         }
+
+        # QTP-6: SINGLE_LEG entries aggregate into an existing ACTIVE row for the
+        # same index+label+leg+direction (weighted-average entry, summed lots/qty)
+        # instead of creating a duplicate. STRADDLE entries are unchanged — every
+        # LE/SE still creates a new row.
+        if (instrument_type or "STRADDLE") == "SINGLE_LEG":
+            action, row = await upsert_single_leg_trade(trade)
+            return OrderResult(
+                accepted=True,
+                order_id=row["manual_trade_id"],
+                status="FILLED",
+                broker="PAPER",
+                raw={**row, "action": action},
+            )
 
         await save_manual_trade(trade)
 
@@ -306,7 +333,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
             order_id=trade["manual_trade_id"],
             status="FILLED",
             broker="PAPER",
-            raw=trade,
+            raw={**trade, "action": "CREATED"},
         )
 
     async def close_matching_manual_trades(
@@ -377,6 +404,66 @@ class PaperExecutionAdapter(ExecutionAdapter):
             status="FILLED",
             broker="PAPER",
             raw={"closed_trades": closed},
+        )
+
+    async def close_manual_trade_by_id(
+        self,
+        *,
+        manual_trade_id: str,
+        exit_price: float,
+        exit_reason: str,
+    ) -> OrderResult:
+        """Close exactly ONE PAPER manual/QTP trade by manual_trade_id (QTP-3).
+
+        Works for both STRADDLE and SINGLE_LEG rows; never touches any other row.
+        The route owns request validation and MARKET/LIMIT exit-price selection
+        (priced off the row's leg via the price resolver). Exit timestamp + the
+        DB delegation are owned here. P&L formula is owned by the DB helper.
+
+        Isolation guarantees (unchanged from the label+direction close path):
+          - Separate manual_trades table — never the strategy trades table.
+          - No StrategyRunner state mutation. No broker order. PAPER only.
+
+        Returns:
+          accepted=True, raw={"closed_trades": [<one dict>]} on success.
+          accepted=False with error_code MANUAL_TRADE_NOT_FOUND /
+          MANUAL_TRADE_NOT_ACTIVE otherwise.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from db.manual_models import close_manual_trade_by_id as _db_close_by_id
+
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        status, closed = await _db_close_by_id(
+            manual_trade_id=manual_trade_id,
+            exit_price=exit_price,
+            exit_time=now.isoformat(),
+            exit_reason=exit_reason,
+        )
+
+        if status == "NOT_FOUND":
+            return OrderResult(
+                accepted=False,
+                error_code="MANUAL_TRADE_NOT_FOUND",
+                broker="PAPER",
+                message=f"Manual trade {manual_trade_id} not found.",
+                raw={"closed_trades": []},
+            )
+        if status == "NOT_ACTIVE":
+            return OrderResult(
+                accepted=False,
+                error_code="MANUAL_TRADE_NOT_ACTIVE",
+                broker="PAPER",
+                message=f"Manual trade {manual_trade_id} is not ACTIVE — nothing to exit.",
+                raw={"closed_trades": []},
+            )
+
+        return OrderResult(
+            accepted=True,
+            status="FILLED",
+            broker="PAPER",
+            raw={"closed_trades": [closed]},
         )
 
     async def square_off(self, position_ref: str) -> OrderResult:

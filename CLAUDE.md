@@ -8,6 +8,44 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 ---
 
+## Agent Routing Rule
+
+For any non-trivial project task, classify before work starts:
+
+- **Class A: small safe UI/text/display/read-only change**
+  - Route: Code -> Test only.
+
+- **Class B: limited-risk backend/frontend change**
+  - Route: Planner Lite -> Code -> Test.
+
+- **Class C: strategy, signal, MTM, DB, broker, execution, LIVE, market-data ownership, adapter runtime, or trade lifecycle**
+  - Route: Planner -> approval gate -> Code -> Test -> Audit/Live.
+  - Stop before code until user approval.
+
+- **Live-validation-only: read-only runtime/market checks**
+  - Route: Audit-only read-only.
+  - No code changes, no broker orders, no execution mode changes.
+
+Mandatory Step 0 before broad file reads or agent delegation:
+
+1. Run graph freshness check.
+2. Run `python3 -m blast_context.cli scan-project` if relevant files changed.
+3. Run `python3 -m blast_context.cli radius <target_file>` and `python3 -m blast_context.cli context <target_file>` for target files.
+4. If the target file is unknown, perform a focused owner lookup using task-specific terms, then run radius/context on the likely owner file. Ask one clarification only if multiple unclear owners remain.
+5. Read only returned files/functions first.
+6. Use broad Grep/Glob only if graph context is empty or insufficient, and briefly explain why.
+
+Do not bypass this routing unless the user explicitly says: no agents, direct answer only, audit only, no code, or skip workflow.
+
+Slash commands remain preferred for explicit control:
+
+- `/paper-lite <task>`
+- `/paper-workflow <task>`
+
+Plain/free-form prompts must still auto-route using the same logic when repo instructions are loaded.
+
+---
+
 ## Mission
 
 This is a production trading platform, not a collection of isolated components — never treat it as isolated code cleanup. Your job is to protect this chain, in this order of importance:
@@ -501,12 +539,21 @@ tradingUi-main 2/
 BlastContext is mandatory before any code modification.
 
 ```bash
-python3 -m blast_context.cli scan pythonbackend      # refresh graph first — not auto-updated
+python3 -m blast_context.cli scan-project            # refresh unified backend + frontend graph — not auto-updated
 python3 -m blast_context.cli radius <target_file>
 python3 -m blast_context.cli context <target_file>
 ```
 
-> **Note (Session 10):** `blast_context` depends on `tree_sitter`, which is not installed in the venv (`ModuleNotFoundError: No module named 'tree_sitter'`). If BlastContext fails, perform manual blast-radius analysis: read both target files, grep all callers, enumerate signature/return-type changes, confirm no frozen files are touched.
+> **Note (verified 2026-06-06):** `tree_sitter` IS installed and the BlastContext CLI works. (Supersedes the earlier Session 10 note that claimed it was missing.) Use `scan-project` as the standard refresh — it scans both `pythonbackend` and `trading-ui` into one unified graph in a single pass. Do NOT use separate `scan pythonbackend` / `scan trading-ui` for normal workflow: `scan` overwrites the graph, so running it per-directory leaves only the last-scanned tree. Only fall back to manual blast-radius analysis (read target files, grep callers, enumerate signature/return-type changes, confirm no frozen files touched) if the CLI genuinely fails — not by default.
+>
+> **Authoritative graph:** the root unified graph `./.blast_context/graph.json` (full relative-path node ids) is the only graph workflow decisions should use. Ignore stale per-project graphs such as `pythonbackend/.blast_context/graph.json` — `scan-project` does not refresh them and they use basename node ids. Do not use basename-id graph output for radius/context decisions.
+>
+> **Graph status (audited 2026-06-06): GRAPH_USABLE_WITH_LIMITATIONS.**
+> - Backend Python graph has strong file/symbol/edge coverage — trust radius/context for backend tasks.
+> - Frontend graph is file-level useful but symbol extraction is weak/limited for TSX React components (function-component symbols are largely not captured). Edges may include cross-stack false positives.
+> - For frontend tasks: use `radius`/`context` to identify the likely files, then **read the returned files directly** — do not rely on frontend symbol-level output.
+> - `scan-project` currently scans `pythonbackend/` and `trading-ui/` only; root-level scripts/docs (e.g. `CLAUDE.md`, `start-all.sh`, root audit scripts) are **outside graph scope**.
+> - BlastContext is a guidance layer for token reduction, **not** a compiler-grade dependency graph. Use it to narrow where to look first, not as an authoritative impact proof.
 
 Required output before implementation: change classification, affected files, impact scores, shared symbols/functions, regression risk.
 

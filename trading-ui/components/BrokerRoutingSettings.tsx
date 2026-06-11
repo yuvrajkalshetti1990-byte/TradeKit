@@ -1,0 +1,855 @@
+'use client'
+
+import React, { useCallback, useEffect, useState } from 'react';
+
+// ── Types ────────────────────────────────────────────────────────────────
+type Broker = 'FYERS' | 'DHAN' | 'ZERODHA';
+type Mode = 'PAPER' | 'LIVE';
+type TokenStatus = 'UNKNOWN' | 'MISSING' | 'VALID' | 'EXPIRED' | 'INVALID';
+
+// Lint-safe error message extraction (PR #2 review: no-explicit-any in catches)
+const errMsg = (e: unknown, fallback: string): string =>
+  e instanceof Error && e.message ? e.message : fallback;
+
+interface Roles {
+  marketData: boolean;
+  historicalData: boolean;
+  strategyExecution: boolean;
+  qtpExecution: boolean;
+  manualExecution: boolean;
+}
+
+interface Account {
+  id: string;
+  broker: Broker;
+  accountName: string;
+  clientId: string;
+  enabled: boolean;
+  roles: Roles;
+  tokenStatus: TokenStatus;
+  lastValidatedAt: string | null;
+  notes: string;
+  apiKeyMasked: string | null;
+  appIdMasked: string | null;
+  hasApiSecret: boolean;
+  maskedToken: string | null;
+  tokenFile: string | null;
+}
+
+interface Routing {
+  marketDataProvider: Broker;
+  historicalDataProvider: Broker;
+  strategyExecutionBroker: Broker;
+  qtpExecutionBroker: Broker;
+  manualExecutionBroker: Broker;
+  strategyExecutionMode: Mode;
+  qtpExecutionMode: Mode;
+  manualExecutionMode: Mode;
+}
+
+const ROLE_LABELS: { key: keyof Roles; label: string }[] = [
+  { key: 'marketData', label: 'Market Data' },
+  { key: 'historicalData', label: 'Historical Data' },
+  { key: 'strategyExecution', label: 'Strategy Exec (Zerodha only)' },
+  { key: 'qtpExecution', label: 'QTP Exec' },
+  { key: 'manualExecution', label: 'Manual Exec' },
+];
+
+const DATA_BROKERS: Broker[] = ['FYERS', 'DHAN'];
+const QTP_MANUAL_BROKERS: Broker[] = ['FYERS', 'DHAN', 'ZERODHA'];
+const ALL_BROKERS: Broker[] = ['FYERS', 'DHAN', 'ZERODHA'];
+const LIVE_BLOCKED_MSG = 'LIVE execution adapter not implemented yet.';
+
+// ── Readiness (BA-4, read-only) ────────────────────────────────────────────
+interface RoleReadiness {
+  provider?: string;
+  broker?: string;
+  mode?: string;
+  status: string;            // READY | PAPER_READY | BLOCKED | WARN | UNKNOWN | LIVE_BLOCKED
+  reason?: string | null;
+  tokenStatus?: string;
+  accountId?: string | null;
+  accountName?: string | null;
+  enabled?: boolean;
+  accountConfigured?: boolean;
+  roleAssignmentValid?: boolean;
+  hasApiKey?: boolean;
+  hasApiSecret?: boolean;
+  liveAllowed?: boolean;
+  zerodhaProfile?: {
+    profileValidated?: boolean;
+    tokenStatus?: string;
+    lastValidatedAt?: string | null;
+    nfoAvailable?: boolean;
+    productAvailable?: boolean;
+    orderTypesAvailable?: boolean;
+    capabilities?: Record<string, boolean>;
+  };
+}
+interface Readiness {
+  roles: Record<string, RoleReadiness>;
+  overallStatus: string;
+  warnings: string[];
+  liveBlockedReason?: string;
+}
+
+const STATUS_STYLE: Record<string, { label: string; cls: string }> = {
+  READY:       { label: 'READY',        cls: 'bg-green-900/40 text-green-300 border-green-700' },
+  PAPER_READY: { label: 'PAPER READY',  cls: 'bg-blue-900/40 text-blue-300 border-blue-700' },
+  WARN:        { label: 'WARN',         cls: 'bg-yellow-900/40 text-yellow-300 border-yellow-700' },
+  BLOCKED:     { label: 'BLOCKED',      cls: 'bg-red-900/40 text-red-300 border-red-700' },
+  LIVE_BLOCKED:{ label: 'LIVE BLOCKED', cls: 'bg-orange-900/40 text-orange-300 border-orange-700' },
+  UNKNOWN:     { label: 'UNKNOWN',      cls: 'bg-gray-800 text-gray-400 border-gray-600' },
+};
+
+const chipCls = 'inline-block text-xs px-2 py-0.5 rounded border';
+
+const ReadinessChips = ({ r, isExec }: { r?: RoleReadiness; isExec: boolean }) => {
+  if (!r) return null;
+  const st = STATUS_STYLE[r.status] || STATUS_STYLE.UNKNOWN;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 mt-1" title={r.reason || undefined}>
+      <span className={`${chipCls} ${st.cls}`}>{st.label}</span>
+      {isExec && <span className={`${chipCls} bg-orange-900/30 text-orange-300 border-orange-800`}>LIVE BLOCKED</span>}
+      {isExec && r.accountConfigured === false && (
+        <span className={`${chipCls} bg-yellow-900/30 text-yellow-300 border-yellow-800`}>ACCOUNT MISSING</span>
+      )}
+      {!isExec && r.tokenStatus && r.tokenStatus !== 'VALID' && (
+        <span className={`${chipCls} bg-gray-800 text-gray-300 border-gray-600`}>TOKEN {r.tokenStatus}</span>
+      )}
+      {r.accountName && (
+        <span className={`${chipCls} bg-gray-800 text-gray-400 border-gray-700`}>{r.accountName}</span>
+      )}
+      {r.reason && <span className="text-xs text-gray-500">· {r.reason}</span>}
+    </div>
+  );
+};
+
+const emptyAccountForm = () => ({
+  id: '' as string,
+  broker: 'FYERS' as Broker,
+  accountName: '',
+  clientId: '',
+  enabled: false,
+  roles: {
+    marketData: false,
+    historicalData: false,
+    strategyExecution: false,
+    qtpExecution: false,
+    manualExecution: false,
+  } as Roles,
+  tokenStatus: 'UNKNOWN' as TokenStatus,
+  notes: '',
+  apiKey: '',
+  apiSecret: '',
+});
+
+type AccountForm = ReturnType<typeof emptyAccountForm>;
+
+const tokenBadge = (s: TokenStatus) => {
+  const map: Record<TokenStatus, string> = {
+    VALID: 'text-green-400',
+    UNKNOWN: 'text-gray-400',
+    MISSING: 'text-yellow-400',
+    EXPIRED: 'text-orange-400',
+    INVALID: 'text-red-400',
+  };
+  return map[s] || 'text-gray-400';
+};
+
+const selectCls =
+  'w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white focus:outline-none focus:border-blue-500';
+const inputCls =
+  'w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white placeholder-gray-400 focus:outline-none focus:border-blue-500';
+
+// ── Mode toggle (LIVE permanently disabled) ───────────────────────────────
+const ModeToggle = ({ value }: { value: Mode }) => (
+  <div>
+    <div className="flex gap-2 p-1 bg-gray-800 rounded-lg w-fit">
+      <span
+        className={`px-4 py-1.5 text-sm font-medium rounded-md ${
+          value === 'PAPER' ? 'bg-blue-600 text-white' : 'text-gray-400'
+        }`}
+      >
+        📝 PAPER
+      </span>
+      <span
+        className="px-4 py-1.5 text-sm font-medium rounded-md text-gray-600 cursor-not-allowed"
+        title={LIVE_BLOCKED_MSG}
+      >
+        🔒 LIVE
+      </span>
+    </div>
+    <p className="text-xs text-gray-500 mt-1">{LIVE_BLOCKED_MSG}</p>
+  </div>
+);
+
+const BrokerRoutingSettings = () => {
+  const [routing, setRouting] = useState<Routing | null>(null);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [savingRouting, setSavingRouting] = useState(false);
+  const [routingMsg, setRoutingMsg] = useState<string | null>(null);
+  const [form, setForm] = useState<AccountForm | null>(null);
+  const [accountMsg, setAccountMsg] = useState<string | null>(null);
+  const [readiness, setReadiness] = useState<Readiness | null>(null);
+  const [validatingId, setValidatingId] = useState<string | null>(null);
+  const [loginLoadingId, setLoginLoadingId] = useState<string | null>(null);
+  const [exchangingId, setExchangingId] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [rRes, aRes, rdRes] = await Promise.all([
+        fetch('/api/v1/broker/routing'),
+        fetch('/api/v1/broker/accounts'),
+        fetch('/api/v1/broker/routing/readiness'),
+      ]);
+      const rJson = await rRes.json();
+      const aJson = await aRes.json();
+      if (!rRes.ok) throw new Error(rJson.detail || 'Failed to load routing');
+      if (!aRes.ok) throw new Error(aJson.detail || 'Failed to load accounts');
+      setRouting(rJson.data);
+      setAccounts(aJson.data || []);
+      // Readiness is best-effort/read-only — never block the panel if it fails.
+      if (rdRes.ok) {
+        const rdJson = await rdRes.json();
+        setReadiness(rdJson.data || null);
+      }
+    } catch (e) {
+      setError(errMsg(e, 'Failed to load broker settings'));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  // Refresh readiness after a routing/account change without a full reload.
+  const refreshReadiness = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/broker/routing/readiness');
+      if (res.ok) setReadiness((await res.json()).data || null);
+    } catch { /* read-only; ignore */ }
+  }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  // Detect zerodha_callback from Kite OAuth callback redirect.
+  // Backend stores the raw request_token and forwards only an opaque callback_id here.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const callbackId = params.get('zerodha_callback');
+    if (!callbackId) return;
+    // Remove the param from the URL immediately (one-time use).
+    params.delete('zerodha_callback');
+    const newSearch = params.toString();
+    window.history.replaceState({}, '', newSearch ? `?${newSearch}` : window.location.pathname);
+    // Wait for accounts to load, then find the first enabled Zerodha account.
+    const doExchange = async () => {
+      let accts = accounts;
+      if (accts.length === 0) {
+        try {
+          const res = await fetch('/api/v1/broker/accounts');
+          const json = await res.json();
+          accts = json.data || [];
+        } catch { return; }
+      }
+      const zerodhaAcct = accts.find((a) => a.broker === 'ZERODHA');
+      if (!zerodhaAcct) {
+        setAccountMsg('⚠️ Zerodha login completed but no Zerodha account found — add a Zerodha account first.');
+        return;
+      }
+      await exchangeZerodhaToken(zerodhaAcct.id, callbackId);
+    };
+    doExchange();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);  // run once on mount only — accounts may not be loaded yet, handled inside
+
+  const loginZerodha = async (accountId: string) => {
+    setLoginLoadingId(accountId);
+    setAccountMsg(null);
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/login-url`);
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Failed to get login URL');
+      const loginUrl: string = json.data?.loginUrl;
+      if (!loginUrl) throw new Error('Backend returned no loginUrl');
+      window.open(loginUrl, '_blank', 'noopener,noreferrer');
+      setAccountMsg('Zerodha login opened in a new tab. Complete login and return here — the token will be auto-linked.');
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Failed to get Zerodha login URL')}`);
+    } finally {
+      setLoginLoadingId(null);
+    }
+  };
+
+  const exchangeZerodhaToken = async (accountId: string, callbackId: string) => {
+    setExchangingId(accountId);
+    setAccountMsg('Exchanging Zerodha token…');
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/exchange-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_id: callbackId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Token exchange failed');
+      const d = json.data;
+      setAccountMsg(
+        d?.tokenStatus === 'VALID'
+          ? `✅ Zerodha token VALID — profile linked`
+          : `⚠️ Token exchanged but status: ${d?.tokenStatus || 'UNKNOWN'}`
+      );
+      await loadAll();
+    } catch (e) {
+      setAccountMsg(`❌ Token exchange failed: ${errMsg(e, 'Unknown error')}`);
+    } finally {
+      setExchangingId(null);
+    }
+  };
+
+  const setRoutingField = (field: keyof Routing, value: string) =>
+    setRouting((prev) => (prev ? { ...prev, [field]: value } : prev));
+
+  const saveRouting = async () => {
+    if (!routing) return;
+    setSavingRouting(true);
+    setRoutingMsg(null);
+    try {
+      const res = await fetch('/api/v1/broker/routing', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(routing),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Save failed');
+      setRouting(json.data);
+      setRoutingMsg('✅ Routing saved');
+      refreshReadiness();
+    } catch (e) {
+      setRoutingMsg(`❌ ${errMsg(e, 'Save failed')}`);
+    } finally {
+      setSavingRouting(false);
+    }
+  };
+
+  // ── Account form helpers ────────────────────────────────────────────────
+  const startNew = () => {
+    setAccountMsg(null);
+    setForm(emptyAccountForm());
+  };
+
+  const startEdit = (a: Account) => {
+    setAccountMsg(null);
+    setForm({
+      id: a.id,
+      broker: a.broker,
+      accountName: a.accountName,
+      clientId: a.clientId,
+      enabled: a.enabled,
+      roles: { ...a.roles },
+      tokenStatus: a.tokenStatus,
+      notes: a.notes,
+      apiKey: '', // never prefilled — leave blank to keep stored secret
+      apiSecret: '',
+    });
+  };
+
+  const setFormRole = (key: keyof Roles, val: boolean) =>
+    setForm((prev) => (prev ? { ...prev, roles: { ...prev.roles, [key]: val } } : prev));
+
+  const saveAccount = async () => {
+    if (!form) return;
+    setAccountMsg(null);
+    const payload: Partial<Account> & { apiKey?: string; apiSecret?: string } = {
+      broker: form.broker,
+      accountName: form.accountName,
+      clientId: form.clientId,
+      enabled: form.enabled,
+      roles: form.roles,
+      tokenStatus: form.tokenStatus,
+      notes: form.notes,
+    };
+    // Only send credentials if user typed something (blank keeps stored value).
+    if (form.apiKey) payload.apiKey = form.apiKey;
+    if (form.apiSecret) payload.apiSecret = form.apiSecret;
+
+    try {
+      const url = form.id
+        ? `/api/v1/broker/accounts/${form.id}`
+        : '/api/v1/broker/accounts';
+      const res = await fetch(url, {
+        method: form.id ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Save failed');
+      setForm(null);
+      await loadAll();
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Save failed')}`);
+    }
+  };
+
+  const validateAccount = async (id: string) => {
+    setAccountMsg(null);
+    setValidatingId(id);
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${id}/validate`, { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || 'Validation failed');
+      const v = json.data?.validation;
+      setAccountMsg(
+        v?.status === 'VALID'
+          ? `✅ Zerodha profile VALID (user ${v.user_id || '—'})`
+          : `⚠️ Zerodha token ${v?.status || 'UNKNOWN'}${v?.reason ? ` — ${v.reason}` : ''}`
+      );
+      await loadAll();          // refresh account list + readiness
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Validation failed')}`);
+    } finally {
+      setValidatingId(null);
+    }
+  };
+
+  const deleteAccount = async (id: string) => {
+    if (!confirm('Delete this broker account?')) return;
+    try {
+      const res = await fetch(`/api/v1/broker/accounts/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const json = await res.json();
+        throw new Error(json.detail || 'Delete failed');
+      }
+      await loadAll();
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Delete failed')}`);
+    }
+  };
+
+  // Allowed brokers for the form's role selection depend on which roles are on.
+  const formBrokerOptions = (): Broker[] => {
+    if (!form) return ALL_BROKERS;
+    if (form.roles.strategyExecution) return ['ZERODHA'];
+    if (form.roles.marketData || form.roles.historicalData) return DATA_BROKERS;
+    return ALL_BROKERS;
+  };
+
+  if (loading) {
+    return <div className="text-gray-400 text-sm">Loading broker settings…</div>;
+  }
+  if (error) {
+    return (
+      <div className="space-y-3">
+        <div className="text-red-400 text-sm">❌ {error}</div>
+        <button onClick={loadAll} className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded-md text-sm">
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <h3 className="text-lg font-semibold text-white mb-1">🏦 Broker Accounts &amp; Routing</h3>
+        <p className="text-gray-400 text-sm">
+          Configure which broker owns each role. LIVE execution is disabled until adapters are implemented —
+          all trading remains PAPER.
+        </p>
+        {readiness && (
+          <div className="mt-2 flex items-center gap-2">
+            <span className="text-xs text-gray-400">Overall readiness:</span>
+            <span
+              className={`${chipCls} ${
+                readiness.overallStatus === 'OK'
+                  ? STATUS_STYLE.READY.cls
+                  : readiness.overallStatus === 'WARN'
+                  ? STATUS_STYLE.WARN.cls
+                  : STATUS_STYLE.BLOCKED.cls
+              }`}
+            >
+              {readiness.overallStatus}
+            </span>
+            <span className="text-xs text-gray-500">(read-only · PAPER · LIVE blocked)</span>
+          </div>
+        )}
+      </div>
+
+      {/* ── Data Providers ─────────────────────────────────────────── */}
+      {routing && (
+        <section className="space-y-4">
+          <h4 className="text-sm font-semibold text-blue-300 uppercase tracking-wide">1. Data Providers</h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Market Data Provider</label>
+              <select
+                className={selectCls}
+                value={routing.marketDataProvider}
+                onChange={(e) => setRoutingField('marketDataProvider', e.target.value)}
+              >
+                {DATA_BROKERS.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+              <ReadinessChips r={readiness?.roles?.marketData} isExec={false} />
+            </div>
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Historical Data Provider</label>
+              <select
+                className={selectCls}
+                value={routing.historicalDataProvider}
+                onChange={(e) => setRoutingField('historicalDataProvider', e.target.value)}
+              >
+                {DATA_BROKERS.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+              <ReadinessChips r={readiness?.roles?.historicalData} isExec={false} />
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* ── Strategy Execution ─────────────────────────────────────── */}
+      {routing && (
+        <section className="space-y-4">
+          <h4 className="text-sm font-semibold text-blue-300 uppercase tracking-wide">2. Strategy Execution</h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Broker</label>
+              <select className={`${selectCls} opacity-70 cursor-not-allowed`} value="ZERODHA" disabled>
+                <option value="ZERODHA">ZERODHA</option>
+              </select>
+              <p className="text-xs text-gray-500 mt-1">Strategy execution is fixed to Zerodha.</p>
+            </div>
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Mode</label>
+              <ModeToggle value={routing.strategyExecutionMode} />
+            </div>
+          </div>
+          <ReadinessChips r={readiness?.roles?.strategyExecution} isExec={true} />
+          {(() => {
+            const zp = readiness?.roles?.strategyExecution?.zerodhaProfile;
+            if (!zp) return null;
+            const cap = (ok: boolean | undefined, label: string) => (
+              <span
+                className={`${chipCls} ${ok ? 'bg-green-900/30 text-green-300 border-green-800' : 'bg-gray-800 text-gray-500 border-gray-700'}`}
+              >
+                {ok ? '✓' : '✗'} {label}
+              </span>
+            );
+            return (
+              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                <span className="text-xs text-gray-400">Zerodha profile:</span>
+                <span className={`${chipCls} bg-gray-800 text-gray-300 border-gray-600`}>
+                  token {zp.tokenStatus || 'UNKNOWN'}
+                </span>
+                {zp.profileValidated && cap(zp.nfoAvailable, 'NFO')}
+                {zp.profileValidated && cap(zp.capabilities?.mis || zp.capabilities?.nrml, 'MIS/NRML')}
+                {zp.profileValidated && cap(zp.orderTypesAvailable, 'MARKET/LIMIT')}
+                {!zp.profileValidated && (
+                  <span className="text-xs text-gray-500">not validated — click Validate on the Zerodha account</span>
+                )}
+              </div>
+            );
+          })()}
+        </section>
+      )}
+
+      {/* ── QTP Execution ──────────────────────────────────────────── */}
+      {routing && (
+        <section className="space-y-4">
+          <h4 className="text-sm font-semibold text-blue-300 uppercase tracking-wide">3. QTP Execution</h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Broker</label>
+              <select
+                className={selectCls}
+                value={routing.qtpExecutionBroker}
+                onChange={(e) => setRoutingField('qtpExecutionBroker', e.target.value)}
+              >
+                {QTP_MANUAL_BROKERS.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Mode</label>
+              <ModeToggle value={routing.qtpExecutionMode} />
+            </div>
+          </div>
+          <ReadinessChips r={readiness?.roles?.qtpExecution} isExec={true} />
+        </section>
+      )}
+
+      {/* ── Manual Execution ───────────────────────────────────────── */}
+      {routing && (
+        <section className="space-y-4">
+          <h4 className="text-sm font-semibold text-blue-300 uppercase tracking-wide">4. Manual Execution</h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Broker</label>
+              <select
+                className={selectCls}
+                value={routing.manualExecutionBroker}
+                onChange={(e) => setRoutingField('manualExecutionBroker', e.target.value)}
+              >
+                {QTP_MANUAL_BROKERS.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Mode</label>
+              <ModeToggle value={routing.manualExecutionMode} />
+            </div>
+          </div>
+          <ReadinessChips r={readiness?.roles?.manualExecution} isExec={true} />
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={saveRouting}
+              disabled={savingRouting}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md text-sm"
+            >
+              {savingRouting ? 'Saving…' : '💾 Save Routing'}
+            </button>
+            {routingMsg && <span className="text-sm text-gray-300">{routingMsg}</span>}
+          </div>
+        </section>
+      )}
+
+      {/* ── Broker Accounts ────────────────────────────────────────── */}
+      <section className="space-y-4">
+        <div className="flex items-center justify-between">
+          <h4 className="text-sm font-semibold text-blue-300 uppercase tracking-wide">5. Broker Accounts</h4>
+          <button
+            onClick={startNew}
+            className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white rounded-md text-sm"
+          >
+            ＋ Add Account
+          </button>
+        </div>
+
+        {accountMsg && <div className="text-sm text-red-400">{accountMsg}</div>}
+
+        {accounts.length === 0 && !form && (
+          <p className="text-gray-500 text-sm">No broker accounts configured.</p>
+        )}
+
+        {/* Account list */}
+        <div className="space-y-2">
+          {accounts.map((a) => (
+            <div
+              key={a.id}
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-gray-800 border border-gray-700 rounded-md"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-white font-medium">{a.accountName}</span>
+                  <span className="text-xs px-2 py-0.5 bg-gray-700 rounded text-gray-300">{a.broker}</span>
+                  {a.enabled ? (
+                    <span className="text-xs text-green-400">● enabled</span>
+                  ) : (
+                    <span className="text-xs text-gray-500">○ disabled</span>
+                  )}
+                  <span className={`text-xs ${tokenBadge(a.tokenStatus)}`}>token: {a.tokenStatus}</span>
+                </div>
+                <div className="text-xs text-gray-400 mt-1">
+                  {a.clientId && <span>client: {a.clientId} · </span>}
+                  {a.apiKeyMasked && <span>key: {a.apiKeyMasked} · </span>}
+                  <span>secret: {a.hasApiSecret ? 'set' : '—'} · </span>
+                  <span>
+                    roles:{' '}
+                    {ROLE_LABELS.filter((r) => a.roles[r.key]).map((r) => r.key).join(', ') || 'none'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex gap-2 flex-shrink-0">
+                {a.broker === 'ZERODHA' && (
+                  <>
+                    <button
+                      onClick={() => loginZerodha(a.id)}
+                      disabled={loginLoadingId === a.id || exchangingId === a.id}
+                      className="px-3 py-1 bg-green-700 hover:bg-green-600 disabled:opacity-50 text-white rounded text-xs"
+                      title="Open Zerodha Kite login. After login, the token is auto-linked to this account."
+                    >
+                      {loginLoadingId === a.id ? 'Opening…' : exchangingId === a.id ? 'Linking…' : 'Login / Token'}
+                    </button>
+                    <button
+                      onClick={() => validateAccount(a.id)}
+                      disabled={validatingId === a.id}
+                      className="px-3 py-1 bg-indigo-700 hover:bg-indigo-600 disabled:opacity-50 text-white rounded text-xs"
+                      title="Read-only Zerodha profile/token check. Does not enable LIVE."
+                    >
+                      {validatingId === a.id ? 'Validating…' : 'Validate'}
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={() => startEdit(a)}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 text-white rounded text-xs"
+                >
+                  Edit
+                </button>
+                <button
+                  onClick={() => deleteAccount(a.id)}
+                  className="px-3 py-1 bg-red-700 hover:bg-red-600 text-white rounded text-xs"
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Account form */}
+        {form && (
+          <div className="p-4 bg-[#111827] border border-gray-700 rounded-md space-y-4">
+            <div className="text-white font-medium">{form.id ? 'Edit Account' : 'New Account'}</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">Broker</label>
+                <select
+                  className={selectCls}
+                  value={form.broker}
+                  onChange={(e) => setForm({ ...form, broker: e.target.value as Broker })}
+                >
+                  {formBrokerOptions().map((b) => (
+                    <option key={b} value={b}>{b}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">Account Name</label>
+                <input
+                  className={inputCls}
+                  value={form.accountName}
+                  onChange={(e) => setForm({ ...form, accountName: e.target.value })}
+                  placeholder="e.g. Primary Zerodha"
+                />
+              </div>
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">Client / Account ID</label>
+                <input
+                  className={inputCls}
+                  value={form.clientId}
+                  onChange={(e) => setForm({ ...form, clientId: e.target.value })}
+                  placeholder="e.g. AB1234"
+                />
+              </div>
+              {form.broker !== 'ZERODHA' ? (
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
+                  <select
+                    className={selectCls}
+                    value={form.tokenStatus}
+                    onChange={(e) => setForm({ ...form, tokenStatus: e.target.value as TokenStatus })}
+                  >
+                    {(['UNKNOWN', 'MISSING', 'VALID', 'EXPIRED', 'INVALID'] as TokenStatus[]).map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
+                  <div className="flex items-center gap-2 mt-1">
+                    <span className={`text-sm font-medium ${tokenBadge(form.tokenStatus)}`}>{form.tokenStatus}</span>
+                    <span className="text-xs text-gray-500">— set automatically via Login / Token button</span>
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">API Key {form.id && <span className="text-gray-600">(blank = keep)</span>}</label>
+                <input
+                  type="password"
+                  className={inputCls}
+                  value={form.apiKey}
+                  onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+                  placeholder="••••••••"
+                  autoComplete="new-password"
+                />
+              </div>
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">API Secret {form.id && <span className="text-gray-600">(blank = keep)</span>}</label>
+                <input
+                  type="password"
+                  className={inputCls}
+                  value={form.apiSecret}
+                  onChange={(e) => setForm({ ...form, apiSecret: e.target.value })}
+                  placeholder="••••••••"
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm text-gray-400 mb-2">Roles</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {ROLE_LABELS.map((r) => (
+                  <label key={r.key} className="flex items-center gap-2 text-sm text-gray-300">
+                    <input
+                      type="checkbox"
+                      checked={form.roles[r.key]}
+                      onChange={(e) => setFormRole(r.key, e.target.checked)}
+                      className="rounded border-gray-700 bg-gray-800"
+                    />
+                    {r.label}
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-gray-500 mt-1">
+                Data roles require FYERS/DHAN; Strategy execution requires ZERODHA. The broker list above
+                adjusts to your selected roles.
+              </p>
+            </div>
+
+            <label className="flex items-center gap-2 text-sm text-gray-300">
+              <input
+                type="checkbox"
+                checked={form.enabled}
+                onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                className="rounded border-gray-700 bg-gray-800"
+              />
+              Enabled
+            </label>
+
+            <div>
+              <label className="block text-sm text-gray-400 mb-1">Notes</label>
+              <textarea
+                className={inputCls}
+                rows={2}
+                value={form.notes}
+                onChange={(e) => setForm({ ...form, notes: e.target.value })}
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                onClick={saveAccount}
+                disabled={!form.accountName.trim()}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md text-sm"
+              >
+                💾 Save Account
+              </button>
+              <button
+                onClick={() => setForm(null)}
+                className="px-4 py-2 bg-gray-600 hover:bg-gray-700 text-white rounded-md text-sm"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
+
+export default BrokerRoutingSettings;
