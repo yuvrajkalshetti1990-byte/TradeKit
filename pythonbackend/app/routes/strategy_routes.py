@@ -244,6 +244,26 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {index_str}")
 
+    # ── Phase 1C: single execution-mode authority (audit P0-3) ──────────────
+    # LIVE can never be enabled from Strategy Settings. The Broker Registry /
+    # readiness flow is the single authority for LIVE enablement. Fail closed
+    # on ANY non-PAPER executionMode (case-insensitive) BEFORE parsing — the
+    # config is not constructed, not saved, and the runner is not touched.
+    requested_mode = request.config.get("executionMode")
+    if requested_mode is not None and str(requested_mode).strip().upper() != "PAPER":
+        logger.warning(
+            f"LIVE_MODE_BLOCKED_BY_BROKER_REGISTRY | index={index_str} | "
+            f"requested={str(requested_mode)!r} | config NOT saved, runner NOT touched"
+        )
+        return {
+            "status": "error",
+            "code": "LIVE_MODE_BLOCKED_BY_BROKER_REGISTRY",
+            "message": (
+                "LIVE mode cannot be enabled from Strategy Settings. "
+                "Use Broker Readiness/LIVE approval flow."
+            ),
+        }
+
     # Parse the incoming config — do NOT save yet.
     new_config = StrategyConfig.from_dict(request.config)
 
@@ -609,6 +629,106 @@ async def book_strategy_trade(trade_id: str, request: BookTradeRequest) -> dict[
         raise HTTPException(status_code=400, detail=result["message"])
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# PNL-B: per-row (trade-keyed) PAPER-only SL/TARGET risk controls endpoints.
+# Hard reject for unknown / non-SIGNAL / non-ACTIVE (CLOSED) trade_id.
+# Units = RUPEES (compared directly to trade.floating_pnl by the tick loop).
+# No broker calls. No LIVE enablement.
+# ---------------------------------------------------------------------------
+
+class RowRiskControlsRequest(BaseModel):
+    sl: float | None = None
+    target: float | None = None
+
+
+async def _load_trade_row(trade_id: str) -> dict | None:
+    """Fetch a single trades row by trade_id (or None)."""
+    from db.database import get_db_connection
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT trade_id, origin_type, status FROM trades WHERE trade_id = ?",
+            (trade_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def _require_active_signal_trade(trade_id: str) -> dict:
+    """Hard-reject guard: trade must exist, be origin_type SIGNAL and status ACTIVE.
+    Raises HTTPException otherwise. Returns the trade row dict."""
+    trade = await _load_trade_row(trade_id)
+    if trade is None:
+        raise HTTPException(status_code=404, detail=f"Trade not found: {trade_id}")
+    if trade.get("origin_type") != "SIGNAL":
+        raise HTTPException(
+            status_code=400,
+            detail="Row risk controls are only allowed on SIGNAL strategy trades.",
+        )
+    if trade.get("status") != "ACTIVE":
+        raise HTTPException(
+            status_code=400,
+            detail="Row risk controls are only allowed on ACTIVE trades.",
+        )
+    return trade
+
+
+def _validate_risk_value(value: float | None, *, field: str, positive_only: bool) -> float | None:
+    """Reject NaN/Infinity/non-numeric. For target, reject <= 0. None passes through."""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{field} must be a number.")
+    import math
+    if not math.isfinite(v):
+        raise HTTPException(status_code=400, detail=f"{field} must be finite.")
+    if positive_only and v <= 0:
+        raise HTTPException(status_code=400, detail=f"{field} must be greater than 0.")
+    return v
+
+
+@router.get("/trades/{trade_id}/risk-controls")
+async def get_trade_risk_controls(trade_id: str) -> dict[str, Any]:
+    """Return stored PAPER row SL/TARGET for an ACTIVE SIGNAL trade."""
+    from db.models import get_row_risk_controls
+    await _require_active_signal_trade(trade_id)
+    controls = await get_row_risk_controls(trade_id)
+    if controls is None:
+        return {"tradeId": trade_id, "sl": None, "target": None, "updatedAt": None}
+    return {
+        "tradeId": trade_id,
+        "sl": controls["sl"],
+        "target": controls["target"],
+        "updatedAt": controls["updated_at"],
+    }
+
+
+@router.put("/trades/{trade_id}/risk-controls")
+async def put_trade_risk_controls(trade_id: str, request: RowRiskControlsRequest) -> dict[str, Any]:
+    """Set/replace PAPER row SL/TARGET for an ACTIVE SIGNAL trade. Values in RUPEES."""
+    from db.models import upsert_row_risk_controls
+    await _require_active_signal_trade(trade_id)
+    sl = _validate_risk_value(request.sl, field="sl", positive_only=False)
+    target = _validate_risk_value(request.target, field="target", positive_only=True)
+    result = await upsert_row_risk_controls(trade_id, sl, target)
+    return {
+        "tradeId": trade_id,
+        "sl": result["sl"],
+        "target": result["target"],
+        "updatedAt": result["updated_at"],
+    }
+
+
+@router.delete("/trades/{trade_id}/risk-controls")
+async def delete_trade_risk_controls(trade_id: str) -> dict[str, Any]:
+    """Clear PAPER row SL/TARGET for an ACTIVE SIGNAL trade."""
+    from db.models import delete_row_risk_controls
+    await _require_active_signal_trade(trade_id)
+    await delete_row_risk_controls(trade_id)
+    return {"tradeId": trade_id, "sl": None, "target": None, "updatedAt": None}
 
 
 @router.get("/history")
