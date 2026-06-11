@@ -332,3 +332,25 @@ async def test_preflight_same_account_passes(tmp_path, monkeypatch):
         )
 
     assert r["accepted"] is True, r
+
+
+# ── Phase 5: per-provider latency in providerAttempts ────────────────────────
+
+
+def test_provider_attempts_carry_latency():
+    with (
+        patch("app.services.option_ltp.fetch_option_ltp",
+              return_value={"status": olp.STATUS_PROVIDER_ERROR,
+                            "freshnessReason": "X", "warnings": []}),
+        patch("app.services.option_ltp.fetch_option_ltp_zerodha",
+              return_value={"status": olp.STATUS_PROVIDER_ERROR,
+                            "freshnessReason": "Y", "warnings": []}),
+    ):
+        r = olp.run_ltp_preflight_orchestrated(
+            underlying="NIFTY", expiry_yy=2026, expiry_mm=6, expiry_dd=12,
+            strike=24000.0, option_type="CE")
+    attempted = [a for a in r["providerAttempts"]
+                 if a["status"] != olp.STATUS_NOT_IMPLEMENTED]
+    assert attempted, "expected real provider attempts"
+    for a in attempted:
+        assert isinstance(a["latencyMs"], float) and a["latencyMs"] >= 0.0

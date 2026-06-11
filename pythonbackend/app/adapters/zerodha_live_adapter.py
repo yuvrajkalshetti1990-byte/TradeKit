@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -847,6 +848,9 @@ async def submit_manual_test_limit_order(
     # Kite `tag`: alphanumeric, max 20 chars — hyphen-free variant of the
     # client_order_id. Deterministic, derived from live_order_id, no secrets.
     kite_tag = f"LIVE6B{live_order_id[:8]}"
+    # Phase 5: correlation id — same id family, threads preflight/submit/
+    # events/logs together for operational tracing.
+    correlation_id = f"L6B-{live_order_id[:12]}"
 
     # ── Build Zerodha form payload (no secrets) ─────────────────────────────
     zerodha_payload: dict[str, str] = {
@@ -878,6 +882,7 @@ async def submit_manual_test_limit_order(
         "quantity": quantity,
         "tag": kite_tag,
         "tokenSource": token_source,
+        "correlationId": correlation_id,
     }
 
     # ── DB: create live_order (CREATED) ────────────────────────────────────
@@ -891,6 +896,7 @@ async def submit_manual_test_limit_order(
             "broker_symbol": ref.tradingsymbol,
             "broker_instrument_token": ref.instrument_token,
             "client_order_id": client_order_id,
+            "correlation_id": correlation_id,
             "order_side": "BUY",
             "transaction_type": "BUY",
             "order_type": "LIMIT",
@@ -926,11 +932,16 @@ async def submit_manual_test_limit_order(
     poster = http_post if http_post is not None else _default_kite_post
     status_code: int = 0
     body: dict[str, Any] = {}
+    _t0 = time.monotonic()
     try:
         status_code, body = poster(_KITE_PLACE_ORDER_URL, headers, zerodha_payload)
+        broker_latency_ms = round((time.monotonic() - _t0) * 1000.0, 1)
     except Exception as exc:
-        logger.error("LIVE6B_BROKER_CALL_FAILED | type=%s | live_order_id=%s",
-                     type(exc).__name__, live_order_id)
+        broker_latency_ms = round((time.monotonic() - _t0) * 1000.0, 1)
+        logger.error("LIVE6B_BROKER_CALL_FAILED | type=%s | live_order_id=%s | "
+                     "corr=%s | latencyMs=%s",
+                     type(exc).__name__, live_order_id, correlation_id,
+                     broker_latency_ms)
         await _mark_order_unknown_6b(live_order_id, f"NETWORK_ERROR:{type(exc).__name__}",
                                      raw_request, None)
         return {
@@ -971,7 +982,9 @@ async def submit_manual_test_limit_order(
             },
             event_meta={"reason_code": "ORDER_SUBMITTED",
                         "message": (f"broker_order_id={broker_order_id} "
-                                    f"tag={kite_tag} tokenSource={token_source}")},
+                                    f"tag={kite_tag} tokenSource={token_source} "
+                                    f"corr={correlation_id} "
+                                    f"brokerLatencyMs={broker_latency_ms}")},
         )
         if not r2.get("accepted"):
             raise RuntimeError(f"SUBMITTED transition blocked: {r2}")
@@ -1008,8 +1021,9 @@ async def submit_manual_test_limit_order(
 
     logger.info(
         "LIVE6B_ORDER_PLACED | live_order_id=%s | broker_order_id=%s | "
-        "symbol=%s | price=%s | qty=%s | status=%s",
-        live_order_id, broker_order_id, ref.tradingsymbol, limit_price, quantity, final_status,
+        "symbol=%s | price=%s | qty=%s | status=%s | corr=%s | brokerLatencyMs=%s",
+        live_order_id, broker_order_id, ref.tradingsymbol, limit_price, quantity,
+        final_status, correlation_id, broker_latency_ms,
     )
     return {
         "accepted": True,
@@ -1021,6 +1035,8 @@ async def submit_manual_test_limit_order(
         "limitPrice": limit_price,
         "tag": kite_tag,
         "tokenSource": token_source,
+        "correlationId": correlation_id,
+        "brokerLatencyMs": broker_latency_ms,
         "sendOrder": True,
         "ltpProof": ltp_pf["ltpProof"],
         "cancelInstruction": (

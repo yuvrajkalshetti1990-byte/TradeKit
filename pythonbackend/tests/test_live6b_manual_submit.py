@@ -824,3 +824,38 @@ def test_cli_load_creds_registry_default(monkeypatch):
     )
     with pytest.raises(SystemExit):
         cli._load_creds(use_env_creds=False)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 16. Phase 5 — correlation ID + broker latency observability
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_submit_carries_correlation_id_and_latency(db):
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs())
+
+    assert r["accepted"] is True
+    corr = r["correlationId"]
+    # Same id family as the order — deterministic, no secrets.
+    assert corr == f"L6B-{r['live_order_id'][:12]}"
+    assert isinstance(r["brokerLatencyMs"], float) and r["brokerLatencyMs"] >= 0.0
+
+    # Persisted on the live_orders row…
+    async with db.get_db_connection() as conn:
+        cur = await conn.execute(
+            "SELECT correlation_id, raw_request_json FROM live_orders WHERE id = ?",
+            (r["live_order_id"],))
+        row = await cur.fetchone()
+    assert row[0] == corr
+    assert json.loads(row[1])["correlationId"] == corr
+
+    # …and on the SUBMITTED audit event.
+    async with db.get_db_connection() as conn:
+        cur = await conn.execute(
+            "SELECT message FROM live_order_events WHERE live_order_id = ? "
+            "AND event_type = 'ORDER_SUBMITTED'", (r["live_order_id"],))
+        ev = await cur.fetchone()
+    assert ev is not None and corr in ev[0] and "brokerLatencyMs=" in ev[0]
+    # no secrets in the event message
+    assert "testtoken" not in ev[0] and "testkey" not in ev[0]

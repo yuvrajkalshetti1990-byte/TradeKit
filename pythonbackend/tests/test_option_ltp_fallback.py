@@ -198,7 +198,7 @@ class TestOrchestrator:
             r = olp.run_ltp_preflight_orchestrated(**_KW)
         assert len(r["providerAttempts"]) == 3
         for a in r["providerAttempts"]:
-            assert set(a.keys()) == {"provider", "status", "providerSymbol", "reason", "warnings"}
+            assert set(a.keys()) >= {"provider", "status", "providerSymbol", "reason", "warnings"}  # latencyMs added Phase 5 (additive)
 
     def test_symbols_not_mixed(self):
         """8. Each provider attempt carries only its own symbol; providers never share symbols."""

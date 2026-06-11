@@ -19,6 +19,7 @@ Hard constraints:
 from __future__ import annotations
 
 import math
+import time
 from datetime import date as _date_cls
 from datetime import datetime
 from typing import Any
@@ -843,7 +844,8 @@ def _is_go(result: dict[str, Any]) -> bool:
     )
 
 
-def _attempt_entry(provider: str, result: dict[str, Any]) -> dict[str, Any]:
+def _attempt_entry(provider: str, result: dict[str, Any],
+                   latency_ms: float | None = None) -> dict[str, Any]:
     """Condense a provider result into a providerAttempts[] entry. Each entry
     carries ONLY that provider's own symbol — never another provider's symbol."""
     return {
@@ -851,6 +853,7 @@ def _attempt_entry(provider: str, result: dict[str, Any]) -> dict[str, Any]:
         "status": result.get("status"),
         "providerSymbol": result.get("providerSymbol"),
         "reason": result.get("freshnessReason"),
+        "latencyMs": latency_ms,  # Phase 5: broker round-trip latency
         "warnings": list(result.get("warnings") or []),
     }
 
@@ -902,6 +905,7 @@ def run_ltp_preflight_orchestrated(
             })
             continue
 
+        _t0 = time.monotonic()
         try:
             if provider == PROVIDER_FYERS:
                 result = fn(
@@ -929,7 +933,9 @@ def run_ltp_preflight_orchestrated(
 
         if primary_full is None:
             primary_full = result
-        attempts.append(_attempt_entry(provider, result))
+        attempts.append(_attempt_entry(
+            provider, result,
+            latency_ms=round((time.monotonic() - _t0) * 1000.0, 1)))
         warnings.extend(w for w in (result.get("warnings") or []) if w)
 
         if _is_go(result):
