@@ -50,8 +50,11 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
 
   const handleSave = async () => {
     try {
-      // 1. Save to backend
-      const response = await fetch('http://127.0.0.1:8000/auth/credentials', {
+      // 1. Save to backend — relative URL: Next rewrite proxies it locally,
+      // nginx proxies it on the server. A hardcoded 127.0.0.1:8000 resolves
+      // to the VISITOR's machine from the browser and is mixed-content-
+      // blocked on the HTTPS site ("TypeError: Failed to fetch").
+      const response = await fetch('/auth/credentials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings)
