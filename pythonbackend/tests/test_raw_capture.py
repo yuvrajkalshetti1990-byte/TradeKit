@@ -99,6 +99,55 @@ class TestActiveCapture:
         recs = _read_jsonl(d / "quotes.jsonl")
         assert [r["response"]["run"] for r in recs] == [1, 2]
 
+    def test_seq_resumes_across_same_date_restarts(self, tmp_path):
+        """PR #2 review finding: a restart must NOT reset seq to 0 — replay
+        ordering would be ambiguous. Seqs must stay unique and monotonic
+        across instances appending to the same session date."""
+        c1 = RawCapture(base_dir=tmp_path)
+        c1.record("quotes", None, {"run": 1})
+        c1.record("history", None, {"run": 1})
+        c1.close()
+        c2 = RawCapture(base_dir=tmp_path)  # simulated same-day restart
+        c2.record("quotes", None, {"run": 2})
+        c2.record("ws", None, {"run": 2})
+        c2.close()
+        d = next(p for p in tmp_path.iterdir() if p.is_dir())
+        all_seqs = []
+        for f in d.glob("*.jsonl"):
+            all_seqs.extend(r["seq"] for r in _read_jsonl(f))
+        assert len(all_seqs) == len(set(all_seqs)), f"duplicate seqs: {sorted(all_seqs)}"
+        assert sorted(all_seqs) == [1, 2, 3, 4]
+
+    def test_seq_resume_third_instance_and_status(self, tmp_path):
+        c1 = RawCapture(base_dir=tmp_path)
+        c1.record("quotes", None, {})
+        c1.close()
+        c2 = RawCapture(base_dir=tmp_path)
+        c2.record("quotes", None, {})
+        c2.close()
+        c3 = RawCapture(base_dir=tmp_path)
+        assert c3.status()["seq"] == 2  # resumed, not reset
+        c3.record("quotes", None, {})
+        c3.close()
+        d = next(p for p in tmp_path.iterdir() if p.is_dir())
+        seqs = [r["seq"] for r in _read_jsonl(d / "quotes.jsonl")]
+        assert seqs == [1, 2, 3]
+
+    def test_seq_resume_failure_disables_capture(self, tmp_path):
+        """If the resume scan cannot establish the max seq, capture must
+        disable itself (fail safe) rather than risk duplicate ordering."""
+        from datetime import datetime
+        from app.services.raw_capture import _IST
+        d = tmp_path / datetime.now(_IST).date().isoformat()
+        d.mkdir()
+        (d / "quotes.jsonl").write_text("not-json\n", encoding="utf-8")
+        c = RawCapture(base_dir=tmp_path)
+        try:
+            assert c.status()["enabled"] is False
+            assert "seq_resume" in (c.status()["disableReason"] or "")
+        finally:
+            c.close()
+
     def test_unknown_stream_routed_to_meta(self, tmp_path):
         c = RawCapture(base_dir=tmp_path)
         c.record("bogus", None, {"x": 1})

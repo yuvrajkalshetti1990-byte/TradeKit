@@ -7,6 +7,10 @@ type Broker = 'FYERS' | 'DHAN' | 'ZERODHA';
 type Mode = 'PAPER' | 'LIVE';
 type TokenStatus = 'UNKNOWN' | 'MISSING' | 'VALID' | 'EXPIRED' | 'INVALID';
 
+// Lint-safe error message extraction (PR #2 review: no-explicit-any in catches)
+const errMsg = (e: unknown, fallback: string): string =>
+  e instanceof Error && e.message ? e.message : fallback;
+
 interface Roles {
   marketData: boolean;
   historicalData: boolean;
@@ -214,8 +218,8 @@ const BrokerRoutingSettings = () => {
         const rdJson = await rdRes.json();
         setReadiness(rdJson.data || null);
       }
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load broker settings');
+    } catch (e) {
+      setError(errMsg(e, 'Failed to load broker settings'));
     } finally {
       setLoading(false);
     }
@@ -276,8 +280,8 @@ const BrokerRoutingSettings = () => {
       if (!loginUrl) throw new Error('Backend returned no loginUrl');
       window.open(loginUrl, '_blank', 'noopener,noreferrer');
       setAccountMsg('Zerodha login opened in a new tab. Complete login and return here — the token will be auto-linked.');
-    } catch (e: any) {
-      setAccountMsg(`❌ ${e?.message || 'Failed to get Zerodha login URL'}`);
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Failed to get Zerodha login URL')}`);
     } finally {
       setLoginLoadingId(null);
     }
@@ -301,8 +305,8 @@ const BrokerRoutingSettings = () => {
           : `⚠️ Token exchanged but status: ${d?.tokenStatus || 'UNKNOWN'}`
       );
       await loadAll();
-    } catch (e: any) {
-      setAccountMsg(`❌ Token exchange failed: ${e?.message || 'Unknown error'}`);
+    } catch (e) {
+      setAccountMsg(`❌ Token exchange failed: ${errMsg(e, 'Unknown error')}`);
     } finally {
       setExchangingId(null);
     }
@@ -326,8 +330,8 @@ const BrokerRoutingSettings = () => {
       setRouting(json.data);
       setRoutingMsg('✅ Routing saved');
       refreshReadiness();
-    } catch (e: any) {
-      setRoutingMsg(`❌ ${e?.message || 'Save failed'}`);
+    } catch (e) {
+      setRoutingMsg(`❌ ${errMsg(e, 'Save failed')}`);
     } finally {
       setSavingRouting(false);
     }
@@ -361,7 +365,7 @@ const BrokerRoutingSettings = () => {
   const saveAccount = async () => {
     if (!form) return;
     setAccountMsg(null);
-    const payload: any = {
+    const payload: Partial<Account> & { apiKey?: string; apiSecret?: string } = {
       broker: form.broker,
       accountName: form.accountName,
       clientId: form.clientId,
@@ -387,8 +391,8 @@ const BrokerRoutingSettings = () => {
       if (!res.ok) throw new Error(json.detail || 'Save failed');
       setForm(null);
       await loadAll();
-    } catch (e: any) {
-      setAccountMsg(`❌ ${e?.message || 'Save failed'}`);
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Save failed')}`);
     }
   };
 
@@ -406,8 +410,8 @@ const BrokerRoutingSettings = () => {
           : `⚠️ Zerodha token ${v?.status || 'UNKNOWN'}${v?.reason ? ` — ${v.reason}` : ''}`
       );
       await loadAll();          // refresh account list + readiness
-    } catch (e: any) {
-      setAccountMsg(`❌ ${e?.message || 'Validation failed'}`);
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Validation failed')}`);
     } finally {
       setValidatingId(null);
     }
@@ -422,8 +426,8 @@ const BrokerRoutingSettings = () => {
         throw new Error(json.detail || 'Delete failed');
       }
       await loadAll();
-    } catch (e: any) {
-      setAccountMsg(`❌ ${e?.message || 'Delete failed'}`);
+    } catch (e) {
+      setAccountMsg(`❌ ${errMsg(e, 'Delete failed')}`);
     }
   };
 

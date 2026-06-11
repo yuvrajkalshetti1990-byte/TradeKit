@@ -52,7 +52,6 @@ class RawCapture:
         self._base_dir = Path(base_dir)
         self._retention = retention_sessions
         self._q: queue.Queue = queue.Queue(maxsize=_QUEUE_MAX)
-        self._seq = 0
         self._lock = threading.Lock()
         self._disabled = False
         self._disable_reason: Optional[str] = None
@@ -60,6 +59,11 @@ class RawCapture:
         self._written = 0
         self._files: dict[tuple[str, str], Any] = {}
         self._base_dir.mkdir(parents=True, exist_ok=True)
+        # `seq` contract: globally unique + monotonic per session DATE, across
+        # restarts (files are append-only). Resume from the max seq already on
+        # disk for today; if the resume scan fails we DISABLE capture rather
+        # than risk ambiguous replay ordering (PR #2 review finding).
+        self._seq = self._resume_seq()
         self._cleanup_retention()
         self._thread = threading.Thread(
             target=self._writer_loop, daemon=True, name="raw-capture-writer"
@@ -130,6 +134,42 @@ class RawCapture:
             self._disabled = True
             self._disable_reason = reason
             logger.error(f"RAW_CAPTURE_DISABLED | reason={reason}")
+
+    def _resume_seq(self) -> int:
+        """Max seq already written for TODAY's session date, or 0.
+
+        Each per-stream JSONL is append-only and the counter is global, so
+        within one file seqs are strictly increasing — the file's max is its
+        LAST line. We read only the tail of each file (no full scan).
+        On any parse/IO error: capture is disabled (duplicate seqs would make
+        Phase 2B replay ordering ambiguous — fail safe, not fail open).
+        """
+        try:
+            today_dir = self._base_dir / datetime.now(_IST).date().isoformat()
+            if not today_dir.is_dir():
+                return 0
+            max_seq = 0
+            for fp in today_dir.glob("*.jsonl"):
+                last = self._read_last_line(fp)
+                if not last:
+                    continue
+                max_seq = max(max_seq, int(json.loads(last)["seq"]))
+            return max_seq
+        except Exception as e:
+            self._disable(f"seq_resume:{e!r}")
+            return 0
+
+    @staticmethod
+    def _read_last_line(fp: Path, tail_bytes: int = 65536) -> Optional[str]:
+        """Last complete line of an append-only file, reading only the tail."""
+        size = fp.stat().st_size
+        if size == 0:
+            return None
+        with open(fp, "rb") as f:
+            f.seek(max(0, size - tail_bytes))
+            chunk = f.read().decode("utf-8", errors="strict")
+        lines = [ln for ln in chunk.splitlines() if ln.strip()]
+        return lines[-1] if lines else None
 
     def _get_file(self, date_str: str, stream: str):
         key = (date_str, stream)
