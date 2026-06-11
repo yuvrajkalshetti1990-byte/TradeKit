@@ -101,8 +101,8 @@ const StartupOrchestrator = ({
           }
         } catch (_) {}
       }, 2000);
-    } catch (e: any) {
-      setAuthMsg({ type: 'error', text: e.message || 'Network error.' });
+    } catch (e) {
+      setAuthMsg({ type: 'error', text: e instanceof Error && e.message ? e.message : 'Network error.' });
     }
   };
 
@@ -127,8 +127,8 @@ const StartupOrchestrator = ({
       } else {
         setAuthMsg({ type: 'error', text: data.message || 'Token rejected — may be expired or wrong format.' });
       }
-    } catch (e: any) {
-      setAuthMsg({ type: 'error', text: e.message || 'Could not reach backend.' });
+    } catch (e) {
+      setAuthMsg({ type: 'error', text: e instanceof Error && e.message ? e.message : 'Could not reach backend.' });
     } finally {
       setManualSaving(false);
     }
@@ -180,8 +180,8 @@ const StartupOrchestrator = ({
       } else {
         setStatus({ state: 'ERROR', message: 'Startup Failed', details: result.message });
       }
-    } catch (err: any) {
-      setStatus({ state: 'ERROR', message: 'Connection Error', details: err.message || 'Check backend is running' });
+    } catch (err) {
+      setStatus({ state: 'ERROR', message: 'Connection Error', details: err instanceof Error && err.message ? err.message : 'Check backend is running' });
     } finally {
       setIsProcessing(false);
     }
@@ -271,16 +271,9 @@ const StartupOrchestrator = ({
               Stop Engine
             </button>
           ) : isAuth ? (
-            <button onClick={openFyersLogin} disabled={waitingForCallback}
-              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${
-                waitingForCallback
-                  ? 'bg-orange-800/50 text-orange-400 cursor-not-allowed'
-                  : 'bg-orange-600 hover:bg-orange-500 text-white'
-              }`}>
-              {waitingForCallback
-                ? <><Loader2 size={15} className="animate-spin" /> Waiting…</>
-                : <><ExternalLink size={15} /> Login with Fyers</>}
-            </button>
+            // Expired-session card below carries the single "Login with Fyers"
+            // CTA — render no duplicate button in the header row.
+            null
           ) : (
             <button
               onClick={startEngine}
