@@ -743,28 +743,15 @@ const BrokerRoutingSettings = () => {
                   placeholder="e.g. AB1234"
                 />
               </div>
-              {form.broker !== 'ZERODHA' ? (
-                <div>
-                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
-                  <select
-                    className={selectCls}
-                    value={form.tokenStatus}
-                    onChange={(e) => setForm({ ...form, tokenStatus: e.target.value as TokenStatus })}
-                  >
-                    {(['UNKNOWN', 'MISSING', 'VALID', 'EXPIRED', 'INVALID'] as TokenStatus[]).map((s) => (
-                      <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
+              {/* Token Status is system-owned for ALL brokers — set by
+                  validation / login / token flows, never hand-picked. */}
+              <div>
+                <label className="block text-sm text-gray-400 mb-1">Token Status</label>
+                <div className="flex items-center gap-2 mt-1">
+                  <span className={`text-sm font-medium ${tokenBadge(form.tokenStatus)}`}>{form.tokenStatus}</span>
+                  <span className="text-xs text-gray-500">— updated automatically via Validate / Login / Token flows</span>
                 </div>
-              ) : (
-                <div>
-                  <label className="block text-sm text-gray-400 mb-1">Token Status</label>
-                  <div className="flex items-center gap-2 mt-1">
-                    <span className={`text-sm font-medium ${tokenBadge(form.tokenStatus)}`}>{form.tokenStatus}</span>
-                    <span className="text-xs text-gray-500">— set automatically via Login / Token button</span>
-                  </div>
-                </div>
-              )}
+              </div>
               <div>
                 <label className="block text-sm text-gray-400 mb-1">API Key {form.id && <span className="text-gray-600">(blank = keep)</span>}</label>
                 <input
