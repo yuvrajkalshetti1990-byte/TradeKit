@@ -10,11 +10,14 @@ and StrategyRunner isolation.
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
+from unittest.mock import patch
 
 from app.adapters import zerodha_live_adapter as zla
 
@@ -79,7 +82,22 @@ def _submit_kwargs(**overrides) -> dict[str, Any]:
     return base
 
 
-@pytest.fixture()
+_LTP_GO = {
+    "go": True,
+    "reason": "LTP_PROVEN",
+    "ltpProof": {
+        "status": "READY",
+        "fresh": True,
+        "ltp": 100.0,
+        "proposedFarSafeLimit": 99.5,
+        "tickAligned": True,
+        "sessionState": "NORMAL_OPEN",
+        "fillRiskAssessment": "FILL_UNLIKELY_FAR_SAFE",
+    },
+}
+
+
+@pytest_asyncio.fixture()
 async def db(tmp_path, monkeypatch):
     """Throwaway DB + env gate enabled + mocked Kite profile."""
     import db.database as dbase
@@ -99,6 +117,16 @@ async def db(tmp_path, monkeypatch):
     # Patch resolver_readiness to return READY.
     import app.adapters.zerodha_resolver as zr
     monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
+
+    # Phase 1E: registry-designated strategyExecution account matches the
+    # test creds (api_key="testkey", profile user_id="U1") so the token-source
+    # gate passes in all pre-existing scenarios.
+    import app.services.broker_registry as breg
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account",
+        lambda: {"accountId": "acct1", "clientId": "U1", "apiKey": "testkey",
+                 "accessToken": "testtoken", "tokenStatus": "VALID"},
+    )
 
     return dbase
 
@@ -277,7 +305,8 @@ async def test_mocked_submit_happy_path(db):
         calls.append({"url": url, "form": form_data})
         return _MOCK_PLACE_SUCCESS
 
-    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
 
     # One broker call only.
     assert len(calls) == 1, "exactly one broker call"
@@ -342,7 +371,8 @@ async def test_ambiguous_submit_sets_unknown(db):
         calls.append(True)
         return _MOCK_PLACE_AMBIGUOUS
 
-    r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
 
     assert len(calls) == 1, "exactly one broker call even on failure"
     assert r["accepted"] is False
@@ -385,11 +415,12 @@ async def test_db_write_failure_after_broker_success(db, monkeypatch, tmp_path):
                         lambda *a, **kw: None)  # suppress file write in test
 
     broker_calls = []
-    r = await zla.submit_manual_test_limit_order(
-        **_submit_kwargs(
-            http_post=lambda u, h, d: broker_calls.append(True) or _MOCK_PLACE_SUCCESS
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(
+            **_submit_kwargs(
+                http_post=lambda u, h, d: broker_calls.append(True) or _MOCK_PLACE_SUCCESS
+            )
         )
-    )
 
     # One broker call only — no second call on DB failure.
     assert len(broker_calls) == 1
@@ -406,9 +437,10 @@ async def test_db_write_failure_after_broker_success(db, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_mocked_cancel_happy_path(db):
     # First submit to create an ACKNOWLEDGED order.
-    sub_result = await zla.submit_manual_test_limit_order(
-        **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
-    )
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        sub_result = await zla.submit_manual_test_limit_order(
+            **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
+        )
     assert sub_result["accepted"] is True
     live_id = sub_result["live_order_id"]
 
@@ -453,9 +485,10 @@ async def test_mocked_cancel_happy_path(db):
 
 @pytest.mark.asyncio
 async def test_ambiguous_cancel(db):
-    sub = await zla.submit_manual_test_limit_order(
-        **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
-    )
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        sub = await zla.submit_manual_test_limit_order(
+            **_submit_kwargs(http_post=_mock_post(_MOCK_PLACE_SUCCESS))
+        )
     assert sub["accepted"] is True
     live_id = sub["live_order_id"]
 
@@ -550,12 +583,34 @@ async def test_cancel_wrong_source_rejected(db):
 # ════════════════════════════════════════════════════════════════════════════
 
 def test_strategy_runner_not_imported():
-    """zerodha_live_adapter must not import strategy_runner anywhere."""
+    """zerodha_live_adapter must not (transitively) import strategy_runner.
+
+    Phase 1D (P0-5): the transitive check runs in a SUBPROCESS with a clean
+    interpreter, so it is immune to sys.modules contamination from other
+    tests in the same pytest session (which legitimately import the runner).
+    """
+    import os
+    import subprocess
     import sys
-    # Check that strategy_runner module is not transitively imported.
-    assert "app.strategy.strategy_runner" not in sys.modules
-    assert "strategy_runner" not in sys.modules
-    # Check no import statement for it in the adapter source.
+
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys; import app.adapters.zerodha_live_adapter; "
+        "mods=[m for m in sys.modules if 'strategy_runner' in m]; "
+        "assert mods == [], f'strategy_runner transitively imported: {mods}'; "
+        "print('RUNNER_IMPORT_CLEAN')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=backend_dir,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"subprocess failed:\n{proc.stderr}"
+    assert "RUNNER_IMPORT_CLEAN" in proc.stdout
+
+    # Source-level check (fast, precise): no import statement for it.
     import inspect
     src = inspect.getsource(zla)
     import_lines = [ln for ln in src.splitlines()
@@ -603,3 +658,169 @@ def test_live6b_single_delete_call_in_cancel():
     import inspect
     src = inspect.getsource(zla.cancel_manual_test_order)
     assert src.count("deleter(") == 1, "cancel must call deleter() exactly once"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 15. Phase 1E — Kite tag + token-source consistency (P1-1 / P1-2)
+# ════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_submit_payload_includes_kite_tag(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append({"form": dict(form_data)})
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert r["accepted"] is True
+    form = calls[0]["form"]
+    tag = form.get("tag")
+    assert tag, "real submit payload must carry a Kite tag"
+    # Deterministic: LIVE6B + first 8 hex of live_order_id; result echoes it.
+    assert tag == f"LIVE6B{r['live_order_id'][:8]}"
+    assert tag == r["tag"]
+    # Kite constraints: alphanumeric, max 20 chars; no secrets.
+    assert tag.isalnum() and len(tag) <= 20
+    assert "testkey" not in tag and "testtoken" not in tag
+
+
+@pytest.mark.asyncio
+async def test_submit_payload_carries_no_secrets(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append({"form": dict(form_data)})
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert r["accepted"] is True
+    for k, v in calls[0]["form"].items():
+        assert "testtoken" not in str(v), f"secret leaked in form field {k}"
+        assert "testkey" not in str(v), f"api_key leaked in form field {k}"
+
+
+@pytest.mark.asyncio
+async def test_tag_and_token_source_persisted_in_raw_request(db):
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(
+            **_submit_kwargs(token_source="BROKER_REGISTRY")
+        )
+
+    assert r["accepted"] is True
+    assert r["tokenSource"] == "BROKER_REGISTRY"
+    async with db.get_db_connection() as conn:
+        conn.row_factory = None
+        cur = await conn.execute(
+            "SELECT raw_request_json FROM live_orders WHERE id = ?",
+            (r["live_order_id"],),
+        )
+        row = await cur.fetchone()
+    raw = json.loads(row[0])
+    assert raw["tag"] == r["tag"]
+    assert raw["tokenSource"] == "BROKER_REGISTRY"
+    # No secrets in the persisted raw request either.
+    blob = json.dumps(raw)
+    assert "testtoken" not in blob and "testkey" not in blob
+
+
+@pytest.mark.asyncio
+async def test_token_source_mismatch_api_key_blocks_before_broker_call(db, monkeypatch):
+    import app.services.broker_registry as breg
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account",
+        lambda: {"accountId": "acct1", "clientId": "U1", "apiKey": "DIFFERENT_KEY",
+                 "accessToken": "x", "tokenStatus": "VALID"},
+    )
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append(1)
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH
+    assert calls == [], "mismatch must block BEFORE any broker call"
+
+
+@pytest.mark.asyncio
+async def test_token_source_mismatch_user_id_blocks_before_broker_call(db, monkeypatch):
+    import app.services.broker_registry as breg
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account",
+        lambda: {"accountId": "acct1", "clientId": "OTHER_USER", "apiKey": "testkey",
+                 "accessToken": "x", "tokenStatus": "VALID"},
+    )
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append(1)
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_registry_execution_account_blocks(db, monkeypatch):
+    import app.services.broker_registry as breg
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account", lambda: None
+    )
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append(1)
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_NO_REGISTRY_EXECUTION_ACCOUNT
+    assert calls == []
+
+
+def test_cli_load_creds_registry_default(monkeypatch):
+    import importlib.util
+    import os as _os
+    spec = importlib.util.spec_from_file_location(
+        "live6b_cli",
+        _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
+                      "scripts", "live6b_manual_submit.py"),
+    )
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    import app.services.broker_registry as breg
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account",
+        lambda: {"accountId": "a", "clientId": "U1", "apiKey": "rk",
+                 "accessToken": "rt", "tokenStatus": "VALID"},
+    )
+    api_key, token, src = cli._load_creds(use_env_creds=False)
+    assert (api_key, token, src) == ("rk", "rt", "BROKER_REGISTRY")
+
+    # Explicit env override path
+    monkeypatch.setenv("ZERODHA_API_KEY", "ek")
+    monkeypatch.setenv("ZERODHA_ACCESS_TOKEN", "et")
+    api_key, token, src = cli._load_creds(use_env_creds=True)
+    assert (api_key, token, src) == ("ek", "et", "ENV_OVERRIDE")
+
+    # Registry missing -> fail closed (SystemExit via _die)
+    monkeypatch.setattr(
+        breg, "get_strategy_execution_zerodha_account", lambda: None
+    )
+    with pytest.raises(SystemExit):
+        cli._load_creds(use_env_creds=False)

@@ -335,6 +335,42 @@ def get_zerodha_instrument_refresh_creds() -> tuple[str, str] | None:
         return None
 
 
+def get_strategy_execution_zerodha_account() -> dict[str, Any] | None:
+    """Read-only (Phase 1E / P1-1): the registry-designated LIVE-6B account.
+
+    Returns the single enabled ZERODHA account with roles.strategyExecution=True
+    as {"accountId", "clientId", "apiKey", "accessToken", "tokenStatus"}.
+
+    Fail-closed semantics:
+      - zero matching accounts  -> None
+      - multiple matching accounts -> None (ambiguous designation is unsafe)
+
+    Never raises. Never logs credentials. Caller must not log the returned
+    apiKey/accessToken values.
+    """
+    try:
+        data = _load()
+        matches = [
+            acct
+            for acct in data.get("accounts", [])
+            if acct.get("enabled")
+            and (acct.get("broker") or "").upper() == "ZERODHA"
+            and (acct.get("roles") or {}).get("strategyExecution")
+        ]
+        if len(matches) != 1:
+            return None
+        acct = matches[0]
+        return {
+            "accountId": acct.get("id"),
+            "clientId": (acct.get("clientId") or "").strip(),
+            "apiKey": (acct.get("apiKey") or "").strip(),
+            "accessToken": (acct.get("accessToken") or acct.get("tokenRef") or "").strip(),
+            "tokenStatus": acct.get("tokenStatus", "UNKNOWN"),
+        }
+    except Exception:  # defensive — never break the caller
+        return None
+
+
 # ── BA-ZERODHA-AUTH: login URL + token exchange ─────────────────────────────
 _KITE_LOGIN_URL_TPL = "https://kite.zerodha.com/connect/login?v=3&api_key={api_key}"
 _KITE_SESSION_URL = "https://api.kite.trade/session/token"

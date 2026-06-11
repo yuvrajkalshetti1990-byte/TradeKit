@@ -401,6 +401,24 @@ MANUAL_SUBMIT_RECONCILIATION_BLOCKED = "MANUAL_SUBMIT_RECONCILIATION_BLOCKED"
 MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS = "MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS"
 MANUAL_SUBMIT_DB_CRITICAL = "MANUAL_SUBMIT_DB_CRITICAL"
 MANUAL_SUBMIT_BROKER_AMBIGUOUS = "MANUAL_SUBMIT_BROKER_AMBIGUOUS"
+# Phase 1E (P1-1): token-source consistency — submit creds MUST belong to the
+# registry-designated strategyExecution ZERODHA account (same account the LTP
+# preflight quote fallback uses). Both fail BEFORE any broker call.
+MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH = "MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH"
+MANUAL_SUBMIT_NO_REGISTRY_EXECUTION_ACCOUNT = "MANUAL_SUBMIT_NO_REGISTRY_EXECUTION_ACCOUNT"
+# Phase 2: if the LTP was proven via the ZERODHA fallback, the proving account
+# must be the SAME account the submit uses (compared by api-key last-4).
+MANUAL_SUBMIT_PREFLIGHT_ACCOUNT_MISMATCH = "MANUAL_SUBMIT_PREFLIGHT_ACCOUNT_MISMATCH"
+
+# ── LTP preflight rejection codes ────────────────────────────────────────────
+MANUAL_SUBMIT_LTP_NOT_PROVEN = "LTP_NOT_PROVEN"
+MANUAL_SUBMIT_LTP_MARKET_CLOSED = "LTP_MARKET_CLOSED"
+MANUAL_SUBMIT_LTP_PROVIDER_ERROR = "LTP_PROVIDER_ERROR"
+MANUAL_SUBMIT_LTP_STALE = "LTP_STALE"
+MANUAL_SUBMIT_LTP_SYMBOL_NOT_FOUND = "LTP_SYMBOL_NOT_FOUND"
+MANUAL_SUBMIT_LTP_TOKEN_MISSING = "LTP_TOKEN_MISSING"
+MANUAL_SUBMIT_LTP_NOT_FRESH = "LTP_NOT_FRESH"
+MANUAL_SUBMIT_LTP_TICK_NOT_ALIGNED = "LTP_TICK_NOT_ALIGNED"
 
 # ── Cancel rejection codes ────────────────────────────────────────────────────
 MANUAL_CANCEL_DISABLED = "MANUAL_CANCEL_DISABLED"
@@ -443,6 +461,90 @@ def _now_iso_6b() -> str:
 
 def _gate_fail(reason: str, detail: str | None = None) -> dict[str, Any]:
     return {"accepted": False, "reason": reason, "detail": detail, "sendOrder": False}
+
+
+async def run_ltp_preflight(
+    *,
+    underlying: str,
+    expiry: "date",
+    strike: float,
+    option_type: str,
+) -> dict[str, Any]:
+    """Read-only multi-provider option LTP preflight for LIVE-6B.
+
+    Calls run_ltp_preflight_orchestrated() (FYERS → ZERODHA → DHAN) for the exact
+    candidate instrument. Returns
+    {"go": bool, "reason": str, "ltpProof": dict, "selectedProvider": str|None,
+     "providerAttempts": list}. Never places, cancels, or modifies any order.
+    Never writes to DB. Fails closed if no provider proves a fresh LTP. Safe to
+    call standalone.
+
+    Backwards-compatible: the original {go, reason, ltpProof} keys are preserved;
+    selectedProvider/providerAttempts are additive.
+    """
+    from app.services.option_ltp import (
+        run_ltp_preflight_orchestrated,
+        STATUS_READY,
+        STATUS_MARKET_CLOSED,
+        STATUS_PROVIDER_ERROR,
+        STATUS_STALE,
+        STATUS_SYMBOL_NOT_FOUND,
+        STATUS_TOKEN_MISSING,
+    )
+
+    orch = run_ltp_preflight_orchestrated(
+        underlying=underlying,
+        expiry_yy=expiry.year,
+        expiry_mm=expiry.month,
+        expiry_dd=expiry.day,
+        strike=strike,
+        option_type=option_type,
+        validate_master=True,
+        use_cache=False,
+    )
+
+    attempts = orch.get("providerAttempts", [])
+
+    # GO: orchestrator selected a provider that proved a fresh, tick-aligned LTP.
+    if orch.get("status") == STATUS_READY and orch.get("selectedProvider"):
+        return {
+            "go": True,
+            "reason": "LTP_PROVEN",
+            "ltpProof": orch.get("ltpProof"),
+            "selectedProvider": orch.get("selectedProvider"),
+            "providerAttempts": attempts,
+        }
+
+    # NO-GO / BLOCKED: derive the reason from the primary (FYERS) provider result,
+    # which the orchestrator surfaces as ltpProof on a blocked outcome.
+    ltp_result = orch.get("ltpProof") or {}
+    status = ltp_result.get("status")
+    fresh = ltp_result.get("fresh", False)
+    tick_aligned = ltp_result.get("tickAligned")
+
+    _STATUS_TO_REASON = {
+        STATUS_MARKET_CLOSED: MANUAL_SUBMIT_LTP_MARKET_CLOSED,
+        STATUS_PROVIDER_ERROR: MANUAL_SUBMIT_LTP_PROVIDER_ERROR,
+        STATUS_STALE: MANUAL_SUBMIT_LTP_STALE,
+        STATUS_SYMBOL_NOT_FOUND: MANUAL_SUBMIT_LTP_SYMBOL_NOT_FOUND,
+        STATUS_TOKEN_MISSING: MANUAL_SUBMIT_LTP_TOKEN_MISSING,
+    }
+    if status in _STATUS_TO_REASON:
+        reason = _STATUS_TO_REASON[status]
+    elif not fresh:
+        reason = MANUAL_SUBMIT_LTP_NOT_FRESH
+    elif tick_aligned is False:
+        reason = MANUAL_SUBMIT_LTP_TICK_NOT_ALIGNED
+    else:
+        reason = MANUAL_SUBMIT_LTP_NOT_PROVEN
+
+    return {
+        "go": False,
+        "reason": reason,
+        "ltpProof": ltp_result,
+        "selectedProvider": None,
+        "providerAttempts": attempts,
+    }
 
 
 def _default_kite_post(
@@ -561,6 +663,7 @@ async def submit_manual_test_limit_order(
     access_token: str,
     confirmation: str,
     source: str = MANUAL_SUBMIT_SOURCE,
+    token_source: str = "UNSPECIFIED",
     master_path: str | Path | None = None,
     http_post: HttpPost | None = None,
 ) -> dict[str, Any]:
@@ -639,6 +742,37 @@ async def submit_manual_test_limit_order(
         return _gate_fail(MANUAL_SUBMIT_TOKEN_INVALID,
                           f"profile status={profile.status} reason={profile.reason}")
 
+    # ── Token-source consistency gate (Phase 1E / P1-1) ──────────────────────
+    # The creds used for THIS submit must belong to the registry-designated
+    # strategyExecution ZERODHA account — the same account identity the LTP
+    # preflight quote fallback uses. Blocks silent env-vs-registry divergence
+    # regardless of where the CLI sourced the creds. Never logs credentials.
+    from app.services.broker_registry import get_strategy_execution_zerodha_account
+    reg_acct = get_strategy_execution_zerodha_account()
+    if reg_acct is None:
+        return _gate_fail(
+            MANUAL_SUBMIT_NO_REGISTRY_EXECUTION_ACCOUNT,
+            "no single enabled ZERODHA account with roles.strategyExecution=true "
+            "in the broker registry",
+        )
+    if api_key != reg_acct["apiKey"]:
+        return _gate_fail(
+            MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH,
+            f"submit apiKey does not match registry strategyExecution account "
+            f"(tokenSource={token_source})",
+        )
+    if profile.user_id and reg_acct["clientId"] and profile.user_id != reg_acct["clientId"]:
+        return _gate_fail(
+            MANUAL_SUBMIT_TOKEN_SOURCE_MISMATCH,
+            f"validated profile userId={profile.user_id} does not match registry "
+            f"strategyExecution clientId={reg_acct['clientId']} "
+            f"(tokenSource={token_source})",
+        )
+    logger.info(
+        "LIVE6B_TOKEN_SOURCE_OK | tokenSource=%s | registryAccountId=%s | clientId=%s",
+        token_source, reg_acct["accountId"], reg_acct["clientId"],
+    )
+
     # ── Resolver readiness (LIVE-2) ────────────────────────────────────────────
     from app.adapters.zerodha_resolver import resolver_readiness
     rr = resolver_readiness(master_path)
@@ -669,6 +803,51 @@ async def submit_manual_test_limit_order(
         return _gate_fail(MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS,
                           "existing live_order has non-null broker_order_id in non-terminal state")
 
+    # ── LTP preflight (read-only FYERS option LTP proof) ─────────────────────
+    ltp_pf = await run_ltp_preflight(
+        underlying=underlying,
+        expiry=expiry,
+        strike=strike,
+        option_type=option_type,
+    )
+    if not ltp_pf["go"]:
+        _lp = ltp_pf["ltpProof"]
+        return {
+            "accepted": False,
+            "reason": ltp_pf["reason"],
+            "detail": (
+                f"LTP preflight NO-GO: status={_lp.get('status')} "
+                f"fresh={_lp.get('fresh')} "
+                f"session={_lp.get('sessionState')}"
+            ),
+            "sendOrder": False,
+            "ltpProof": _lp,
+        }
+
+    # ── Preflight↔submit same-account assertion (Phase 2) ────────────────────
+    # If the LTP proof came from the ZERODHA fallback, the account that proved
+    # it must be the SAME account this submit uses. Compared by api-key last-4
+    # (no secrets). FYERS-proven LTP needs no assertion — different broker,
+    # quotes only.
+    _proof = ltp_pf.get("ltpProof", {})
+    if _proof.get("provider") == "ZERODHA":
+        _pf_last4 = _proof.get("zerodhaApiKeyLast4")
+        if _pf_last4 and api_key[-4:] != _pf_last4:
+            return _gate_fail(
+                MANUAL_SUBMIT_PREFLIGHT_ACCOUNT_MISMATCH,
+                f"LTP was proven by Zerodha account apiKey …{_pf_last4} but the "
+                f"submit uses apiKey …{api_key[-4:]} "
+                f"(credsSource={_proof.get('zerodhaCredsSource')})",
+            )
+
+    # ── Identifiers (Phase 1E: generated BEFORE payload build so the broker
+    # payload can carry the traceability tag) ────────────────────────────────
+    live_order_id = uuid4().hex
+    client_order_id = f"LIVE6B-{live_order_id[:8]}"
+    # Kite `tag`: alphanumeric, max 20 chars — hyphen-free variant of the
+    # client_order_id. Deterministic, derived from live_order_id, no secrets.
+    kite_tag = f"LIVE6B{live_order_id[:8]}"
+
     # ── Build Zerodha form payload (no secrets) ─────────────────────────────
     zerodha_payload: dict[str, str] = {
         "tradingsymbol": ref.tradingsymbol,
@@ -679,6 +858,7 @@ async def submit_manual_test_limit_order(
         "price": str(limit_price),
         "product": product,
         "validity": validity,
+        "tag": kite_tag,
     }
 
     raw_request: dict[str, Any] = {
@@ -696,12 +876,12 @@ async def submit_manual_test_limit_order(
         "tradingsymbol": ref.tradingsymbol,
         "exchange": ref.exchange_segment or "NFO",
         "quantity": quantity,
+        "tag": kite_tag,
+        "tokenSource": token_source,
     }
 
     # ── DB: create live_order (CREATED) ────────────────────────────────────
     from db.live_models import insert_live_order, update_live_order_status
-    live_order_id = uuid4().hex
-    client_order_id = f"LIVE6B-{live_order_id[:8]}"
 
     try:
         await insert_live_order({
@@ -790,7 +970,8 @@ async def submit_manual_test_limit_order(
                 "broker_status": "PLACED",
             },
             event_meta={"reason_code": "ORDER_SUBMITTED",
-                        "message": f"broker_order_id={broker_order_id}"},
+                        "message": (f"broker_order_id={broker_order_id} "
+                                    f"tag={kite_tag} tokenSource={token_source}")},
         )
         if not r2.get("accepted"):
             raise RuntimeError(f"SUBMITTED transition blocked: {r2}")
@@ -838,7 +1019,10 @@ async def submit_manual_test_limit_order(
         "tradingsymbol": ref.tradingsymbol,
         "quantity": quantity,
         "limitPrice": limit_price,
+        "tag": kite_tag,
+        "tokenSource": token_source,
         "sendOrder": True,
+        "ltpProof": ltp_pf["ltpProof"],
         "cancelInstruction": (
             f"python scripts/live6b_manual_submit.py "
             f"--cancel-live-order-id {live_order_id} "
