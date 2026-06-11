@@ -1,0 +1,217 @@
+# ===========================================================================
+# Divergence Registry — formal whitelist of intentional Pine-vs-Python
+# divergences, consumed by parity/parity_classify.py.
+#
+# Every parity mismatch (FAIL / PY_NA / LIVE_NA) is classified as exactly one:
+#   BUG          — confirmed defect (entry classification: BUG)
+#   WHITELISTED  — intentional, Yuvi-approved divergence (entry classification: WHITELISTED)
+#   UNCLASSIFIED — matched no active entry; requires root-cause writeup
+#
+# Entry schema
+# ------------
+#   id              — stable identifier (DIV-NNN). Never reuse ids.
+#   title           — short human label
+#   classification  — BUG | WHITELISTED | UNCLASSIFIED
+#   approved_by / approved_on — REQUIRED for WHITELISTED entries
+#   scope           — display_only | execution_layer | config_gated | data_source | signal_path
+#   match           — null/omitted = documentation-only entry (never auto-matches).
+#     fields        — list of internal field names the entry may absorb
+#     statuses      — optional; subset of [FAIL, PY_NA, LIVE_NA]; default = all
+#     tools         — optional; subset of [tv, internal]; default = both
+#     time_window   — optional; {start: "HH:MM:SS", end: "HH:MM:SS"} IST, inclusive
+#     conditions    — optional; ALL must hold against the --config JSON.
+#                     Entry is INACTIVE (never matches) when conditions exist
+#                     but no --config was supplied.
+#                     ops: truthy | eq | ne   (path = dotted key path into config JSON)
+#   rationale       — why the divergence is intentional / what is known
+#   evidence        — file:line or audit proof
+#
+# Matching: first active entry whose criteria all hold wins (file order).
+# Adding a WHITELISTED entry requires explicit Yuvi approval — no exceptions.
+# ===========================================================================
+
+schema_version: 1
+updated: "2026-06-10"
+baseline: "Yuvi-N-Short/long (MasterV6)-Final — docs/pinescript_row.pine (1207 lines, locked)"
+
+entries:
+
+  # -------------------------------------------------------------------
+  # Auto-matching whitelist entries
+  # -------------------------------------------------------------------
+
+  - id: DIV-001
+    title: "Supertrend — ATR source / hl2 input / per-strike independence (display-only)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: display_only
+    match:
+      fields: [supertrend_value, supertrend_direction]
+    rationale: >
+      Supertrend in the Python engine may diverge from Pine due to ATR source
+      and hl2 input differences and per-strike independence. Display-only:
+      it has no signal-path impact.
+    evidence: >
+      Verified 2026-06-10: zero references to supertrend in
+      app/strategy/signal_engine.py, app/strategy/entry_engine.py,
+      app/strategy/regime_engine.py. Supertrend is rendered only.
+
+  - id: DIV-006
+    title: "Synthetic straddle volume source — CE+PE sum vs Pine chart volume"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: data_source
+    match:
+      fields: [volume]
+      tools: [tv]
+    rationale: >
+      Pine uses the chart's built-in volume; Python builds synthetic CE+PE
+      straddle volume. Documented OPEN parity item (CLAUDE.md §9). Volume is
+      compared only in CE+PE mode of tv_parity_diff. Downstream effect on
+      VWAP/VWMA is NOT whitelisted here — those fields must still pass when
+      the engine consumes the TV CSV's own volume column.
+    evidence: "CLAUDE.md §9 (open parity item); data_engine.align_and_build_straddle()"
+
+  - id: DIV-009
+    title: "chop_threshold config wiring — non-default threshold shifts T.TYPE"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: config_gated
+    match:
+      fields: [ttype]
+      conditions:
+        - {path: "logic.chopThreshold", op: ne, value: 61.8}
+    rationale: >
+      config.logic.chop_threshold (default 61.8) is wired into
+      classify_trade_type(). The 61.8 default preserves exact Pine parity;
+      any non-default value is an intentional, user-configured divergence on
+      T.TYPE only. Inactive unless a config JSON proves a non-default value.
+    evidence: "regime_engine.classify_trade_type(); CLAUDE.md Constants (chop_threshold)"
+
+  # -------------------------------------------------------------------
+  # Held open — must NOT be whitelisted without evidence (Yuvi, 2026-06-10)
+  # -------------------------------------------------------------------
+
+  - id: DIV-002
+    title: "S2 ceDO Pine bug — semantics unproven"
+    classification: UNCLASSIFIED
+    scope: signal_path
+    match: null
+    rationale: >
+      Pine contains a documented-by-folklore ceDO quirk affecting S2. Exact
+      semantics are NOT proven from Pine + Python behavior. Per Yuvi
+      (Phase 0 sign-off, 2026-06-10): keep UNCLASSIFIED until exact semantics
+      are demonstrated with evidence. Documentation-only — must never
+      auto-absorb mismatches.
+    evidence: "ceDO referenced only inside docs/pinescript_row.pine; no Python-side writeup exists"
+
+  # -------------------------------------------------------------------
+  # Documentation-only entries (post-Pine additions; no candle-level field
+  # in the current diff tools is affected — recorded so signal-level diffing
+  # in Phase 2 inherits them)
+  # -------------------------------------------------------------------
+
+  - id: DIV-003
+    title: "9:15 ignore / forced-entry exact-time path (post-Pine addition)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: execution_layer
+    match: null
+    rationale: >
+      The ignore_logic forced-entry path enters at start_time regardless of
+      signal state — a post-Pine addition. Affects entry/exit EVENTS, not
+      candle-level indicator/regime fields, so it cannot absorb rows in the
+      current candle diff tools. Signal-event diffing (app/replay/
+      signal_parity.py, Phase 2 harness) must treat bars inside the timed
+      entry window as expected-divergent when short.ignoreLogic or
+      long.ignoreLogic is enabled.
+    evidence: "app/strategy/config.py:80,108; strategy_runner forced-entry tick path"
+
+  - id: DIV-004
+    title: "long/short ignore_logic flags (post-Pine addition)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: execution_layer
+    match: null
+    rationale: >
+      Same treatment as DIV-003 — flag-gated entry behavior with no Pine
+      equivalent. Expected-divergent on signal events only, when the flag is
+      enabled in the active config.
+    evidence: "app/strategy/config.py:80 (short, default False), :108 (long, default True)"
+
+  - id: DIV-005
+    title: "Tick-authority execution layer (no Pine equivalent)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: execution_layer
+    match: null
+    rationale: >
+      Fixed SL, Fixed TGT, trailing SL, Smart SL disable, time exit and
+      forced entry run on the 1 Hz tick loop — Pine is candle-only and has
+      no tick layer. Indicator/regime parity is unaffected (tick loop never
+      calls update_indicators_incremental). Trade-event diffs caused by
+      tick-level exits are expected-divergent vs Pine.
+    evidence: "CLAUDE.md Live Data Health (candle vs tick authority boundary, Session 12)"
+
+  - id: DIV-007
+    title: "TIMED_ENTRY_WINDOW_SECONDS = 7 forced-entry window (Session 19)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: execution_layer
+    match: null
+    rationale: >
+      Forced-entry ignore_logic bypass is gated to a 7-second window around
+      config.short.start_time. Post-Pine safety addition; affects entry
+      events only.
+    evidence: "strategy_runner._is_within_timed_entry_window(); CLAUDE.md Session 19"
+
+  - id: DIV-008
+    title: "09:15 provisional day_open anchor (Session 19)"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: execution_layer
+    match: null
+    rationale: >
+      day_open may be seeded provisionally from first-session ticks within
+      5s of 09:15:00 IST, then confirmed/corrected by the 09:18 REST candle.
+      Affects open/change display fields, not indicator parity.
+    evidence: "CLAUDE.md Session 19 (day_open_source=LIVE_TICK_0915_PROVISIONAL)"
+
+  - id: DIV-010
+    title: "'Show Mom. Labels' Pine input has no consumer"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: display_only
+    match: null
+    rationale: >
+      Pine input with no proven label consumer. Python keeps the UI control
+      visible, implements no behavior (held/future per CLAUDE.md §9). No
+      diffable field exists.
+    evidence: "CLAUDE.md §9 Pine-to-Python parity rules"
+
+  # -------------------------------------------------------------------
+  # Future isolation requirement (forward-looking — no code exists yet)
+  # -------------------------------------------------------------------
+
+  - id: DIV-011
+    title: "IV / VolSurge overlays — future isolation invariant"
+    classification: WHITELISTED
+    approved_by: Yuvi
+    approved_on: "2026-06-10"
+    scope: display_only
+    match: null
+    rationale: >
+      Forward-looking constraint (Phase 0 Q2): no overlay code exists in the
+      repo as of 2026-06-10. When built, overlays must NEVER influence
+      regime, entries, exits, T.MODE or T.TYPE. Recorded here so the
+      invariant is checked in every future phase.
+    evidence: "Phase 0 audit — zero IV/VolSurge matches in backend + frontend"

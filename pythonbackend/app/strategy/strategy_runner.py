@@ -17,6 +17,8 @@ depend on sequential processing.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 from datetime import datetime, timedelta
@@ -244,6 +246,11 @@ class StrategyRunner:
         self._mtm_manual_active_cache: list[dict[str, Any]] = []
         self._mtm_manual_realized_cache: float = 0.0
         self._mtm_eval_tick: int = 0
+        # PNL-B: cached per-row (trade_id -> {sl, target}) PAPER risk controls.
+        # Refreshed on a ~30s tick cadence (mirrors the MTM manual cache) so the
+        # tick loop never hits the DB per-trade-per-tick.
+        self._row_risk_cache: dict[str, dict] = {}
+        self._row_risk_eval_tick: int = 0
 
         for label in STRIKE_ORDER:
             self.strikes[label] = StrikeState(label=label)
@@ -783,6 +790,11 @@ class StrategyRunner:
                     "open": _s.open, "high": _s.high, "low": _s.low,
                     "close": _s.close, "ce_close": _s.ce_close, "pe_close": _s.pe_close,
                 }
+
+        # Phase 2A (D3): candle-close checksum for live-vs-replay log diffing — log-only.
+        logger.info("CANDLE_CLOSE_CHECKSUM | ts=%s | %s", _snap_iso, " ".join(
+            f"{_l.value}={hashlib.sha256(json.dumps({'ts': _snap_iso, **candle_snap[_l]}, sort_keys=True).encode()).hexdigest()[:16]}"
+            for _l in STRIKE_ORDER if _l in candle_snap))
 
         # Session checks (driven by exchange timestamp)
         session_active = is_in_session(target_candle_time)
@@ -2278,6 +2290,95 @@ class StrategyRunner:
         # Backend-owned MTM protection — evaluates every tick after P&L update
         if any(getattr(self.config.mtm, _s).enabled for _s in ("account", "strategy", "manual")):
             await self._evaluate_mtm()
+
+        # PNL-B: per-row (trade-keyed) PAPER SL/TARGET evaluation — runs after the
+        # floating P&L update above so it reads fresh t.floating_pnl (no recompute).
+        await self._evaluate_row_risk_controls(now)
+
+    async def _evaluate_row_risk_controls(self, now: "datetime") -> None:
+        """PNL-B — per-row PAPER SL/TARGET evaluator (tick loop).
+
+        Reads cached controls (trade_id -> {sl, target}), refreshed on a ~30s cadence.
+        For each active SIGNAL trade with controls: TARGET first (floating_pnl >= target
+        → ROW_TARGET_HIT) else SL (floating_pnl <= sl → ROW_SL_HIT). Uses t.floating_pnl
+        directly (rupees) — NO recompute. Delegates close to close_strategy_trade_by_id().
+        Does not touch MTM, account halt, entry gates, or any other trade.
+        """
+        # LIVE mode: row risk requires broker execution — skip entirely.
+        if self.config.execution_mode == "LIVE":
+            return
+
+        # Refresh cache on a ~30s cadence (mirror MTM manual cache).
+        self._row_risk_eval_tick += 1
+        if self._row_risk_eval_tick == 1 or self._row_risk_eval_tick % 30 == 0:
+            try:
+                from db.models import load_all_row_risk_controls
+                self._row_risk_cache = await load_all_row_risk_controls()
+            except Exception as exc:
+                logger.warning("ROW_RISK_CACHE_REFRESH_FAILED | %s", exc)
+
+        if not self._row_risk_cache:
+            return
+
+        # Snapshot active SIGNAL trades; close mutates active_trades so iterate a copy.
+        for t in list(self.state.active_trades):
+            if not getattr(t, "is_active", False):
+                continue
+            origin = getattr(t, "origin_type", None)
+            origin_val = origin.value if hasattr(origin, "value") else str(origin)
+            if origin_val != "SIGNAL":
+                continue
+
+            controls = self._row_risk_cache.get(t.trade_id)
+            if not controls:
+                continue
+
+            sl = controls.get("sl")
+            target = controls.get("target")
+            if sl is None and target is None:
+                continue
+
+            pnl = getattr(t, "floating_pnl", None)
+            if pnl is None:
+                continue
+
+            strike = self.strikes.get(t.strike_label)
+            if strike is None:
+                continue
+            exit_price = strike.close
+
+            # TARGET first (LOCKED DECISION 2).
+            if target is not None and pnl >= target:
+                logger.info(
+                    f"TICK_ROW_TGT | trade_id={t.trade_id} | pnl={round(pnl, 2)} | threshold={target}"
+                )
+                result = await self.close_strategy_trade_by_id(
+                    t.trade_id, "ROW_TARGET_HIT", exit_price, now
+                )
+                if result.get("status") != "success":
+                    logger.warning(
+                        "ROW_TGT_CLOSE_FAILED | trade_id=%s | %s",
+                        t.trade_id, result.get("code"),
+                    )
+                else:
+                    # Drop from cache so we don't re-attempt on a closed trade this cycle.
+                    self._row_risk_cache.pop(t.trade_id, None)
+                continue
+
+            if sl is not None and pnl <= sl:
+                logger.info(
+                    f"TICK_ROW_SL | trade_id={t.trade_id} | pnl={round(pnl, 2)} | threshold={sl}"
+                )
+                result = await self.close_strategy_trade_by_id(
+                    t.trade_id, "ROW_SL_HIT", exit_price, now
+                )
+                if result.get("status") != "success":
+                    logger.warning(
+                        "ROW_SL_CLOSE_FAILED | trade_id=%s | %s",
+                        t.trade_id, result.get("code"),
+                    )
+                else:
+                    self._row_risk_cache.pop(t.trade_id, None)
 
     async def _backfill_strikes(self) -> None:
         """
@@ -4274,6 +4375,8 @@ class StrategyRunner:
         self._mtm_manual_active_cache = []
         self._mtm_manual_realized_cache = 0.0
         self._mtm_eval_tick = 0
+        self._row_risk_cache = {}
+        self._row_risk_eval_tick = 0
         self._prov_anchor_logged.clear()
         logger.info("Day reset complete")
 
@@ -4438,6 +4541,125 @@ class StrategyRunner:
                 "exit_price": round(exit_price, 2),
                 "exit_time": now.isoformat(),
                 "exit_reason": ExitReason.SQUARE_OFF.value,
+                "realized_pnl": round(trade.realized_pnl or 0.0, 2),
+                "lots": trade.lots,
+                "lot_size": lot_size,
+            },
+        }
+
+    async def close_strategy_trade_by_id(
+        self,
+        trade_id: str,
+        reason: str,
+        exit_price: float,
+        ts: "datetime",
+    ) -> dict[str, Any]:
+        """PNL-B — PAPER-only per-row (trade-keyed) SL/TARGET square-off.
+
+        Mirrors the validated structure of book_trade() / _mtm_squareoff_strategy_single():
+        same LIVE guard, TRADE_NOT_FOUND / TRADE_NOT_ACTIVE / NOT_SIGNAL_TRADE /
+        STRIKE_NOT_FOUND validations, same strike-state reset, and the SAME delegation to
+        PaperExecutionAdapter.close_strategy_trade(...). Writes NO new close/banked code.
+
+        Extra safety vs the other two: verifies strike.current_trade_id == trade_id BEFORE
+        any mutation (ROW_RISK_STRIKE_MISMATCH). `reason` (ROW_SL_HIT / ROW_TARGET_HIT) is a
+        log/telemetry label only — the adapter exit_reason stays ExitReason.SQUARE_OFF
+        (no new ExitReason enum, no parity change). On success, the row controls for this
+        trade_id are deleted so they cannot re-fire on a stale/closed trade.
+        """
+        from app.strategy.types import ExitReason
+        from db.models import delete_row_risk_controls
+
+        if self.config.execution_mode == "LIVE":
+            logger.critical(
+                f"ROW_RISK_LIVE_UNSUPPORTED | trade_id={trade_id} | reason={reason} | "
+                "LIVE mode: per-row SL/TARGET requires broker execution. No DB mutation performed."
+            )
+            return {
+                "status": "error",
+                "code": "ROW_RISK_LIVE_UNSUPPORTED",
+                "message": "LIVE mode: per-row SL/TARGET square-off requires broker execution. No DB mutation.",
+            }
+
+        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
+        if trade is None or not getattr(trade, "is_active", False):
+            return {"status": "error", "code": "TRADE_NOT_FOUND",
+                    "message": f"No active trade with trade_id={trade_id} in runtime state."}
+
+        origin = getattr(trade, "origin_type", None)
+        origin_val = origin.value if hasattr(origin, "value") else str(origin)
+        if origin_val != "SIGNAL":
+            return {"status": "error", "code": "NOT_SIGNAL_TRADE",
+                    "message": f"Trade {trade_id} has origin_type={origin_val}. Row SL/TARGET applies to SIGNAL trades only."}
+
+        strike_label = trade.strike_label
+        strike = self.strikes.get(strike_label)
+        if strike is None:
+            return {"status": "error", "code": "STRIKE_NOT_FOUND",
+                    "message": f"Strike {strike_label} not found in active runner."}
+
+        # PNL-B extra guard: refuse to close if the strike no longer owns this trade_id.
+        if getattr(strike, "current_trade_id", None) != trade_id:
+            logger.warning(
+                f"ROW_RISK_STRIKE_MISMATCH | trade_id={trade_id} | "
+                f"strike={strike_label.value} | current_trade_id={getattr(strike, 'current_trade_id', None)} | "
+                "skipping row close (no mutation)."
+            )
+            return {"status": "error", "code": "ROW_RISK_STRIKE_MISMATCH",
+                    "message": f"Strike {strike_label.value} current_trade_id != {trade_id}. No close performed."}
+
+        if not exit_price or exit_price <= 0:
+            return {"status": "error", "code": "MARKET_PRICE_UNAVAILABLE",
+                    "message": f"No valid market price for {strike_label.value} (exit_price={exit_price}). Cannot square off at zero price."}
+
+        # Strike-state reset (same shape as Book / MTM single — does not go through _execute_exit)
+        if strike.has_short:
+            strike.lSig = 0
+        else:
+            strike.lSigLong = 0
+        strike.xt = ts
+        strike.sl_safe = False
+
+        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+            trade_id=trade_id,
+            label=strike_label,
+            exit_price=exit_price,
+            exit_time=ts,
+            exit_reason=ExitReason.SQUARE_OFF,
+            source=None,
+            resolution_type=None,
+            resolved_session_id=None,
+            build_snapshot=False,
+            do_capture_drift=False,
+            emit_log=False,
+        )
+        if not adapter_result.accepted:
+            return {
+                "status": "error",
+                "code": adapter_result.error_code or "ROW_SQUAREOFF_FAILED",
+                "message": adapter_result.message or "PaperExecutionAdapter.close_strategy_trade failed",
+            }
+
+        # Drop the controls so they can't re-fire / leak onto a now-closed trade_id.
+        try:
+            await delete_row_risk_controls(trade_id)
+        except Exception as exc:
+            logger.warning("ROW_RISK_CONTROLS_CLEANUP_FAILED | trade_id=%s | %s", trade_id, exc)
+
+        lot_size = self._index_config.lot_size or 25
+        logger.warning(
+            f"ROW_RISK_SQUAREOFF | trade_id={trade_id} | label={strike_label.value} | "
+            f"reason={reason} | exit_price={exit_price:.2f} | "
+            f"realized_pnl={trade.realized_pnl:.2f} | banked={strike.banked:.2f}"
+        )
+        return {
+            "status": "success",
+            "data": {
+                "trade_id": trade_id,
+                "status": "CLOSED",
+                "exit_reason": reason,
+                "exit_price": round(exit_price, 2),
+                "exit_time": ts.isoformat(),
                 "realized_pnl": round(trade.realized_pnl or 0.0, 2),
                 "lots": trade.lots,
                 "lot_size": lot_size,

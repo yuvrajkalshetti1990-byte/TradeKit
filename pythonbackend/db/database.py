@@ -368,6 +368,21 @@ async def init_db() -> None:
                 )
             """)
 
+            # PNL-B: per-row (trade-keyed) PAPER-only SL/TARGET risk controls.
+            # Additive table — no change to trades or any other table. Keyed by
+            # trade_id (UNIQUE). sl_value/target_value in RUPEES, compared directly
+            # to trade.floating_pnl. NULL = control unset for that side.
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS strategy_row_risk_controls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_id TEXT UNIQUE NOT NULL,
+                    sl_value REAL,
+                    target_value REAL,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            """)
+
             await db.execute("PRAGMA journal_mode=WAL")
             await db.commit()
             logger.info(f"Database initialized at {DB_PATH} in WAL mode.")

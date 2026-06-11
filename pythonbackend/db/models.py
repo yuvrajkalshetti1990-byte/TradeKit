@@ -362,6 +362,72 @@ async def load_market_data(key: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# PNL-B: per-row (trade-keyed) PAPER-only SL/TARGET risk controls CRUD.
+# Mirrors the save/load_market_data connection style. Values in RUPEES.
+# ---------------------------------------------------------------------------
+
+async def get_row_risk_controls(trade_id: str) -> dict | None:
+    """Return {'sl': float|None, 'target': float|None, 'updated_at': str|None}
+    for the given trade_id, or None if no controls row exists."""
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT sl_value, target_value, updated_at FROM strategy_row_risk_controls WHERE trade_id = ?",
+            (trade_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+    if not row:
+        return None
+    return {
+        "sl": row["sl_value"],
+        "target": row["target_value"],
+        "updated_at": row["updated_at"],
+    }
+
+
+async def upsert_row_risk_controls(trade_id: str, sl: float | None, target: float | None) -> dict:
+    """Insert or update SL/TARGET controls for a trade_id. created_at set on
+    insert, updated_at always refreshed. Stores None for null sides."""
+    now = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            """
+            INSERT INTO strategy_row_risk_controls (trade_id, sl_value, target_value, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(trade_id) DO UPDATE SET
+                sl_value = excluded.sl_value,
+                target_value = excluded.target_value,
+                updated_at = excluded.updated_at
+            """,
+            (trade_id, sl, target, now, now),
+        )
+        await db.commit()
+    return {"sl": sl, "target": target, "updated_at": now}
+
+
+async def delete_row_risk_controls(trade_id: str) -> None:
+    """Remove any SL/TARGET controls row for a trade_id (no-op if absent)."""
+    async with get_db_connection() as db:
+        await db.execute(
+            "DELETE FROM strategy_row_risk_controls WHERE trade_id = ?",
+            (trade_id,),
+        )
+        await db.commit()
+
+
+async def load_all_row_risk_controls() -> dict[str, dict]:
+    """Bulk read for the tick loop: trade_id -> {'sl': float|None, 'target': float|None}."""
+    out: dict[str, dict] = {}
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT trade_id, sl_value, target_value FROM strategy_row_risk_controls"
+        ) as cursor:
+            rows = await cursor.fetchall()
+    for row in rows:
+        out[row["trade_id"]] = {"sl": row["sl_value"], "target": row["target_value"]}
+    return out
+
+
 async def load_trade_history(strike_price: float = None, limit: int = None) -> list[dict]:
     """Load trade history from the database."""
     async with get_db_connection() as db:

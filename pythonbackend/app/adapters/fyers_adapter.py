@@ -29,6 +29,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from app.adapters.interfaces import HistoricalDataAdapter, MarketDataAdapter
+from app.services import raw_capture as _raw_capture
 from app.adapters.models import (
     AdapterHealth,
     Candle,
@@ -142,7 +143,7 @@ class FyersMarketDataAdapter(MarketDataAdapter):
         if self._on_message is None or self._on_error is None:
             return SubscriptionResult(rejected=list(symbols), errors=["CALLBACKS_NOT_CONFIGURED"])
 
-        ws = create_ws_socket(_access_token, self._on_message, self._on_error, litemode=False)
+        ws = create_ws_socket(_access_token, _raw_capture.wrap_ws_on_message(self._on_message), self._on_error, litemode=False)
         ws.connect()
         ws.subscribe(symbols, data_type="SymbolUpdate")
         self._ws_handle = ws
