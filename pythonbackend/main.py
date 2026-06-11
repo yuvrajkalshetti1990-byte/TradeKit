@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS, PORT
+from app.middleware.api_auth import ApiAuthMiddleware, log_auth_mode_at_startup
 from app.models.auth_model import is_connected, load_persisted_token
 from app.models import fyers_model, zerodha_model
 import logging
@@ -52,6 +53,13 @@ async def global_exception_handler(request: Request, exc: Exception):
         status_code=500,
         content={"status": "error", "message": "Internal Server Error", "detail": str(exc)},
     )
+
+# API-key auth (Phase 1B). MUST be added BEFORE CORSMiddleware: Starlette
+# makes the LAST add_middleware call the OUTERMOST layer, and CORS must wrap
+# auth so 401 responses still carry CORS headers (otherwise the browser shows
+# an opaque CORS failure instead of the real auth error).
+app.add_middleware(ApiAuthMiddleware)
+log_auth_mode_at_startup()
 
 app.add_middleware(
     CORSMiddleware,
