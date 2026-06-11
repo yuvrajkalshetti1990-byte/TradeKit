@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from app.adapters.instruments import Broker, BrokerInstrumentRef, CanonicalInstrument, Segment
 from app.adapters.contracts import OrderRequest, OrderSide, OrderType
@@ -44,7 +45,7 @@ def _req(**kw):
     return OrderRequest(**base)
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def adapter(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "live4.db")

@@ -14,6 +14,7 @@ import inspect
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from app.adapters import zerodha_dry_run as dr
 from app.adapters import zerodha_resolver as zr
@@ -29,7 +30,7 @@ def _base(**kw):
     return b
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "d.db")

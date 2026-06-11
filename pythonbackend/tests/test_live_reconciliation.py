@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 
 import pytest
+import pytest_asyncio
 
 from app.adapters import live_reconciliation as rec
 from app.adapters.live_reconciliation import (
@@ -23,7 +24,7 @@ from app.adapters import live_order_ownership as own
 SYM = "NIFTY2660923300CE"
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "rec.db")

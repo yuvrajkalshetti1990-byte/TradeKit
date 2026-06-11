@@ -13,6 +13,7 @@ import inspect
 import json
 
 import pytest
+import pytest_asyncio
 
 from app.adapters import live_squareoff as sq
 from app.adapters.live_reconciliation import SimulatedBrokerPosition as SP
@@ -21,7 +22,7 @@ from app.adapters import live_order_ownership as own
 SYM = "NIFTY2660923300CE"
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "sq.db")

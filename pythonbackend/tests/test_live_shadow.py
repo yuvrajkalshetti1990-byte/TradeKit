@@ -14,6 +14,7 @@ import types
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from app.strategy import live_shadow as sh
 from app.adapters import zerodha_resolver as zr
@@ -34,7 +35,7 @@ def _strike(trade_id, is_long):
     return types.SimpleNamespace(strike_price=23300, current_trade_id=trade_id, is_long=is_long)
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "shadow.db")

@@ -113,14 +113,17 @@ def test_fyers_to_canonical():
 
 
 # ── Case 4: Zerodha now master-backed (LIVE-2); DHAN still NOT_IMPLEMENTED ───
-def test_zerodha_resolver_master_backed():
+def test_zerodha_resolver_master_backed(tmp_path, monkeypatch):
     # LIVE-2: Zerodha resolves from a local instruments master. With no master
-    # present (default path) it raises a clear ZERODHA_INSTRUMENT_MASTER_MISSING
-    # — it no longer raises BrokerSymbolResolutionNotImplemented, and never
+    # present it raises a clear ZERODHA_INSTRUMENT_MASTER_MISSING — it never
     # returns a guessed symbol.
+    # Phase 1D (P0-5): hermetic — the resolver is pointed at a temp path so
+    # the test no longer depends on whether a real master file exists locally.
+    import app.adapters.zerodha_resolver as zr
     from app.adapters.zerodha_resolver import (
         ZerodhaResolutionError, ZERODHA_INSTRUMENT_MASTER_MISSING,
     )
+    monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", tmp_path / "instruments.csv")
     r = ZerodhaInstrumentResolver()
     with pytest.raises(ZerodhaResolutionError) as ei:
         r.resolve_for_broker(_nifty_ce(), "ZERODHA", InstrumentRole.EXECUTION)

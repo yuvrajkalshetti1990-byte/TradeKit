@@ -13,11 +13,12 @@ from __future__ import annotations
 import inspect
 
 import pytest
+import pytest_asyncio
 
 from app.adapters import live_order_ownership as own
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "live7.db")
@@ -216,7 +217,27 @@ async def test_wrong_state_and_missing_id(db_ready):
 
 
 def test_no_ltp_in_fill_source():
-    src = inspect.getsource(own)
-    # fills must derive from broker fill price only — never LTP/close.
-    assert "ltp" not in src.lower()
-    assert ".close" not in src
+    """Fills must derive from broker fill price only — never LTP/close.
+
+    Phase 1D (P0-5): AST-based — scans executable identifiers (names,
+    attributes, args, function names) only, so it is immune to comments and
+    docstrings (the module legitimately documents "NEVER LTP" in prose).
+    """
+    import ast
+
+    tree = ast.parse(inspect.getsource(own))
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and "ltp" in node.id.lower():
+            offenders.append(f"Name:{node.id}")
+        elif isinstance(node, ast.Attribute) and (
+            "ltp" in node.attr.lower() or node.attr == "close"
+        ):
+            offenders.append(f"Attribute:{node.attr}")
+        elif isinstance(node, ast.arg) and "ltp" in node.arg.lower():
+            offenders.append(f"arg:{node.arg}")
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and "ltp" in node.name.lower():
+            offenders.append(f"def:{node.name}")
+    assert offenders == [], f"LTP/close usage in fill source: {offenders}"
