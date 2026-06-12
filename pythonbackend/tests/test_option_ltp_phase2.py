@@ -354,3 +354,77 @@ def test_provider_attempts_carry_latency():
     assert attempted, "expected real provider attempts"
     for a in attempted:
         assert isinstance(a["latencyMs"], float) and a["latencyMs"] >= 0.0
+
+
+# ── Candidate expiry gate (2026-06-12 defect: expired contract returned GO) ──
+
+
+def _orch(expiry_yy, expiry_mm, expiry_dd, fyers_result=None):
+    """Run the orchestrator with providers that RAISE if called (unless a
+    FYERS result is supplied) — proves the gate fires BEFORE provider calls."""
+    def _boom(**kw):
+        raise AssertionError("provider called despite expired candidate")
+
+    fy = (lambda **kw: fyers_result) if fyers_result is not None else _boom
+    with (
+        patch("app.services.option_ltp.fetch_option_ltp", side_effect=fy),
+        patch("app.services.option_ltp.fetch_option_ltp_zerodha", side_effect=_boom),
+    ):
+        return olp.run_ltp_preflight_orchestrated(
+            underlying="NIFTY", expiry_yy=expiry_yy, expiry_mm=expiry_mm,
+            expiry_dd=expiry_dd, strike=23500.0, option_type="CE")
+
+
+def test_expired_candidate_blocks_before_any_provider_call():
+    r = _orch(2026, 6, 9)  # in the past relative to any run date >= 2026-06-10
+    assert r["status"] == olp.STATUS_BLOCKED
+    assert r["selectedProvider"] is None
+    assert r["providerAttempts"] == []
+    assert r["proposedFarSafeLimit"] is None
+    proof = r["ltpProof"]
+    assert proof["status"] == olp.STATUS_EXPIRED
+    assert proof["freshnessReason"].startswith("CANDIDATE_EXPIRED")
+    assert proof["ltp"] is None and proof["fresh"] is False
+    assert "EXPIRED" in proof["operatorMessage"]
+
+
+def test_expired_candidate_adapter_reason_is_symbol_expired():
+    import asyncio
+    from app.adapters import zerodha_live_adapter as zla
+    from datetime import date as _d
+    r = asyncio.run(zla.run_ltp_preflight(
+        underlying="NIFTY", expiry=_d(2026, 6, 9), strike=23500.0,
+        option_type="CE"))
+    assert r["go"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_LTP_SYMBOL_EXPIRED
+    assert r["selectedProvider"] is None
+    assert r["providerAttempts"] == []
+
+
+def test_valid_future_candidate_still_reaches_providers():
+    from datetime import date, timedelta
+    f = date.today() + timedelta(days=7)
+    ready = {
+        "status": olp.STATUS_READY, "provider": olp.PROVIDER_FYERS,
+        "providerSymbol": "NSE:X", "ltp": 100.0, "fresh": True,
+        "freshnessReason": "MARKET_OPEN_FYERS_REST",
+        "proposedFarSafeLimit": 99.5, "tickAligned": True, "warnings": [],
+    }
+    r = _orch(f.year, f.month, f.day, fyers_result=ready)
+    assert r["status"] == olp.STATUS_READY
+    assert r["selectedProvider"] == olp.PROVIDER_FYERS
+    assert len(r["providerAttempts"]) == 1  # provider WAS attempted
+
+
+def test_expiry_day_itself_is_not_expired():
+    from datetime import date
+    t = date.today()
+    ready = {
+        "status": olp.STATUS_READY, "provider": olp.PROVIDER_FYERS,
+        "providerSymbol": "NSE:X", "ltp": 100.0, "fresh": True,
+        "freshnessReason": "MARKET_OPEN_FYERS_REST",
+        "proposedFarSafeLimit": 99.5, "tickAligned": True, "warnings": [],
+    }
+    r = _orch(t.year, t.month, t.day, fyers_result=ready)
+    # expiry day is tradable — the gate must NOT block it
+    assert r["status"] == olp.STATUS_READY

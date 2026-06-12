@@ -36,6 +36,8 @@ STATUS_SYMBOL_NOT_FOUND = "SYMBOL_NOT_FOUND"
 STATUS_NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 STATUS_TOKEN_MISSING = "TOKEN_MISSING"
 STATUS_NOT_SUPPORTED = "NOT_SUPPORTED"
+# Candidate-level (pre-provider) failure: the contract is already expired.
+STATUS_EXPIRED = "EXPIRED"
 # Orchestrator-level aggregate statuses (never a provider status)
 STATUS_BLOCKED = "BLOCKED"
 
@@ -116,6 +118,11 @@ _OPERATOR_MESSAGES: dict[str, str] = {
     ),
     STATUS_NOT_IMPLEMENTED: (
         "This provider is not implemented yet — no quote was attempted."
+    ),
+    STATUS_EXPIRED: (
+        "The candidate option contract has already EXPIRED — no provider was "
+        "called (FYERS can still quote dead symbols, which must never produce "
+        "a GO). Pick a current expiry from the instrument master."
     ),
 }
 
@@ -890,6 +897,36 @@ def run_ltp_preflight_orchestrated(
         strike=strike,
         option_type=option_type,
     )
+
+    # ── Candidate expiry gate (2026-06-12 defect fix) ─────────────────────────
+    # An expired contract must NEVER reach a provider call: FYERS still serves
+    # a quote for dead symbols (observed live: expired weekly returned LTP 0.1
+    # with s=ok and no `tt`), which previously produced a false GO.
+    # Rule: expired iff expiry_date < today's IST date. Expiry DAY itself is
+    # still tradable and passes through.
+    full_year = expiry_yy if expiry_yy >= 2000 else 2000 + expiry_yy
+    expiry_date = _date_cls(full_year, expiry_mm, expiry_dd)
+    today_ist = datetime.now(_IST).date()
+    if expiry_date < today_ist:
+        expired_proof = _fail_closed(
+            status=STATUS_EXPIRED,
+            provider="NONE",
+            canonical=canonical,
+            provider_symbol=None,
+            freshness_reason=f"CANDIDATE_EXPIRED:{expiry_date.isoformat()}<{today_ist.isoformat()}",
+            warnings=[f"CANDIDATE_EXPIRED expiry={expiry_date.isoformat()} today={today_ist.isoformat()}"],
+        )
+        return {
+            "status": STATUS_BLOCKED,
+            "selectedProvider": None,
+            "canonical": canonical,
+            "ltpProof": expired_proof,
+            "providerAttempts": [],  # providers intentionally never attempted
+            "proposedFarSafeLimit": None,
+            "fresh": False,
+            "warnings": list(expired_proof["warnings"]),
+            "errors": [],
+        }
 
     attempts: list[dict[str, Any]] = []
     errors: list[str] = []
