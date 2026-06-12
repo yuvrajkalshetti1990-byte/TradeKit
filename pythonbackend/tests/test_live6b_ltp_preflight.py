@@ -26,6 +26,12 @@ FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "zerodha_instruments_samp
 VALID_CONFIRM = zla.REQUIRED_CONFIRMATION_TEXT
 
 _EXPIRY = date(2026, 6, 9)    # weekly — present in zerodha_instruments_sample.csv
+# Dynamic future expiry for standalone preflight tests: the candidate expiry
+# gate (2026-06-12) blocks past dates BEFORE providers, so these must not
+# pin a calendar date. Submit-gate tests keep _EXPIRY (their preflight is
+# mocked; the resolver needs the fixture-CSV date).
+from datetime import timedelta as _td
+_EXPIRY_FUTURE = date.today() + _td(days=7)
 _STRIKE = 23300.0
 _UNDERLYING = "NIFTY"
 _OT = "CE"
@@ -126,7 +132,7 @@ class TestRunLtpPreflightStandalone:
     async def test_ready_ltp_returns_go(self):
         with patch("app.services.option_ltp.fetch_option_ltp", return_value=_ltp_result()):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is True
         assert result["reason"] == "LTP_PROVEN"
@@ -139,7 +145,7 @@ class TestRunLtpPreflightStandalone:
                    return_value=_ltp_result(status="MARKET_CLOSED", fresh=False, ltp=None,
                                             proposed=None, tick_aligned=None, session_state="CLOSED")):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_MARKET_CLOSED
@@ -151,7 +157,7 @@ class TestRunLtpPreflightStandalone:
                    return_value=_ltp_result(status="PROVIDER_ERROR", fresh=False, ltp=None,
                                             proposed=None, tick_aligned=None)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_PROVIDER_ERROR
@@ -161,7 +167,7 @@ class TestRunLtpPreflightStandalone:
         with patch("app.services.option_ltp.fetch_option_ltp",
                    return_value=_ltp_result(status="STALE", fresh=False)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_STALE
@@ -172,7 +178,7 @@ class TestRunLtpPreflightStandalone:
                    return_value=_ltp_result(status="SYMBOL_NOT_FOUND", fresh=False, ltp=None,
                                             proposed=None, tick_aligned=None)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_SYMBOL_NOT_FOUND
@@ -182,7 +188,7 @@ class TestRunLtpPreflightStandalone:
         with patch("app.services.option_ltp.fetch_option_ltp",
                    return_value=_ltp_result(proposed=None)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_NOT_PROVEN
@@ -192,7 +198,7 @@ class TestRunLtpPreflightStandalone:
         with patch("app.services.option_ltp.fetch_option_ltp",
                    return_value=_ltp_result(tick_aligned=False)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_TICK_NOT_ALIGNED
@@ -202,7 +208,7 @@ class TestRunLtpPreflightStandalone:
         with patch("app.services.option_ltp.fetch_option_ltp",
                    return_value=_ltp_result(status="READY", fresh=False)):
             result = await zla.run_ltp_preflight(
-                underlying=_UNDERLYING, expiry=_EXPIRY, strike=_STRIKE, option_type=_OT,
+                underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
         assert result["reason"] == zla.MANUAL_SUBMIT_LTP_NOT_FRESH

@@ -38,9 +38,14 @@ def _no_designated_zerodha_account(monkeypatch):
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+# Dynamic future expiry: the orchestrator's candidate expiry gate
+# (2026-06-12) blocks past dates before any provider call. Mocked provider
+# results carry their own fixed symbols, so the input date is independent.
+from datetime import date as _date, timedelta as _td
+_FUT = _date.today() + _td(days=7)
 _KW = dict(
     underlying="NIFTY",
-    expiry_yy=2026, expiry_mm=6, expiry_dd=9,
+    expiry_yy=_FUT.year, expiry_mm=_FUT.month, expiry_dd=_FUT.day,
     strike=23300.0, option_type="CE",
 )
 
@@ -300,7 +305,7 @@ class TestAdapterWiring:
     async def test_adapter_go_passes_selected_provider(self):
         with patch.object(olp, "fetch_option_ltp", return_value=_fyers_result()):
             r = await zla.run_ltp_preflight(
-                underlying="NIFTY", expiry=date(2026, 6, 9), strike=23300.0, option_type="CE",
+                underlying="NIFTY", expiry=_FUT, strike=23300.0, option_type="CE",
             )
         assert r["go"] is True
         assert r["reason"] == "LTP_PROVEN"
@@ -316,7 +321,7 @@ class TestAdapterWiring:
                                        ltp=None, proposed=None, tick_aligned=None),
         ):
             r = await zla.run_ltp_preflight(
-                underlying="NIFTY", expiry=date(2026, 6, 9), strike=23300.0, option_type="CE",
+                underlying="NIFTY", expiry=_FUT, strike=23300.0, option_type="CE",
             )
         assert r["go"] is False
         assert r["reason"] == zla.MANUAL_SUBMIT_LTP_MARKET_CLOSED
@@ -332,7 +337,7 @@ class TestAdapterWiring:
 
 _KW_Z = dict(
     underlying="NIFTY",
-    expiry_yy=2026, expiry_mm=6, expiry_dd=9,
+    expiry_yy=_FUT.year, expiry_mm=_FUT.month, expiry_dd=_FUT.day,
     strike=23300.0, option_type="CE",
 )
 _ZERODHA_PROVIDER_SYMBOL = "NFO:NIFTY2660923300CE"
