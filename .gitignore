@@ -90,3 +90,12 @@ backend.out
 
 # ── DB backups (Phase 4 — *.db is already ignored; cover the gzipped snapshots) ──
 backups/
+
+# ── Broker instrument masters (refreshed daily — not source code) ──
+pythonbackend/data/zerodha/instruments.csv
+
+# ── Raw market data captures (operational, session-scoped) ────
+pythonbackend/data/capture/
+
+# ── Parity report output (generated artifacts) ────────────────
+pythonbackend/parity/reports/

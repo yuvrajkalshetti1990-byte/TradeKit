@@ -2821,6 +2821,54 @@ class StrategyRunner:
             )
         )
 
+        # Persist bootstrapped state so the offline snapshot's last_session_date
+        # (MAX(date) FROM strike_state) reflects this session. Without this, a
+        # post-market start backfills today's candles + indicators into memory
+        # only, the market-closed guard self-halts, and the offline table
+        # snapshot keeps reporting the previous session's date.
+        await self._persist_bootstrap_strike_state()
+
+    async def _persist_bootstrap_strike_state(self) -> int:
+        """Persist per-strike state to strike_state after a successful backfill.
+
+        Writes ONLY for strikes whose candle buffer genuinely ends on today's
+        IST date AND whose indicators are populated — the session date must
+        advance because today's candle/indicator state was actually loaded,
+        never by fiat. Strikes that fail the conditions are skipped and any
+        existing strike_state rows are left untouched.
+
+        Returns the number of strikes persisted.
+        """
+        from db.models import save_strike_state
+        now = datetime.now(MARKET_TZ)
+        today = now.date()
+        today_str = now.strftime('%Y-%m-%d')
+        saved = 0
+        for label, strike in self.strikes.items():
+            buf = self._strike_buffers.get(label) or []
+            if not buf:
+                continue  # tick-only / empty state — no candle proof, never advance
+            try:
+                last_bar_date = datetime.fromisoformat(buf[-1].get("date", "")).date()
+            except (ValueError, TypeError):
+                continue
+            if last_bar_date != today:
+                continue  # buffer ends on a prior session — do not advance
+            if not strike.indicators or not strike.indicators.has_values():
+                continue  # candles without indicator state are not a valid session load
+            await save_strike_state(strike.strike_price, strike.to_dict(), today_str)
+            saved += 1
+        if saved:
+            logger.info(
+                f"BOOTSTRAP_STRIKE_STATE_PERSISTED | date={today_str} | strikes={saved}"
+            )
+        else:
+            logger.info(
+                f"BOOTSTRAP_STRIKE_STATE_SKIPPED | date={today_str} | "
+                f"reason=no_strike_with_today_candles_and_indicators"
+            )
+        return saved
+
     async def _update_strike_data(self, target_candle_time: datetime, replay_data: dict[StrikeLabel, dict] = None) -> None:
         """
         Update strike state with data for target_candle_time.
