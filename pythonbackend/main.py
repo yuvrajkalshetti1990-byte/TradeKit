@@ -4,7 +4,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS, PORT
 from app.middleware.api_auth import ApiAuthMiddleware, log_auth_mode_at_startup
-from app.models.auth_model import is_connected, load_persisted_token
 from app.models import fyers_model, zerodha_model
 import logging
 from app.routes.api_routes import router as api_router
@@ -32,7 +31,6 @@ from fastapi import Request
 
 logger = logging.getLogger(__name__)
 
-load_persisted_token()
 fyers_model.load_token()
 zerodha_model.load_token()
 
@@ -88,8 +86,9 @@ app.include_router(backtest_router)
 
 @app.get("/")
 async def health_check():
-    connected = is_connected() or (fyers_model._access_token is not None) or (zerodha_model._access_token is not None)
-    broker = "HDFC Sky"
+    # HDFC Sky removed (2026-06-11) — Fyers/Zerodha are the only brokers.
+    connected = (fyers_model._access_token is not None) or (zerodha_model._access_token is not None)
+    broker = None
     if fyers_model._access_token:
         broker = "Fyers"
     elif zerodha_model._access_token:
@@ -102,7 +101,6 @@ async def health_check():
         "connected": connected,
         "fyersConnected": fyers_model._access_token is not None,
         "zerodhaConnected": zerodha_model._access_token is not None,
-        "hdfcConnected": is_connected(),
     }
 
 

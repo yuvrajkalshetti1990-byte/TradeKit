@@ -36,8 +36,7 @@ class IndexType(str, enum.Enum):
         return round(price / step) * step
 
 class BrokerType(str, enum.Enum):
-    """Supported brokers for data and execution."""
-    HDFC_SKY = "HDFC_SKY"
+    """Supported brokers for data and execution. (HDFC_SKY removed 2026-06-11.)"""
     ZERODHA = "ZERODHA"
     FYERS = "FYERS"
 

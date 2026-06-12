@@ -86,7 +86,11 @@ export default function Home() {
   const [engineRunning, setEngineRunning] = useState(false);
   const [showQTPPopup, setShowQTPPopup] = useState(false);
   const [qtpIndex, setQTPIndex] = useState('NIFTY');
-  const [strategyStatus, setStrategyStatus] = useState<any>(null);
+  const [strategyStatus, setStrategyStatus] = useState<{
+    engineRunning?: boolean; isWarmingUp?: boolean; marketOpen?: boolean;
+    invariant_breach?: boolean; activeTrades?: number;
+    lastDataReceivedAt?: string | null;
+  } | null>(null);
   const [timeframe, setTimeframe] = useState('3');
 
   // Strike prices per index (10 strikes each, in S1-S5 groups)
@@ -171,28 +175,9 @@ export default function Home() {
   const [isRefreshingMarketData, setIsRefreshingMarketData] = useState(false);
   const [connected, setConnected] = useState(false);
 
-  // Handle HDFC Sky OAuth callback: ?requestToken=xxx lands on this page
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const requestToken = params.get('requestToken') || params.get('request_token');
-    if (!requestToken) return;
-
-    // Clean the URL immediately so it doesn't re-trigger on refresh
-    window.history.replaceState({}, '', window.location.pathname);
-
-    // Use relative URL so it goes through nginx → backend (works in both dev and prod)
-    fetch(`/auth/exchange?token=${encodeURIComponent(requestToken)}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.status === 'success') {
-          console.log('HDFC Sky connected successfully');
-          setConnected(true);
-        } else {
-          console.error('Token exchange failed:', data.message);
-        }
-      })
-      .catch((err) => console.error('Token exchange error:', err));
-  }, []);
+  // (HDFC Sky OAuth callback handler removed 2026-06-11 — broker retired.
+  //  Zerodha's request_token is handled server-side at /auth/zerodha/callback,
+  //  which forwards only an opaque ?zerodha_callback= id to this page.)
 
   // Check broker auth connection — single source of truth, 5s poll matches Navbar
   useEffect(() => {
@@ -433,7 +418,7 @@ export default function Home() {
   };
 
   const handleTimeframeChange = async (newTf: string) => {
-    if (strategyStatus?.activeTrades > 0) {
+    if ((strategyStatus?.activeTrades ?? 0) > 0) {
       alert("❌ Cannot change timeframe while trades are active. Please square off first.");
       return;
     }

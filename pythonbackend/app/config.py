@@ -10,10 +10,7 @@ DATA_DIR = BACKEND_ROOT / "data"
 load_dotenv(BACKEND_ROOT / ".env")
 
 PORT = int(os.getenv("PORT", "8000"))
-HDFC_BASE_URL = "https://developer.hdfcsky.com/oapi/v1"
-HDFC_API_KEY = os.getenv("HDFC_API_KEY", "")
-HDFC_API_SECRET = os.getenv("HDFC_API_SECRET", "")
-HDFC_ACCESS_TOKEN = os.getenv("HDFC_ACCESS_TOKEN") or None
+# (HDFC Sky configuration removed 2026-06-11 — broker fully retired.)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -27,6 +24,7 @@ CORS_ORIGINS = [
     "https://www.cbamoon.com",
     "http://72.60.202.180",
     "http://72.60.202.180:3000",
+    "https://72.60.202.180",
 ]
 
 # Fyers Configuration
@@ -60,10 +58,8 @@ def update_env_file(updates: dict[str, str]):
         f.writelines(lines)
         
     # Reload variables into global scope
-    global FYERS_CLIENT_ID, FYERS_SECRET_KEY, ZERODHA_API_KEY, ZERODHA_API_SECRET, HDFC_API_KEY, HDFC_API_SECRET
+    global FYERS_CLIENT_ID, FYERS_SECRET_KEY, ZERODHA_API_KEY, ZERODHA_API_SECRET
     if "FYERS_CLIENT_ID" in updates: FYERS_CLIENT_ID = updates["FYERS_CLIENT_ID"]
     if "FYERS_SECRET_KEY" in updates: FYERS_SECRET_KEY = updates["FYERS_SECRET_KEY"]
     if "ZERODHA_API_KEY" in updates: ZERODHA_API_KEY = updates["ZERODHA_API_KEY"]
     if "ZERODHA_API_SECRET" in updates: ZERODHA_API_SECRET = updates["ZERODHA_API_SECRET"]
-    if "HDFC_API_KEY" in updates: HDFC_API_KEY = updates["HDFC_API_KEY"]
-    if "HDFC_API_SECRET" in updates: HDFC_API_SECRET = updates["HDFC_API_SECRET"]
