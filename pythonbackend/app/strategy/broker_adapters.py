@@ -31,20 +31,6 @@ class BaseBrokerAdapter(ABC):
         pass
 
 
-class HDFCSkyAdapter(BaseBrokerAdapter):
-    """HDFC Sky Broker Adapter."""
-
-    async def fetch_straddle_candles(self) -> list[dict[str, Any]]:
-        # TODO: Implement actual HDFC Sky API calls here.
-        # This will be wired up to app/models/hdfc_sky_model.py
-        logger.debug("HDFCSkyAdapter: fetch_straddle_candles called (placeholder)")
-        return []
-    async def fetch_historical_candles(
-        self, from_dt: datetime, to_dt: datetime
-    ) -> list[dict[str, Any]]:
-        return []
-
-
 class ZerodhaAdapter(BaseBrokerAdapter):
     """Zerodha Kite Broker Adapter."""
 
@@ -104,13 +90,11 @@ class FyersAdapter(BaseBrokerAdapter):
 
 
 def get_broker_adapter(broker_type: BrokerType, config: Any) -> BaseBrokerAdapter:
-    """Factory method to get the correct broker adapter."""
-    if broker_type == BrokerType.HDFC_SKY:
-        return HDFCSkyAdapter(config)
-    elif broker_type == BrokerType.ZERODHA:
+    """Factory method to get the correct broker adapter.
+    (HDFC Sky adapter removed 2026-06-11 — was an unimplemented placeholder.)"""
+    if broker_type == BrokerType.ZERODHA:
         return ZerodhaAdapter(config)
-    elif broker_type == BrokerType.FYERS:
+    if broker_type == BrokerType.FYERS:
         return FyersAdapter(config)
-    else:
-        logger.warning(f"Unknown broker type {broker_type}, defaulting to HDFC Sky")
-        return HDFCSkyAdapter(config)
+    logger.warning(f"Unknown broker type {broker_type}, defaulting to Fyers (data broker)")
+    return FyersAdapter(config)

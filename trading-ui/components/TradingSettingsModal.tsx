@@ -14,7 +14,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
     // Broker API Settings
     brokerApiKey: '',
     brokerSecret: '',
-    brokerName: 'HDFC Sky',
+    brokerName: 'Zerodha',
     brokerUserId: '',
     
     // TradingView API Settings  
@@ -154,13 +154,10 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                       onChange={(e) => handleInputChange('brokerName', e.target.value)}
                       className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white focus:outline-none focus:border-blue-500"
                     >
-                      <option value="HDFC Sky">HDFC Sky</option>
+                      {/* Only brokers the backend actually supports
+                          (HDFC Sky + placeholder brokers removed 2026-06-11) */}
                       <option value="Zerodha">Zerodha Kite</option>
                       <option value="Fyers">Fyers</option>
-                      <option value="Upstox">Upstox</option>
-                      <option value="AngelOne">Angel One</option>
-                      <option value="IIFL">IIFL Securities</option>
-                      <option value="5Paisa">5Paisa</option>
                     </select>
                   </div>
 
@@ -188,20 +185,6 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                         className="inline-block px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-md text-sm transition-colors"
                       >
                         🚀 Connect Zerodha
-                      </a>
-                    </div>
-                  )}
-
-                  {settings.brokerName === 'HDFC Sky' && (
-                    <div className="p-3 bg-gray-800 border border-gray-700 rounded-md">
-                      <p className="text-sm text-gray-400 mb-3">
-                        Connect your HDFC Sky account for zero-brokerage trades.
-                      </p>
-                      <a 
-                        href="/auth/login"
-                        className="inline-block px-4 py-2 bg-gray-600 hover:bg-gray-700 text-white rounded-md text-sm transition-colors"
-                      >
-                        🚀 Connect HDFC Sky
                       </a>
                     </div>
                   )}

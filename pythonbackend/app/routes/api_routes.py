@@ -11,12 +11,15 @@ from fastapi import APIRouter, Body, Query
 from fastapi.responses import JSONResponse
 
 from app.config import DATA_DIR
-from app.models import auth_model, fyers_model, zerodha_model
-from app.models.auth_model import get_access_token, is_connected
-from app.models.hdfc_sky_model import (
-    fetch_nifty_intraday as fetch_hdfc_intraday,
-    fetch_nifty_option_chain,
-)
+from app.models import fyers_model, zerodha_model
+
+
+def is_connected() -> bool:
+    """Broker connectivity for market API payloads — Fyers/Zerodha only
+    (HDFC Sky removed 2026-06-11)."""
+    return (fyers_model._access_token is not None) or (
+        zerodha_model._access_token is not None
+    )
 from app.models.indicator_model import (
     build_straddle_candle,
     calc_delta,
@@ -385,34 +388,8 @@ async def strike_detail(strike: float = Query(...), ce_ltp: float = Query(...), 
 async def resolve_strike_detail_indicators(strike: float) -> tuple[dict[str, float | None], str]:
     cached = await read_last_close_snapshot()
 
-    # Prefer true selected-strike CE+PE candles from HDFC Sky when available.
-    if is_connected() and get_access_token():
-        try:
-            spot_price = _to_float((cached or {}).get("spotPrice"))
-            try:
-                nifty = await asyncio.wait_for(fetch_nifty_data(), timeout=5)
-                if nifty and nifty.get("lastPrice"):
-                    spot_price = _to_float(nifty.get("lastPrice")) or spot_price
-            except Exception:
-                pass
-
-            chain = await asyncio.wait_for(
-                fetch_nifty_option_chain(spot_price, 0, strike),
-                timeout=15,
-            )
-            rows = chain.get("data") or []
-            selected_row = resolve_chain_row_for_strike(rows, strike)
-            if selected_row:
-                candles = build_combined_premium_candles(
-                    selected_row,
-                    chain.get("candleArrays") if isinstance(chain.get("candleArrays"), dict) else {},
-                )
-                row_indicators = normalize_indicators(calculate_all_from_candles(candles))
-                if has_indicator_values(row_indicators):
-                    return row_indicators, "strike_candles"
-        except Exception as err:
-            print(f"Could not calculate selected strike indicators for {strike:g}: {err}")
-
+    # (HDFC Sky option-chain branch removed 2026-06-11 — it was dead code
+    # gated on an HDFC connection that no longer exists.)
     cached_indicators = select_cached_indicators(cached, strike, allow_global=False)
     if has_indicator_values(cached_indicators):
         return cached_indicators, "cached_strike"
@@ -471,46 +448,6 @@ def centered_strike_window(strike_prices: list[float], center_strike: float, rad
         end = len(strike_prices)
 
     return strike_prices[start:end][:window_size]
-
-
-def build_combined_premium_candles(
-    option_row: dict[str, Any],
-    candle_arrays: dict[str, dict[str, Any]] | None,
-) -> list[dict[str, Any]]:
-    candle_arrays = candle_arrays or {}
-    ce_symbol = ((option_row or {}).get("CE") or {}).get("tradingsymbol") or ((option_row or {}).get("CE") or {}).get("symbol")
-    pe_symbol = ((option_row or {}).get("PE") or {}).get("tradingsymbol") or ((option_row or {}).get("PE") or {}).get("symbol")
-    
-    ce_val = candle_arrays.get(ce_symbol)
-    ce_candles = ce_val.get("candles") if isinstance(ce_val, dict) else ce_val
-    
-    pe_val = candle_arrays.get(pe_symbol)
-    pe_candles = pe_val.get("candles") if isinstance(pe_val, dict) else pe_val
-    
-    if not ce_candles or not pe_candles:
-        return []
-
-    # Map PE candles by date for O(1) lookup
-    pe_map = {c.get("date"): c for c in pe_candles if c.get("date")}
-    
-    combined: list[dict[str, Any]] = []
-    
-    # STRICT TIMESTAMP ALIGNMENT: Only combine if both legs exist for the exact same second
-    for ce in ce_candles:
-        ce_date = ce.get("date")
-        if not ce_date:
-            continue
-            
-        pe = pe_map.get(ce_date)
-        if pe:
-            try:
-                # build_straddle_candle handles the OHLC combination logic
-                combined.append(build_straddle_candle({"ce": ce, "pe": pe, "datetime": ce_date}))
-            except ValueError:
-                continue
-
-    return combined
-
 
 
 def calculate_combined_iv(
