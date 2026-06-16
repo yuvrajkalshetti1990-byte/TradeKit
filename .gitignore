@@ -99,3 +99,6 @@ pythonbackend/data/capture/
 
 # ── Parity report output (generated artifacts) ────────────────
 pythonbackend/parity/reports/
+
+# ── Graphify knowledge-graph output (generated; regenerate via /graphify) ──
+graphify-out/
