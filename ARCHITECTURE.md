@@ -257,6 +257,19 @@ Historical note retained. As of 2026-06-07, `api_routes.py` hard-fails `GET /api
 ### R8 — Broker account/routing readiness is config/readiness only
 `broker_account_routes.py`, `broker_registry.py`, and `zerodha_resolver.py` are architecture-relevant current files. They must stay broker-auth/readiness/routing documentation and storage paths until an approved execution workflow exists. Current architecture still treats true LIVE broker execution as blocked.
 
+### R9 — LIVE-6B Preflight Blast-Radius and Ownership Boundary
+Derived from a graphify call-graph trace (graph `built_at_commit=c0a67cc`, current repo code). Ownership boundaries below are graph-confirmed. This documents structure only — it does **not** authorize real submit, which remains blocked behind the env gate + confirmation phrase.
+
+1. **Preflight-only isolation (read-only).** `live6b_manual_submit.run_preflight_only` → `zerodha_live_adapter.run_ltp_preflight` → `option_ltp.run_ltp_preflight_orchestrated` → `fetch_option_ltp` / `fetch_option_ltp_zerodha`. The transitive closure from `run_preflight_only` has **no edge** to `place_order`, `cancel_order`, `submit_manual_test_limit_order`, `cancel_manual_test_order`, or `init_db` / live DB-write helpers. The preflight path performs no live DB mutation (`init_db` appears only under `run_submit` / `run_cancel`).
+
+2. **FYERS symbol blast radius — FYERS-only.** `build_fyers_symbol()` (`app/strategy/data_engine.py`) has high fan-in (42 callers): strategy runtime (`strategy_runner` start/start_ws/tick_update/acquire_broker_option_open + `data_engine.fetch_strike_candles`), routes (strategy/manual-trade/auto-strike/market-data-health/symbol-validate), replay (5 modules), `resolver.FyersInstrumentResolver`, readiness, and the FYERS LTP provider `fetch_option_ltp`. It does **not** feed Zerodha order-candidate creation — `fetch_option_ltp_zerodha` does not call it.
+
+3. **Zerodha resolver boundary (shared node).** `resolve_zerodha_instrument()` (`app/adapters/zerodha_resolver.py`) is the single node shared across the read-only and order-capable boundary. Read-only callers: `fetch_option_ltp_zerodha`, `resolver_readiness`, `check_broker_readiness.resolve_one`, `routes.resolve_zerodha_option`, `resolver.resolve_for_broker`. Order-capable callers (locked): `zerodha_live_adapter.place_order`, `submit_manual_test_limit_order`, `zerodha_dry_run.build_dry_run_order`. It is read-only itself (instrument-master lookup → `BrokerInstrumentRef`: tradingsymbol / instrument_token / lot_size / tick_size). Any change requires resolver + preflight + submit test coverage.
+
+4. **Far-safe shared logic (single-sourced).** `_far_safe_limit_block()` (`app/services/option_ltp.py`, which internally uses `_fill_risk_pct()`, `_far_safe_explanation()`, `_tick_align_down()`) is called by **both** `fetch_option_ltp` (FYERS) and `fetch_option_ltp_zerodha`. The far-safe BUY-LIMIT proposal, fill-risk classification, and tick alignment are single-sourced across both providers. Any change requires both FYERS and Zerodha LTP test coverage.
+
+5. **Testing implications.** `build_fyers_symbol` → `test_build_fyers_symbol.py`, `test_option_ltp_provider.py` (symbol-gen) + restart/replay parity (feeds strategy data). Far-safe helpers → `test_far_safe_limit.py`, `test_option_ltp_fallback.py`, `test_option_ltp_provider.py` (tick), `test_option_ltp_phase2.py`, `test_live6b_ltp_preflight.py`. Zerodha resolver → `test_zerodha_resolver.py`, `test_broker_adapter_contracts.py`, `test_option_ltp_fallback.py`, `test_broker_readiness_check.py`, `test_zerodha_dry_run.py`, `test_live6b_manual_submit.py`. Preflight isolation → `test_live6b_ltp_preflight.py::TestSafety` (no order API, no StrategyRunner import, no DB write on NO-GO).
+
 ---
 
 ## 6. Pine Parity Risk Register
@@ -336,4 +349,4 @@ Every step above ships independently. None of them touch Pine logic.
 - **When you change Pine-touching code:** update §6 (parity risk register) and re-run `pythonbackend/parity/test_restart_parity.py`.
 - **When you discover a new risk:** add it to §5 with severity (CRITICAL / HIGH / MED) and a fix owner.
 
-Last verified against repo state: 2026-06-07.
+Last verified against repo state: 2026-06-16 (R9 added from graphify trace at commit c0a67cc).
