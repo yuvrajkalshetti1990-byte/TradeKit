@@ -421,6 +421,7 @@ MANUAL_SUBMIT_LTP_SYMBOL_EXPIRED = "LTP_SYMBOL_EXPIRED"
 MANUAL_SUBMIT_LTP_TOKEN_MISSING = "LTP_TOKEN_MISSING"
 MANUAL_SUBMIT_LTP_NOT_FRESH = "LTP_NOT_FRESH"
 MANUAL_SUBMIT_LTP_TICK_NOT_ALIGNED = "LTP_TICK_NOT_ALIGNED"
+MANUAL_SUBMIT_LTP_FAR_SAFE_UNAVAILABLE = "LTP_FAR_SAFE_UNAVAILABLE"
 
 # ── Cancel rejection codes ────────────────────────────────────────────────────
 MANUAL_CANCEL_DISABLED = "MANUAL_CANCEL_DISABLED"
@@ -533,10 +534,15 @@ async def run_ltp_preflight(
         STATUS_SYMBOL_NOT_FOUND: MANUAL_SUBMIT_LTP_SYMBOL_NOT_FOUND,
         STATUS_TOKEN_MISSING: MANUAL_SUBMIT_LTP_TOKEN_MISSING,
     }
+    far_safe_limit = ltp_result.get("proposedFarSafeLimit")
     if status in _STATUS_TO_REASON:
         reason = _STATUS_TO_REASON[status]
     elif not fresh:
         reason = MANUAL_SUBMIT_LTP_NOT_FRESH
+    elif fresh and far_safe_limit is None:
+        # LTP proven fresh, but the option is too low-priced to build a
+        # should-not-fill BUY-LIMIT above zero. Honest NO-GO, not a tick error.
+        reason = MANUAL_SUBMIT_LTP_FAR_SAFE_UNAVAILABLE
     elif tick_aligned is False:
         reason = MANUAL_SUBMIT_LTP_TICK_NOT_ALIGNED
     else:

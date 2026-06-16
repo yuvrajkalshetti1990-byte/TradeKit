@@ -424,11 +424,12 @@ class TestZerodhaFallback:
             f"Zerodha symbol must NOT be FYERS-format 'NSE:NIFTY...', got: {ps!r}"
         )
 
-    def test_zerodha_far_safe_limit_10_ticks_below(self):
-        """proposedFarSafeLimit = ltp − 10 ticks, tick-aligned down."""
+    def test_zerodha_far_safe_limit_percentage_aware(self):
+        """proposedFarSafeLimit = ltp − max(5%·ltp, ₹5, 20 ticks), tick-aligned down."""
         ltp = 120.5
         tick = 0.05
-        expected_limit = math.floor((ltp - 10 * tick) / tick) * tick
+        distance_target = max(0.05 * ltp, 5.0, 20 * tick)  # 6.025 (5% dominates)
+        expected_limit = math.floor((ltp - distance_target) / tick) * tick  # 114.45
         mock_ref = _mock_zerodha_ref()
         mock_kite = _mock_kite_quote(_ZERODHA_PROVIDER_SYMBOL, ltp=ltp)
 
@@ -446,6 +447,9 @@ class TestZerodhaFallback:
 
         assert result["proposedFarSafeLimit"] == pytest.approx(expected_limit)
         assert result["tickAligned"] is True
+        # Meaningfully below market, honestly classified.
+        assert result["fillRiskAssessment"] == "FAR_SAFE_RESTING"
+        assert result["distanceBelowPercent"] >= 3.0
 
     def test_zerodha_market_closed_returns_market_closed(self):
         """Market not NORMAL_OPEN → STATUS_MARKET_CLOSED, fresh=False."""

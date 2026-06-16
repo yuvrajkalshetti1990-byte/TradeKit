@@ -52,8 +52,22 @@ _LIVE_SESSION_STATES = frozenset({"NORMAL_OPEN"})
 
 # Default options tick for NIFTY/BANKNIFTY when master is unavailable
 _DEFAULT_TICK = 0.05
-# Far-safe distance = N ticks below LTP
-_FAR_SAFE_TICKS_BELOW = 10
+
+# Far-safe BUY-LIMIT proposal for the supervised LIVE-6B "should-not-fill" test.
+# The resting limit must sit MEANINGFULLY below LTP. A fixed tick offset alone
+# (old behaviour: 10 ticks = ₹0.50) is near-market for a high-premium option
+# (e.g. ₹277 LTP → ₹276.75, which would likely fill). Distance below LTP is the
+# DEEPEST of three floors — a % of LTP, an absolute ₹ floor, and a minimum tick
+# count — then rounded DOWN to the tick grid.
+_FAR_SAFE_PCT = 0.05          # at least 5% below LTP
+_FAR_SAFE_ABS_FLOOR = 5.0     # at least ₹5 below LTP
+_FAR_SAFE_MIN_TICKS = 20      # at least 20 ticks below LTP
+_REASON_FAR_SAFE_UNAVAILABLE = "FAR_SAFE_LIMIT_UNAVAILABLE"
+
+# fillRiskAssessment buckets, by distance-below-LTP percentage.
+_FILL_RISK_NEAR_MARKET = "FILL_LIKELY_NEAR_MARKET"   # < 1%
+_FILL_RISK_POSSIBLE = "FILL_POSSIBLE"                # 1% .. < 3%
+_FILL_RISK_FAR_SAFE = "FAR_SAFE_RESTING"             # >= 3%
 
 # Phase 2: exchange-timestamp freshness. If the provider supplies the exchange
 # last-trade time, an LTP older than this (during NORMAL_OPEN) is STALE even
@@ -131,13 +145,22 @@ def _operator_message(status: str) -> str:
     return _OPERATOR_MESSAGES.get(status, "LTP not proven — see freshnessReason.")
 
 
-def _far_safe_explanation(ltp: float, proposed: float, ticks: int, tick: float) -> str:
-    return (
-        f"Far-safe limit = LTP {ltp} minus {ticks} ticks (tick size {tick}) "
-        f"= {proposed}, aligned down to the tick grid. It sits deep below the "
-        "market so a resting BUY LIMIT should NOT fill. This is a safety "
-        "proposal for the supervised test — NOT a trading decision."
+def _far_safe_explanation(
+    ltp: float, proposed: float, distance: float, pct: float, tick: float, risk: str
+) -> str:
+    """Honest, risk-aware explanation. Never claims 'should not fill' for a
+    near-market price."""
+    base = (
+        f"Proposed BUY-LIMIT {proposed} (tick {tick}) is {distance} below LTP "
+        f"{ltp} ({pct}%). "
     )
+    if risk == _FILL_RISK_FAR_SAFE:
+        verdict = "Far-safe resting limit, unlikely to fill under normal spread."
+    elif risk == _FILL_RISK_POSSIBLE:
+        verdict = "Only moderately below market — fill is POSSIBLE, not far-safe."
+    else:
+        verdict = "Near-market, likely to fill — NOT a safe should-not-fill price."
+    return base + verdict + " Safety proposal for the supervised test — NOT a trading decision."
 
 
 def _exchange_age_fields(
@@ -212,13 +235,66 @@ def _tick_align_down(price: float, tick: float) -> float:
     return math.floor(price / tick) * tick
 
 
-def _fill_risk(ltp: float, limit: float) -> str:
-    ratio = limit / ltp if ltp > 0 else 0.0
-    if ratio >= 0.98:
-        return "FILL_LIKELY_NEAR_MARKET"
-    if ratio >= 0.90:
-        return "FILL_UNLIKELY_FAR_SAFE"
-    return "FILL_VERY_UNLIKELY"
+def _fill_risk_pct(distance_below_percent: float) -> str:
+    """Classify fill risk by how far below LTP the limit sits (explicit, tested)."""
+    if distance_below_percent < 1.0:
+        return _FILL_RISK_NEAR_MARKET
+    if distance_below_percent < 3.0:
+        return _FILL_RISK_POSSIBLE
+    return _FILL_RISK_FAR_SAFE
+
+
+def _far_safe_limit_block(ltp: float, tick_size: float) -> dict[str, Any]:
+    """Build the far-safe BUY-LIMIT proposal fields for a proven, positive LTP.
+
+    Pure read-only math — no DB, no network, no order. Distance below LTP is the
+    DEEPEST of (% of LTP, absolute ₹ floor, min ticks), rounded down to the tick
+    grid. Returns the limit fields on success; on a too-low LTP that cannot yield
+    a should-not-fill price above zero, returns proposedFarSafeLimit=None with
+    fillRiskAssessment=FAR_SAFE_LIMIT_UNAVAILABLE (caller treats as NO-GO).
+    """
+    eff_tick = tick_size if tick_size and tick_size > 0 else _DEFAULT_TICK
+    if not isinstance(ltp, (int, float)) or ltp <= 0:
+        distance_target = _FAR_SAFE_ABS_FLOOR
+        proposed = None
+    else:
+        distance_target = max(
+            _FAR_SAFE_PCT * ltp, _FAR_SAFE_ABS_FLOOR, _FAR_SAFE_MIN_TICKS * eff_tick
+        )
+        proposed = _tick_align_down(ltp - distance_target, eff_tick)
+
+    if proposed is None or proposed <= 0:
+        return {
+            "tickSize": eff_tick,
+            "proposedFarSafeLimit": None,
+            "tickAligned": False,
+            "distanceBelowLtp": None,
+            "distanceBelowPercent": None,
+            "fillRiskAssessment": _REASON_FAR_SAFE_UNAVAILABLE,
+            "farSafeLimitExplanation": (
+                f"Cannot build a far-safe BUY-LIMIT above zero for LTP {ltp} "
+                f"(needs at least {round(distance_target, 4)} below LTP). "
+                f"{_REASON_FAR_SAFE_UNAVAILABLE}. Safety proposal only — NOT a trading decision."
+            ),
+            "farSafeLimitReason": _REASON_FAR_SAFE_UNAVAILABLE,
+        }
+
+    distance = round(ltp - proposed, 6)
+    pct = round(distance / ltp * 100.0, 4)
+    tick_ratio = proposed / eff_tick
+    tick_aligned = abs(tick_ratio - round(tick_ratio)) < 1e-6
+    risk = _fill_risk_pct(pct)
+    return {
+        "tickSize": eff_tick,
+        "proposedFarSafeLimit": proposed,
+        "tickAligned": tick_aligned,
+        "distanceBelowLtp": distance,
+        "distanceBelowPercent": pct,
+        "fillRiskAssessment": risk,
+        "farSafeLimitExplanation": _far_safe_explanation(
+            ltp, proposed, distance, pct, eff_tick, risk),
+        "farSafeLimitReason": None,
+    }
 
 
 # ── FYERS option LTP provider ─────────────────────────────────────────────────
@@ -466,13 +542,9 @@ def fetch_option_ltp(
         result.update(exch_fields)
         return result
 
-    # ── Proposed far-safe limit ───────────────────────────────────────────────
-    eff_tick = tick_size if tick_size and tick_size > 0 else _DEFAULT_TICK
-    proposed_limit = _tick_align_down(ltp - _FAR_SAFE_TICKS_BELOW * eff_tick, eff_tick)
-    proposed_limit = max(proposed_limit, eff_tick)  # never below 1 tick
-    distance = round(ltp - proposed_limit, 6)
-    tick_ratio = proposed_limit / eff_tick
-    tick_aligned = abs(tick_ratio - round(tick_ratio)) < 1e-6
+    # ── Proposed far-safe limit (percentage/absolute/tick-aware) ──────────────
+    fs = _far_safe_limit_block(ltp, tick_size)
+    fs_warnings = warnings + ([fs["farSafeLimitReason"]] if fs.get("farSafeLimitReason") else [])
 
     return {
         "status": STATUS_READY,
@@ -488,16 +560,16 @@ def fetch_option_ltp(
         ),
         "source": SOURCE_FYERS_REST,
         "sessionState": session_state,
-        "tickSize": eff_tick,
-        "proposedFarSafeLimit": proposed_limit,
-        "tickAligned": tick_aligned,
-        "distanceBelowLtp": distance,
-        "fillRiskAssessment": _fill_risk(ltp, proposed_limit),
-        "farSafeLimitExplanation": _far_safe_explanation(
-            ltp, proposed_limit, _FAR_SAFE_TICKS_BELOW, eff_tick),
+        "tickSize": fs["tickSize"],
+        "proposedFarSafeLimit": fs["proposedFarSafeLimit"],
+        "tickAligned": fs["tickAligned"],
+        "distanceBelowLtp": fs["distanceBelowLtp"],
+        "distanceBelowPercent": fs["distanceBelowPercent"],
+        "fillRiskAssessment": fs["fillRiskAssessment"],
+        "farSafeLimitExplanation": fs["farSafeLimitExplanation"],
         "operatorMessage": "LTP proven fresh from FYERS REST during NORMAL_OPEN.",
         **exch_fields,
-        "warnings": warnings,
+        "warnings": fs_warnings,
     }
 
 
@@ -773,12 +845,8 @@ def fetch_option_ltp_zerodha(
         return result
 
     ltp = float(ltp_raw)
-    eff_tick = tick_size if tick_size and tick_size > 0 else _DEFAULT_TICK
-    proposed_limit = _tick_align_down(ltp - _FAR_SAFE_TICKS_BELOW * eff_tick, eff_tick)
-    proposed_limit = max(proposed_limit, eff_tick)
-    distance = round(ltp - proposed_limit, 6)
-    tick_ratio = proposed_limit / eff_tick
-    tick_aligned = abs(tick_ratio - round(tick_ratio)) < 1e-6
+    fs = _far_safe_limit_block(ltp, tick_size)
+    fs_warnings = warnings + ([fs["farSafeLimitReason"]] if fs.get("farSafeLimitReason") else [])
 
     return {
         "status": STATUS_READY,
@@ -794,19 +862,19 @@ def fetch_option_ltp_zerodha(
         ),
         "source": SOURCE_ZERODHA_REST,
         "sessionState": session_state,
-        "tickSize": eff_tick,
-        "proposedFarSafeLimit": proposed_limit,
-        "tickAligned": tick_aligned,
-        "distanceBelowLtp": distance,
-        "fillRiskAssessment": _fill_risk(ltp, proposed_limit),
-        "farSafeLimitExplanation": _far_safe_explanation(
-            ltp, proposed_limit, _FAR_SAFE_TICKS_BELOW, eff_tick),
+        "tickSize": fs["tickSize"],
+        "proposedFarSafeLimit": fs["proposedFarSafeLimit"],
+        "tickAligned": fs["tickAligned"],
+        "distanceBelowLtp": fs["distanceBelowLtp"],
+        "distanceBelowPercent": fs["distanceBelowPercent"],
+        "fillRiskAssessment": fs["fillRiskAssessment"],
+        "farSafeLimitExplanation": fs["farSafeLimitExplanation"],
         "operatorMessage": "LTP proven fresh from Zerodha REST during NORMAL_OPEN.",
         # Phase 2 same-account assertion inputs (no secrets — last 4 only):
         "zerodhaCredsSource": creds_source,
         "zerodhaApiKeyLast4": (api_key[-4:] if api_key else None),
         **exch_fields,
-        "warnings": warnings,
+        "warnings": fs_warnings,
     }
 
 

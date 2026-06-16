@@ -364,7 +364,7 @@ class TestReadyOnlyWhenFresh:
 
 class TestProposedLimitTickAlignment:
     def test_proposed_limit_is_tick_aligned(self):
-        from app.services.option_ltp import fetch_option_ltp, _DEFAULT_TICK, _FAR_SAFE_TICKS_BELOW
+        from app.services.option_ltp import fetch_option_ltp, _DEFAULT_TICK, _FAR_SAFE_MIN_TICKS
         ltp = 123.70
         expected_symbol = "NSE:NIFTY2661224000CE"
         row = _make_symbol_row(tick_size=0.05)

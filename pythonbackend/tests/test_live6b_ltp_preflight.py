@@ -191,7 +191,8 @@ class TestRunLtpPreflightStandalone:
                 underlying=_UNDERLYING, expiry=_EXPIRY_FUTURE, strike=_STRIKE, option_type=_OT,
             )
         assert result["go"] is False
-        assert result["reason"] == zla.MANUAL_SUBMIT_LTP_NOT_PROVEN
+        # LTP proven fresh but no usable far-safe limit -> specific honest reason.
+        assert result["reason"] == zla.MANUAL_SUBMIT_LTP_FAR_SAFE_UNAVAILABLE
 
     @pytest.mark.asyncio
     async def test_tick_not_aligned_returns_no_go(self):
