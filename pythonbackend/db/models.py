@@ -428,19 +428,36 @@ async def load_all_row_risk_controls() -> dict[str, dict]:
     return out
 
 
-async def load_trade_history(strike_price: float = None, limit: int = None) -> list[dict]:
-    """Load trade history from the database."""
+async def load_trade_history(
+    strike_price: float = None, limit: int = None, date: str = None
+) -> list[dict]:
+    """Load trade history from the database.
+
+    Args:
+        strike_price: optional filter by strike.
+        limit: optional row cap (most recent first).
+        date: optional filter by IST trading date string ("YYYY-MM-DD"), matched
+            against the `trades.date` column. Used by the consecutive-loss risk
+            switch to scope the streak to the current session. Additive and
+            backward compatible — existing callers that omit it are unaffected.
+    """
     async with get_db_connection() as db:
         query = "SELECT * FROM trades"
+        clauses = []
         params = []
         if strike_price:
-            query += " WHERE strike_price = ?"
+            clauses.append("strike_price = ?")
             params.append(strike_price)
+        if date:
+            clauses.append("date = ?")
+            params.append(date)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY entry_time DESC"
         if limit:
             query += " LIMIT ?"
             params.append(limit)
-        
+
         async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]

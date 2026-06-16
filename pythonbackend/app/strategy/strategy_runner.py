@@ -149,6 +149,32 @@ def _make_mtm_default_state() -> dict[str, Any]:
     }
 
 
+def _trailing_closed_loss_streak(trades_desc: list[dict]) -> int:
+    """Count trailing consecutive CLOSED losing trades from a most-recent-first list.
+
+    Pure function (no DB/clock) so the consecutive-loss kill switch is unit-testable.
+
+    Rules:
+      - Input must be ordered most-recent-first (entry_time DESC).
+      - Only CLOSED trades carry a realized result. Active/open trades are skipped
+        (their realized P&L is not yet known) — they neither extend nor reset the streak.
+      - A CLOSED trade with realized_pnl < 0 extends the streak; the first
+        win/breakeven CLOSED trade ends it.
+
+    The caller is responsible for scoping `trades_desc` to the current IST trading
+    day — this helper does no date filtering.
+    """
+    streak = 0
+    for t in trades_desc:
+        if (t.get("status") or "").upper() != "CLOSED":
+            continue  # active/open trade — no realized P&L yet, ignore
+        if (t.get("realized_pnl") or 0) < 0:
+            streak += 1
+        else:
+            break  # most recent realized result is a win/breakeven — streak ends
+    return streak
+
+
 class StrategyRunner:
     """
     Main strategy execution engine with per-strike state machines.
@@ -5120,19 +5146,28 @@ class StrategyRunner:
             await self.alert_engine.emit_critical_halt(msg)
             return True
             
-        # 2. Max Consecutive Losses
+        # 2. Max Consecutive Losses — scoped to the CURRENT IST trading day only.
+        #    Prior-day losses must never block a new session: the streak is computed
+        #    from today's CLOSED trades alone (mirrors the day-scoped daily-loss switch
+        #    above, which keys on per-day `banked`). The session date is the engine's
+        #    own IST trading date (`state.daily.date`, set in _process_bar), falling
+        #    back to IST wall-clock before the first bar of the day has processed.
         from db.models import load_trade_history
-        recent_trades = await load_trade_history(limit=cfg.max_consecutive_losses)
-        if len(recent_trades) >= cfg.max_consecutive_losses:
-            if all((t.get('realized_pnl') or 0) < 0 for t in recent_trades):
-                msg = f"RISK HALT: {cfg.max_consecutive_losses} consecutive losses reached"
-                logger.error(msg)
-                try:
-                    await self.alert_engine.send_alert(msg, "CRITICAL")
-                except Exception as _alert_err:
-                    logger.error(f"Alert delivery failed (non-fatal, halt still enforced): {_alert_err}")
-                return True
-                
+        today_str = self.state.daily.date or datetime.now(MARKET_TZ).date().isoformat()
+        today_trades = await load_trade_history(date=today_str)  # entry_time DESC
+        streak = _trailing_closed_loss_streak(today_trades)
+        if streak >= cfg.max_consecutive_losses:
+            msg = (
+                f"RISK HALT: {cfg.max_consecutive_losses} consecutive losses reached "
+                f"(today={today_str}, streak={streak})"
+            )
+            logger.error(msg)
+            try:
+                await self.alert_engine.send_alert(msg, "CRITICAL")
+            except Exception as _alert_err:
+                logger.error(f"Alert delivery failed (non-fatal, halt still enforced): {_alert_err}")
+            return True
+
         return False
 
     async def capture_drift(self, trade_id: str, event_type: str, live_price: float, live_time: datetime):
