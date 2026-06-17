@@ -202,7 +202,7 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
                 "label": label.value,
                 "strike": strike.strike_price,
                 "open": strike.day_open,
-                "openReliable": strike.day_open is not None,
+                "openReliable": strike.day_open_confirmed,
                 "dayOpenSource": strike.day_open_source,
                 "dayOpenTimestamp": strike.day_open_timestamp,
                 "dayOpenConfirmed": strike.day_open_confirmed,

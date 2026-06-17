@@ -883,7 +883,12 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 pe_day_open = d.get("peDayOpen") or 0
                 ltp_val     = d.get("close") or 0
                 day_open_val = d.get("dayOpen") or 0
-                open_reliable = bool(day_open_val)
+                # Reliability is governed by CONFIRMATION, not mere presence. A
+                # provisional/unconfirmed anchor (LIVE_TICK_0915_PROVISIONAL,
+                # OPEN_PENDING_*) must serialize openReliable=false even when a
+                # value exists. day_open_val itself stays presence-based below so
+                # the displayed regime/lead/T.TYPE are unchanged.
+                open_reliable = bool(d.get("dayOpenConfirmed", False))
                 ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
                 pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
                 _dom = "CE" if ce_gain >= pe_gain else "PE"
@@ -945,8 +950,12 @@ async def get_table_snapshot(index: str = "NIFTY"):
         ltp    = strike.close
         ce_ltp = strike.ce_close
         pe_ltp = strike.pe_close
-        open_reliable = strike.day_open is not None
-        day_open = strike.day_open if open_reliable else 0.0
+        # Reliability is governed by CONFIRMATION, not mere presence. The
+        # day_open VALUE used for regime/T.TYPE/lead stays presence-based
+        # (unchanged) — only the exposed openReliable flag and the open/change
+        # display fields follow confirmation.
+        open_reliable = strike.day_open_confirmed
+        day_open = strike.day_open if strike.day_open is not None else 0.0
         change = round(ltp - day_open, 2) if open_reliable else None
 
         ce_gain = round(ce_ltp - (strike.ce_day_open or 0.0), 2)
@@ -971,7 +980,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "ltp":          _r(ltp),
             "ce":           _r(ce_ltp),
             "pe":           _r(pe_ltp),
-            "open":              _r(strike.day_open),
+            "open":              _r(strike.day_open) if open_reliable else None,
             "openReliable":      open_reliable,
             "dayOpenSource":     strike.day_open_source,
             "dayOpenTimestamp":  strike.day_open_timestamp,

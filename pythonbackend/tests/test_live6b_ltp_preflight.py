@@ -117,6 +117,7 @@ def _submit_kwargs(**overrides) -> dict[str, Any]:
         source=zla.MANUAL_SUBMIT_SOURCE,
         master_path=FIXTURE,
         http_post=lambda u, h, d: (200, {"status": "success", "data": {"order_id": "K123"}}),
+        use_fresh_far_safe_limit=True,  # M1.1: submit uses the safe computed far-safe limit
     )
     base.update(overrides)
     return base
@@ -226,6 +227,7 @@ class TestLtpGateInSubmit:
         """When LTP is READY, the submit proceeds past the LTP gate to the broker call."""
         with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight",
                    return_value={"go": True, "reason": "LTP_PROVEN",
+                                 "selectedProvider": "FYERS",
                                  "ltpProof": _ltp_result()}):
             r = await zla.submit_manual_test_limit_order(**_submit_kwargs())
         # The test mock broker returns success
