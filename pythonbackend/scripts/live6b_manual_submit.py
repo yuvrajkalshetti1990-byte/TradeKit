@@ -129,6 +129,20 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--validity", default="DAY", choices=["DAY"],
                      help="DAY only")
 
+    # M1.1 safer-limit flags
+    p.add_argument("--use-fresh-far-safe-limit", action="store_true",
+                   help="Ignore --limit-price; submit at a fresh-preflight far-safe "
+                        "limit = LTP*(1 - far-safe-percent/100), tick-aligned. PREFERRED.")
+    p.add_argument("--far-safe-percent", type=float, default=30.0,
+                   help="Percent below LTP for --use-fresh-far-safe-limit (default 30.0)")
+    p.add_argument("--allow-manual-limit-override", action="store_true",
+                   help="Permit a manual --limit-price (still rejected if higher than the "
+                        "fresh far-safe limit / not FAR_SAFE_RESTING). Default: blocked.")
+
+    # DB-only status (read-only; no broker call)
+    p.add_argument("--status", metavar="LIVE_ORDER_ID",
+                   help="Read-only DB status for a live_order_id (no broker call)")
+
     # Cancel path
     p.add_argument("--cancel-live-order-id",
                    help="live_order_id to cancel (source=MANUAL_TEST_ONLY only)")
@@ -233,6 +247,9 @@ async def _run_preflight_only(args: argparse.Namespace) -> int:
 async def _run_submit(args: argparse.Namespace, api_key: str, access_token: str,
                       token_source: str = "UNSPECIFIED") -> int:
     # CLI-level hard rejections (before calling the adapter).
+    # --use-fresh-far-safe-limit computes the price internally; --limit-price optional then.
+    if args.limit_price is None and args.use_fresh_far_safe_limit:
+        args.limit_price = 0.0
     if args.side != "BUY":
         _die("SELL is not allowed in LIVE-6B")
     if args.limit_price is None:
@@ -284,6 +301,9 @@ async def _run_submit(args: argparse.Namespace, api_key: str, access_token: str,
         confirmation=args.confirm,
         source=MANUAL_SUBMIT_SOURCE,
         token_source=token_source,
+        use_fresh_far_safe_limit=args.use_fresh_far_safe_limit,
+        far_safe_percent=args.far_safe_percent,
+        allow_manual_limit_override=args.allow_manual_limit_override,
     )
 
     print(json.dumps(result, indent=2, default=str))
@@ -338,6 +358,43 @@ async def _run_cancel(args: argparse.Namespace, api_key: str, access_token: str)
     return 1
 
 
+_OPEN_STATES = (
+    "CREATED", "SUBMITTING", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED",
+    "CANCEL_REQUESTED", "MODIFY_REQUESTED", "UNKNOWN", "RECONCILIATION_REQUIRED",
+)
+
+
+async def _run_status(live_order_id: str) -> int:
+    """DB-only read-only status for a live_order_id. No broker call, no mutation."""
+    from db.database import get_db_connection
+    async with get_db_connection() as db:
+        async with db.execute("SELECT * FROM live_orders WHERE id=?", (live_order_id,)) as c:
+            row = await c.fetchone()
+        if row is None:
+            print(f"live_order_id {live_order_id} NOT FOUND")
+            return 1
+        o = dict(row)
+        async with db.execute(
+            "SELECT side,fill_qty,fill_price,fill_time,source FROM broker_fills WHERE live_order_id=?",
+            (live_order_id,)) as c:
+            fills = [dict(r) for r in await c.fetchall()]
+        ph = ", ".join("?" for _ in _OPEN_STATES)
+        async with db.execute(
+            f"SELECT COUNT(*) FROM live_orders WHERE status IN ({ph})", _OPEN_STATES) as c:
+            open_count = (await c.fetchone())[0]
+        async with db.execute(
+            "SELECT COUNT(*) FROM live_orders WHERE reconciliation_status='RECONCILIATION_REQUIRED'") as c:
+            recon_count = (await c.fetchone())[0]
+    print("--- LIVE-6B STATUS (DB-only, read-only) ---")
+    for k in ("id", "broker_order_id", "status", "broker_status", "filled_qty",
+              "avg_fill_price", "filled_at", "reconciliation_status", "reconciliation_reason"):
+        print(f"  {k:22}: {o.get(k)}")
+    print(f"  broker_fills           : {len(fills)} {fills if fills else ''}")
+    print(f"  open_orders (all)      : {open_count}")
+    print(f"  reconciliation_required: {recon_count}")
+    return 0
+
+
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
@@ -345,6 +402,10 @@ def main() -> int:
     # Preflight-only: read-only, no confirmation required, no creds required.
     if args.preflight_only:
         return asyncio.run(_run_preflight_only(args))
+
+    # DB-only status: read-only, no confirmation/creds, no broker call.
+    if args.status:
+        return asyncio.run(_run_status(args.status))
 
     # Submit / cancel path: confirmation gate checked first.
     if args.confirm != REQUIRED_CONFIRMATION_TEXT:

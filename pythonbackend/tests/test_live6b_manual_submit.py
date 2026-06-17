@@ -77,6 +77,7 @@ def _submit_kwargs(**overrides) -> dict[str, Any]:
         source=zla.MANUAL_SUBMIT_SOURCE,
         master_path=FIXTURE,
         http_post=_mock_post(_MOCK_PLACE_SUCCESS),
+        use_fresh_far_safe_limit=True,  # M1.1: happy path uses safe computed limit
     )
     base.update(overrides)
     return base
@@ -85,14 +86,16 @@ def _submit_kwargs(**overrides) -> dict[str, Any]:
 _LTP_GO = {
     "go": True,
     "reason": "LTP_PROVEN",
+    "selectedProvider": "FYERS",
     "ltpProof": {
         "status": "READY",
         "fresh": True,
         "ltp": 100.0,
         "proposedFarSafeLimit": 99.5,
         "tickAligned": True,
+        "tickSize": 0.05,
         "sessionState": "NORMAL_OPEN",
-        "fillRiskAssessment": "FILL_UNLIKELY_FAR_SAFE",
+        "fillRiskAssessment": "FAR_SAFE_RESTING",
     },
 }
 
@@ -316,7 +319,7 @@ async def test_mocked_submit_happy_path(db):
     assert form["order_type"] == "LIMIT"
     assert form["product"] == "MIS"
     assert form["quantity"] == "65"
-    assert form["price"] == "1.0"
+    assert form["price"] == "70.0"  # M1.1: fresh far-safe (LTP 100 x 70%), not operator 1.0
     assert form["exchange"] == "NFO"
     assert form["tradingsymbol"] == "NIFTY2660923300CE"
 
@@ -859,3 +862,82 @@ async def test_submit_carries_correlation_id_and_latency(db):
     assert ev is not None and corr in ev[0] and "brokerLatencyMs=" in ev[0]
     # no secrets in the event message
     assert "testtoken" not in ev[0] and "testkey" not in ev[0]
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# M1.1 limit-safety gate (anti-stale / anti-marketable). All mocked — no broker.
+# ════════════════════════════════════════════════════════════════════════════
+import copy as _copy
+
+
+@pytest.mark.asyncio
+async def test_m11_manual_limit_without_override_rejected(db):
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(
+            **_submit_kwargs(use_fresh_far_safe_limit=False, limit_price=50.0))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_MANUAL_OVERRIDE_REQUIRED
+
+
+@pytest.mark.asyncio
+async def test_m11_stale_manual_limit_above_far_safe_rejected(db):
+    # 99.9 > fresh far-safe 99.5 → blocked even with override (anti-stale)
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(
+            use_fresh_far_safe_limit=False, allow_manual_limit_override=True, limit_price=99.9))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE
+
+
+@pytest.mark.asyncio
+async def test_m11_manual_limit_safe_with_override_accepted(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append({"form": form_data})
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(
+            use_fresh_far_safe_limit=False, allow_manual_limit_override=True,
+            limit_price=50.0, http_post=_post))
+    assert r["accepted"] is True
+    assert calls[0]["form"]["price"] == "50.0"
+
+
+@pytest.mark.asyncio
+async def test_m11_use_fresh_default_percent_is_30(db):
+    calls = []
+
+    def _post(url, headers, form_data):
+        calls.append({"form": form_data})
+        return _MOCK_PLACE_SUCCESS
+
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(http_post=_post))
+    assert r["accepted"] is True
+    assert calls[0]["form"]["price"] == "70.0"   # 100 * (1 - 30/100)
+
+
+@pytest.mark.asyncio
+async def test_m11_use_fresh_too_shallow_rejected(db):
+    # 0.1% below LTP → computed 99.9 > baseline far-safe 99.5 → rejected
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=_LTP_GO):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(far_safe_percent=0.1))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE
+
+
+@pytest.mark.asyncio
+async def test_m11_manual_not_far_safe_risk_rejected(db):
+    bad = _copy.deepcopy(_LTP_GO)
+    bad["ltpProof"]["fillRiskAssessment"] = "FILL_LIKELY_NEAR_MARKET"
+    with patch("app.adapters.zerodha_live_adapter.run_ltp_preflight", return_value=bad):
+        r = await zla.submit_manual_test_limit_order(**_submit_kwargs(
+            use_fresh_far_safe_limit=False, allow_manual_limit_override=True, limit_price=50.0))
+    assert r["accepted"] is False
+    assert r["reason"] == zla.MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE
+
+
+def test_m11_capability_constant_remains_false():
+    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False

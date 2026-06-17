@@ -251,11 +251,12 @@ async def test_preflight_account_mismatch_blocks_submit(tmp_path, monkeypatch):
 
     # LTP proven by a DIFFERENT Zerodha account (apiKey last4 mismatch).
     go = {
-        "go": True, "reason": "LTP_PROVEN",
+        "go": True, "reason": "LTP_PROVEN", "selectedProvider": "ZERODHA",
         "ltpProof": {
             "status": "READY", "fresh": True, "ltp": 100.0,
-            "proposedFarSafeLimit": 99.5, "tickAligned": True,
+            "proposedFarSafeLimit": 99.5, "tickAligned": True, "tickSize": 0.05,
             "sessionState": "NORMAL_OPEN", "provider": "ZERODHA",
+            "fillRiskAssessment": "FAR_SAFE_RESTING",
             "zerodhaApiKeyLast4": "XXXX",
             "zerodhaCredsSource": "BEST_AVAILABLE",
         },
@@ -274,6 +275,7 @@ async def test_preflight_account_mismatch_blocks_submit(tmp_path, monkeypatch):
             api_key="testkey", access_token="t",
             confirmation=zla.REQUIRED_CONFIRMATION_TEXT,
             master_path=fixture, http_post=_post,
+            use_fresh_far_safe_limit=True,  # M1.1: pass the limit-safety gate, reach account assertion
         )
 
     assert r["accepted"] is False
@@ -308,11 +310,12 @@ async def test_preflight_same_account_passes(tmp_path, monkeypatch):
     monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", fixture)
 
     go = {
-        "go": True, "reason": "LTP_PROVEN",
+        "go": True, "reason": "LTP_PROVEN", "selectedProvider": "ZERODHA",
         "ltpProof": {
             "status": "READY", "fresh": True, "ltp": 100.0,
-            "proposedFarSafeLimit": 99.5, "tickAligned": True,
+            "proposedFarSafeLimit": 99.5, "tickAligned": True, "tickSize": 0.05,
             "sessionState": "NORMAL_OPEN", "provider": "ZERODHA",
+            "fillRiskAssessment": "FAR_SAFE_RESTING",
             "zerodhaApiKeyLast4": "tkey",  # last 4 of 'testkey' — match
             "zerodhaCredsSource": "STRATEGY_EXECUTION_ACCOUNT",
         },
@@ -329,6 +332,7 @@ async def test_preflight_same_account_passes(tmp_path, monkeypatch):
             api_key="testkey", access_token="t",
             confirmation=zla.REQUIRED_CONFIRMATION_TEXT,
             master_path=fixture, http_post=_post,
+            use_fresh_far_safe_limit=True,  # M1.1: submit uses the safe computed far-safe limit
         )
 
     assert r["accepted"] is True, r

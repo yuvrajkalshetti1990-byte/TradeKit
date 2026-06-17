@@ -398,6 +398,9 @@ MANUAL_SUBMIT_BAD_TICK = "MANUAL_SUBMIT_BAD_TICK"
 MANUAL_SUBMIT_TOKEN_INVALID = "MANUAL_SUBMIT_TOKEN_INVALID"
 MANUAL_SUBMIT_RESOLVER_NOT_READY = "MANUAL_SUBMIT_RESOLVER_NOT_READY"
 MANUAL_SUBMIT_LOT_SIZE_MISMATCH = "MANUAL_SUBMIT_LOT_SIZE_MISMATCH"
+# M1.1 limit-safety rejection codes
+MANUAL_SUBMIT_MANUAL_OVERRIDE_REQUIRED = "MANUAL_SUBMIT_MANUAL_OVERRIDE_REQUIRED"
+MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE = "MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE"
 MANUAL_SUBMIT_RECONCILIATION_BLOCKED = "MANUAL_SUBMIT_RECONCILIATION_BLOCKED"
 MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS = "MANUAL_SUBMIT_ACTIVE_ORDER_EXISTS"
 MANUAL_SUBMIT_DB_CRITICAL = "MANUAL_SUBMIT_DB_CRITICAL"
@@ -676,6 +679,9 @@ async def submit_manual_test_limit_order(
     token_source: str = "UNSPECIFIED",
     master_path: str | Path | None = None,
     http_post: HttpPost | None = None,
+    use_fresh_far_safe_limit: bool = False,
+    far_safe_percent: float = 30.0,
+    allow_manual_limit_override: bool = False,
 ) -> dict[str, Any]:
     """LIVE-6B: Triple-gated real LIMIT BUY submit to Zerodha. CLI-only.
 
@@ -833,6 +839,86 @@ async def submit_manual_test_limit_order(
             "sendOrder": False,
             "ltpProof": _lp,
         }
+
+    # ── M1.1 limit-safety gate (anti-stale, anti-marketable) ─────────────────
+    # The M1 incident: a stale/too-high operator limit (145.55) passed while the
+    # submit-time fresh far-safe was ~139.75, and the BUY filled. Fix: derive/
+    # validate the final submit price against THIS submit's fresh preflight.
+    import math
+    _lp2 = ltp_pf.get("ltpProof", {})
+    _fresh_ltp = _lp2.get("ltp")
+    _fresh_far_safe = _lp2.get("proposedFarSafeLimit")
+    _fresh_risk = _lp2.get("fillRiskAssessment")
+    _fresh_session = _lp2.get("sessionState")
+    _fresh_ok = _lp2.get("fresh")
+    _fresh_tick = _lp2.get("tickSize") or 0.05
+    _provider = ltp_pf.get("selectedProvider")
+    # Common safety preconditions for ANY limit path.
+    if not (_fresh_ok and _fresh_session == "NORMAL_OPEN" and _provider
+            and isinstance(_fresh_ltp, (int, float)) and _fresh_ltp > 0
+            and isinstance(_fresh_far_safe, (int, float)) and _fresh_far_safe > 0):
+        return _gate_fail(
+            MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE,
+            f"preflight not safe-usable: fresh={_fresh_ok} session={_fresh_session} "
+            f"provider={_provider} ltp={_fresh_ltp} farSafe={_fresh_far_safe}")
+
+    def _tick_down(p: float, t: float) -> float:
+        return round(math.floor(p / t) * t, 2)
+
+    if use_fresh_far_safe_limit:
+        _eff = _tick_down(_fresh_ltp * (1.0 - far_safe_percent / 100.0), _fresh_tick)
+        if _eff <= 0:
+            return _gate_fail(MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE,
+                              f"computed limit {_eff} <= 0 (ltp={_fresh_ltp} pct={far_safe_percent})")
+        if _eff > _fresh_far_safe:
+            return _gate_fail(MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE,
+                              f"computed limit {_eff} > baseline far-safe {_fresh_far_safe}")
+        _r = _eff / _fresh_tick
+        if abs(_r - round(_r)) > _TICK_TOLERANCE:
+            return _gate_fail(MANUAL_SUBMIT_BAD_TICK, f"computed limit {_eff} not tick-aligned")
+        limit_price = _eff
+    else:
+        # Manual operator price: rejected unless explicitly overridden, and even
+        # then must be at least as deep as the fresh far-safe (anti-stale).
+        if not allow_manual_limit_override:
+            return _gate_fail(
+                MANUAL_SUBMIT_MANUAL_OVERRIDE_REQUIRED,
+                "manual --limit-price requires --allow-manual-limit-override "
+                "(prefer --use-fresh-far-safe-limit)")
+        if limit_price <= 0:
+            return _gate_fail(MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE, f"limit_price {limit_price} <= 0")
+        if limit_price > _fresh_far_safe:
+            return _gate_fail(
+                MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE,
+                f"manual limit {limit_price} > fresh far-safe {_fresh_far_safe} "
+                "(too close to market / stale preflight)")
+        if _fresh_risk != "FAR_SAFE_RESTING":
+            return _gate_fail(MANUAL_SUBMIT_LIMIT_NOT_FAR_SAFE,
+                              f"fillRiskAssessment={_fresh_risk} is not FAR_SAFE_RESTING")
+        _r = limit_price / _fresh_tick
+        if abs(_r - round(_r)) > _TICK_TOLERANCE:
+            return _gate_fail(MANUAL_SUBMIT_BAD_TICK, f"manual limit {limit_price} not tick-aligned")
+
+    _dist = round(_fresh_ltp - limit_price, 2)
+    _dist_pct = round(_dist / _fresh_ltp * 100.0, 2)
+    print(
+        "\n--- M1.1 LIMIT SAFETY (before send) ---\n"
+        f"  LTP                : {_fresh_ltp}\n"
+        f"  baseline far-safe  : {_fresh_far_safe}\n"
+        f"  far_safe_percent   : {far_safe_percent}\n"
+        f"  SUBMIT LIMIT       : {limit_price}\n"
+        f"  distance below LTP : {_dist} ({_dist_pct}%)\n"
+        f"  tick size          : {_fresh_tick}\n"
+        f"  fillRiskAssessment : {_fresh_risk}\n"
+        f"  provider/source    : {_provider}\n"
+        "  WARNING: even a deep BUY LIMIT CAN fill if the premium falls sharply."
+    )
+    logger.info(
+        "LIVE6B_LIMIT_SAFETY | ltp=%s baselineFarSafe=%s pct=%s submitLimit=%s "
+        "distPct=%s risk=%s provider=%s mode=%s",
+        _fresh_ltp, _fresh_far_safe, far_safe_percent, limit_price, _dist_pct,
+        _fresh_risk, _provider, "FRESH" if use_fresh_far_safe_limit else "MANUAL_OVERRIDE",
+    )
 
     # ── Preflight↔submit same-account assertion (Phase 2) ────────────────────
     # If the LTP proof came from the ZERODHA fallback, the account that proved
