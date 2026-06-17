@@ -1641,6 +1641,13 @@ class StrategyRunner:
                 continue
             if s.day_open_source == "BROKER_OPTION_OPEN_0915":
                 continue
+            # Do not overwrite/downgrade an already-CONFIRMED day_open. On a mid-session
+            # restart the backfill REST 09:15 candle is authoritative and sets
+            # day_open_confirmed=True (REST_CANDLE_0915); the broker option-open quote must
+            # never replace that confirmed candle open (which previously reset it to the
+            # provisional broker value with confirmed=False → openReliable=false all day).
+            if s.day_open_confirmed:
+                continue
             pending_labels.append(label)
         if not pending_labels:
             return
