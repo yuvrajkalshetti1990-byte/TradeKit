@@ -149,30 +149,6 @@ def _make_mtm_default_state() -> dict[str, Any]:
     }
 
 
-def _live_tick_provisional_accept(
-    ce_ltp: float | None,
-    pe_ltp: float | None,
-    ce_ltt: int,
-    pe_ltt: int,
-    session_open_ts: int,
-    tol_s: int,
-) -> bool:
-    """Pure decision for LIVE_TICK_0915_PROVISIONAL day_open seeding (unit-testable).
-
-    Accept ONLY when both CE and PE have a positive first-session LTP whose exchange
-    last-trade time (ltt) falls in [session_open_ts, session_open_ts + tol_s]. An ltt
-    BEFORE session open (a previous-session / premarket tick) yields a negative offset
-    and is rejected — previous-session ticks can never seed Day Open. Upstream per-leg
-    validity (vol_traded_today>0, ltt>0, ltt>=session_open_ts, finite LTP) still gates
-    which ltt/ltp reach here; this only decides the timing window. The resulting seed is
-    always PROVISIONAL (confirmed=False) — the finalized 09:15 candle confirms/corrects."""
-    ce_ready = ce_ltp is not None and ce_ltp > 0
-    pe_ready = pe_ltp is not None and pe_ltp > 0
-    ce_off = (ce_ltt - session_open_ts) if ce_ltt > 0 else -1
-    pe_off = (pe_ltt - session_open_ts) if pe_ltt > 0 else -1
-    return ce_ready and pe_ready and (0 <= ce_off <= tol_s) and (0 <= pe_off <= tol_s)
-
-
 def _trailing_closed_loss_streak(trades_desc: list[dict]) -> int:
     """Count trailing consecutive CLOSED losing trades from a most-recent-first list.
 
@@ -1641,13 +1617,6 @@ class StrategyRunner:
                 continue
             if s.day_open_source == "BROKER_OPTION_OPEN_0915":
                 continue
-            # Do not overwrite/downgrade an already-CONFIRMED day_open. On a mid-session
-            # restart the backfill REST 09:15 candle is authoritative and sets
-            # day_open_confirmed=True (REST_CANDLE_0915); the broker option-open quote must
-            # never replace that confirmed candle open (which previously reset it to the
-            # provisional broker value with confirmed=False → openReliable=false all day).
-            if s.day_open_confirmed:
-                continue
             pending_labels.append(label)
         if not pending_labels:
             return
@@ -1764,17 +1733,12 @@ class StrategyRunner:
                     strike.day_open_source = "OPEN_PENDING_BROKER_OPTION_OPEN"
                 continue
 
-            # Accept — broker option open owns displayed day_open, but as PROVISIONAL
-            # until the independent finalized 09:15 candle validates it. The broker's
-            # 09:15 option-open snapshot can be divergent/corrupt (observed: ATM
-            # brokerOpen=420.85 vs true candle open 338.50). day_open_confirmed stays
-            # False so the snapshot serves openReliable=false (UI shows pending/`—`)
-            # until the finalized-candle path confirms (match) or corrects (divergent).
+            # Accept — broker option open owns displayed day_open.
             strike.ce_day_open = ce_o
             strike.pe_day_open = pe_o
             strike.day_open = round(ce_o + pe_o, 2)
             strike.day_open_source = "BROKER_OPTION_OPEN_0915"
-            strike.day_open_confirmed = False
+            strike.day_open_confirmed = True
             strike.day_open_mismatch = False
             strike.day_open_timestamp = now.isoformat()
             logger.info(
@@ -1943,11 +1907,7 @@ class StrategyRunner:
 
             # ── LIVE_TICK_0915_PROVISIONAL: seed day_open from first valid session ticks ──
             # PROVISIONAL only — finalized 09:15 candle always confirms or corrects this later.
-            # Window: both first valid CE+PE session ticks must be within 0..90s of 09:15:00 IST.
-            # Widened from 5s (too brittle — first real vol>0 trade tick often lands a few
-            # seconds late, missing a 5s window and forcing the BROKER_OPTION_OPEN_0915
-            # fallback). 90s still requires a genuine current-session tick (ltt>=session
-            # open + vol>0 upstream); the seed stays PROVISIONAL until the candle confirms.
+            # Tight window: both first valid CE+PE session ticks must be within 0..5s of 09:15:00 IST.
             #
             # Safety guards (mostly upstream by the per-leg session-tick validity gate above):
             #   - both CE and PE LTP > 0 and math.isfinite (line ~1477/1494)
@@ -1956,7 +1916,7 @@ class StrategyRunner:
             #   - both CE and PE vol_traded_today > 0 (line ~1475/1492 — blocks broker snapshot)
             #   - strike.day_open is None — once a finalized anchor sets day_open, this branch
             #     cannot fire, so finalized authority is preserved.
-            _TICK_TOL_S = 90
+            _TICK_TOL_S = 5
             if strike.day_open is None:
                 _ce_tick_ready = strike.ce_first_session_ltp is not None and strike.ce_first_session_ltp > 0
                 _pe_tick_ready = strike.pe_first_session_ltp is not None and strike.pe_first_session_ltp > 0
@@ -1977,11 +1937,7 @@ class StrategyRunner:
                 _ce_ltt_date_today = _ltt_date_today(strike.ce_first_session_ltt)
                 _pe_ltt_date_today = _ltt_date_today(strike.pe_first_session_ltt)
 
-                _accepted = _live_tick_provisional_accept(
-                    strike.ce_first_session_ltp, strike.pe_first_session_ltp,
-                    strike.ce_first_session_ltt, strike.pe_first_session_ltt,
-                    session_open_ts, _TICK_TOL_S,
-                )
+                _accepted = _ce_tick_ready and _pe_tick_ready and _ce_offset_pass and _pe_offset_pass
                 if _accepted:
                     strike.ce_day_open = strike.ce_first_session_ltp
                     strike.pe_day_open = strike.pe_first_session_ltp
@@ -3224,18 +3180,6 @@ class StrategyRunner:
                             # suspect. Correct to finalized, clearly labelled. Today's audit
                             # showed exact match, so this is expected to ~never fire.
                             _BROKER_FINALIZED_CORRECTION_TOL = 1.00
-                            if abs(_bdiff) <= _BROKER_FINALIZED_CORRECTION_TOL:
-                                # MATCH: the finalized candle validates the provisional
-                                # broker open → confirm it so the snapshot serves
-                                # openReliable=true. Idempotent (no-op once confirmed).
-                                if not strike.day_open_confirmed:
-                                    strike.day_open_confirmed = True
-                                    logger.info(
-                                        f"BROKER_OPTION_OPEN_CONFIRMED [{label.value}]: "
-                                        f"brokerOpen={strike.day_open:.2f} finalizedOpen={_fin_open:.2f} "
-                                        f"diff={_bdiff:.2f} source=BROKER_OPTION_OPEN_0915 "
-                                        f"reason=FINALIZED_CANDLE_MATCH tol={_BROKER_FINALIZED_CORRECTION_TOL}"
-                                    )
                             if abs(_bdiff) > _BROKER_FINALIZED_CORRECTION_TOL:
                                 _crl = getattr(self, "_broker_corrected_logged", None)
                                 if _crl is None:

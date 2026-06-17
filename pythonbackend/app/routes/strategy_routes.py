@@ -29,16 +29,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
 
 
-def _day_open_reliable(day_open: Any, day_open_confirmed: Any) -> bool:
-    """Day Open is reliable for display ONLY when it exists AND has been confirmed
-    by the finalized 09:15 candle path. A non-null-but-unconfirmed value (e.g. a
-    provisional live tick, or a raw BROKER_OPTION_OPEN_0915 not yet validated
-    against the candle) must NOT be presented as a reliable current Day Open —
-    the UI shows pending/`—` instead. A 0.0/None open is never a real straddle open,
-    so it is treated as unreliable too. Pure + testable."""
-    return bool(day_open) and bool(day_open_confirmed)
-
-
 # ---------------------------------------------------------------------------
 # Request/Response models
 # ---------------------------------------------------------------------------
@@ -893,7 +883,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 pe_day_open = d.get("peDayOpen") or 0
                 ltp_val     = d.get("close") or 0
                 day_open_val = d.get("dayOpen") or 0
-                open_reliable = _day_open_reliable(day_open_val or None, d.get("dayOpenConfirmed", False))
+                open_reliable = bool(day_open_val)
                 ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
                 pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
                 _dom = "CE" if ce_gain >= pe_gain else "PE"
@@ -955,7 +945,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
         ltp    = strike.close
         ce_ltp = strike.ce_close
         pe_ltp = strike.pe_close
-        open_reliable = _day_open_reliable(strike.day_open, strike.day_open_confirmed)
+        open_reliable = strike.day_open is not None
         day_open = strike.day_open if open_reliable else 0.0
         change = round(ltp - day_open, 2) if open_reliable else None
 
@@ -981,7 +971,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "ltp":          _r(ltp),
             "ce":           _r(ce_ltp),
             "pe":           _r(pe_ltp),
-            "open":              _r(strike.day_open) if open_reliable else None,
+            "open":              _r(strike.day_open),
             "openReliable":      open_reliable,
             "dayOpenSource":     strike.day_open_source,
             "dayOpenTimestamp":  strike.day_open_timestamp,
