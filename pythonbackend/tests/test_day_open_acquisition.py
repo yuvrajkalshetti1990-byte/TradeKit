@@ -1,0 +1,248 @@
+"""Actual 09:15 Day Open ACQUISITION behavior (not just the reliability flag).
+
+Approved scope 2026-06-17 ("corroborated design"): make the live 09:15 tick the
+trusted PRIMARY anchor (per-leg, bounded 60s window) and demote broker open_price
+to a fallback that is only `confirmed` when corroborated by the finalized 09:15
+candle. These tests drive the REAL acquisition methods on the runner — they prove
+the VALUE/source/confirmation behavior, not only serialization.
+
+Companion: tests/test_day_open_reliability.py (serialization-only, still valid).
+
+Source priority proven here:
+  1. LIVE_TICK_0915_CONFIRMED   — first valid in-window session tick (per-leg)
+  2. FINALIZED_CANDLE_0915      — finalized exact 09:15 candle (fallback)
+  3. BROKER_OPTION_OPEN_0915    — confirmed ONLY if it matches the finalized candle
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app.models.fyers_model as fyers_model  # noqa: E402
+import app.strategy.strategy_runner as runner_mod  # noqa: E402
+from app.strategy.strategy_runner import StrategyRunner, MARKET_TZ  # noqa: E402
+from app.strategy.strike_state import StrikeState  # noqa: E402
+from app.strategy.types import StrikeLabel  # noqa: E402
+from app.strategy.data_engine import build_fyers_symbol  # noqa: E402
+
+_IST = ZoneInfo("Asia/Kolkata")
+_EXP = dict(yy=26, mm=6, dd=23)            # weekly NIFTY expiry used for symbol keys
+_K = 23900.0
+
+
+def _syms() -> tuple[str, str]:
+    ce = build_fyers_symbol("NIFTY", _K, "CE", _EXP["yy"], _EXP["mm"], _EXP["dd"])
+    pe = build_fyers_symbol("NIFTY", _K, "PE", _EXP["yy"], _EXP["mm"], _EXP["dd"])
+    return ce, pe
+
+
+def _bare_runner(monkeypatch) -> StrategyRunner:
+    """A runner with only the attributes the acquisition paths touch (no __init__,
+    no broker adapters, no network)."""
+    # Tick tail persists floating P&L (DB write) — neutralize it (no active trades).
+    async def _noop_pnl(*a, **k):
+        return None
+    monkeypatch.setattr(runner_mod, "update_floating_pnl", _noop_pnl)
+    r = StrategyRunner.__new__(StrategyRunner)
+    r._index_config = SimpleNamespace(lot_size=75)
+    r.config = SimpleNamespace(
+        index=SimpleNamespace(value="NIFTY"),
+        expiry_yy=_EXP["yy"], expiry_mm=_EXP["mm"], expiry_dd=_EXP["dd"],
+        short=SimpleNamespace(start_time="09:20"),
+        long=SimpleNamespace(start_time="09:20"),
+        mtm=SimpleNamespace(
+            account=SimpleNamespace(enabled=False),
+            strategy=SimpleNamespace(enabled=False),
+            manual=SimpleNamespace(enabled=False),
+        ),
+    )
+    strike = StrikeState(StrikeLabel.S3)
+    strike.strike_price = _K
+    r.strikes = {StrikeLabel.S3: strike}
+    r._get_strike_config = lambda label: SimpleNamespace(enabled=True)
+    r._ltp_cache, r._ltt_cache, r._vol_cache = {}, {}, {}
+    r._tick_received_at_cache = {}
+    r._prov_anchor_logged = set()
+    r._finalized_ohlc = {}
+    r._market_data_armed = True
+    r._mtm_halted = {}
+    r.state = SimpleNamespace(
+        daily=SimpleNamespace(date=datetime.now(MARKET_TZ).strftime("%Y-%m-%d")),
+        active_trades=[],
+    )
+    # Tail of _tick_update calls _build_bar_data + exit/entry; keep the strike FLAT and
+    # forced_entry_used=True so exits + entry are skipped, and stub the bar builder.
+    strike.forced_entry_used = True
+    r._build_bar_data = lambda strike, label: SimpleNamespace(ema=0.0, vwap=0.0, vwma=0.0)
+
+    # Post-loop tail (after the day_open capture under test): per-row PAPER risk eval
+    # reads the DB — stub it. MTM eval is gated off via config.mtm (all disabled).
+    async def _noop_row_risk(now):
+        return None
+    r._evaluate_row_risk_controls = _noop_row_risk
+    return r
+
+
+def _seed_tick(r: StrategyRunner, *, ce_off: float, pe_off: float,
+               ce_ltp: float = 223.4, pe_ltp: float = 109.95) -> None:
+    """Seed CE/PE LTP+ltt+vol caches. Offsets are seconds after today's 09:15:00 IST."""
+    ce_sym, pe_sym = _syms()
+    so = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+    r._ltp_cache[ce_sym] = ce_ltp
+    r._ltp_cache[pe_sym] = pe_ltp
+    r._ltt_cache[ce_sym] = int(so + ce_off)
+    r._ltt_cache[pe_sym] = int(so + pe_off)
+    r._vol_cache[ce_sym] = 1000
+    r._vol_cache[pe_sym] = 1000
+
+
+# ── LIVE TICK acquisition (req 1, 2, 3) ──────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_live_tick_both_legs_in_window_confirmed(monkeypatch):
+    """CE @2s + PE @8s — decoupled, both inside the 60s window. The OLD coupled-5s
+    rule rejected this (PE>5s); the relaxed per-leg window must CONFIRM it."""
+    r = _bare_runner(monkeypatch)
+    _seed_tick(r, ce_off=2, pe_off=8)
+    await r._tick_update(r._ltp_cache)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open == round(223.4 + 109.95, 2)
+    assert s.day_open_source == "LIVE_TICK_0915_CONFIRMED"
+    assert s.day_open_confirmed is True
+    assert s.ce_day_open == 223.4 and s.pe_day_open == 109.95
+
+
+@pytest.mark.asyncio
+async def test_live_tick_ce_set_independently_when_pe_late(monkeypatch):
+    """PE first trade is at +90s (outside window). CE (@2s) day_open is still set
+    per-leg; combined day_open stays None (not fabricated) — honest unavailable."""
+    r = _bare_runner(monkeypatch)
+    _seed_tick(r, ce_off=2, pe_off=90)
+    await r._tick_update(r._ltp_cache)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.ce_day_open == 223.4          # valid CE leg captured
+    assert s.pe_day_open is None            # late PE not captured
+    assert s.day_open is None               # combined not fabricated
+    assert s.day_open_confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_live_tick_pe_set_independently_when_ce_late(monkeypatch):
+    """Symmetric: PE (@3s) captured, late CE (@120s) blocked, combined withheld."""
+    r = _bare_runner(monkeypatch)
+    _seed_tick(r, ce_off=120, pe_off=3)
+    await r._tick_update(r._ltp_cache)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.pe_day_open == 109.95
+    assert s.ce_day_open is None
+    assert s.day_open is None
+    assert s.day_open_confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_mid_session_restart_does_not_fabricate_0915_open(monkeypatch):
+    """RESTART SAFETY (the #8 revert cause): on a mid-session restart the first
+    session ticks carry an ltt far past 09:15 (e.g. 14:56). The bounded window must
+    REJECT them — never stamp a late price as the 09:15 open."""
+    r = _bare_runner(monkeypatch)
+    _seed_tick(r, ce_off=20000, pe_off=20000)   # ~05:33 after open ≈ 14:48 IST
+    await r._tick_update(r._ltp_cache)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open is None
+    assert s.ce_day_open is None and s.pe_day_open is None
+    assert s.day_open_confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_confirmed_live_tick_not_reacquired(monkeypatch):
+    """Once a live tick anchor is confirmed, the tick block (gated on day_open is
+    None) is a no-op even if later ticks arrive."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    s.day_open, s.ce_day_open, s.pe_day_open = 333.35, 223.4, 109.95
+    s.day_open_source, s.day_open_confirmed = "LIVE_TICK_0915_CONFIRMED", True
+    _seed_tick(r, ce_off=2, pe_off=2, ce_ltp=999.0, pe_ltp=999.0)  # different prices
+    await r._tick_update(r._ltp_cache)
+    assert s.day_open == 333.35            # untouched
+    assert s.day_open_source == "LIVE_TICK_0915_CONFIRMED"
+
+
+# ── BROKER OPEN corroboration (req 4, 5, 6) ──────────────────────────────────
+
+def _mock_quotes(monkeypatch, ce_open: float, pe_open: float):
+    ce_sym, pe_sym = _syms()
+
+    def _fake(symbols, use_cache):  # signature: fetch_quotes(symbols, use_cache)
+        return {"s": "ok", "d": [
+            {"n": ce_sym, "v": {"open_price": ce_open, "volume": 5000}},
+            {"n": pe_sym, "v": {"open_price": pe_open, "volume": 5000}},
+        ]}
+    monkeypatch.setattr(fyers_model, "fetch_quotes", _fake)
+
+
+def _set_finalized(r: StrategyRunner, open_val: float, ce_open: float, pe_open: float):
+    iso = datetime.now(MARKET_TZ).strftime("%Y-%m-%d") + "T09:15:00+05:30"
+    r._finalized_ohlc[(StrikeLabel.S3, iso)] = {"open": open_val, "ce_open": ce_open, "pe_open": pe_open}
+
+
+@pytest.mark.asyncio
+async def test_broker_open_uncorroborated_not_confirmed(monkeypatch):
+    """No finalized 09:15 candle yet → broker open sets the VALUE but confirmed=False
+    (openReliable will be false — honest)."""
+    r = _bare_runner(monkeypatch)
+    _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
+    await r._acquire_broker_option_open(now)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open == round(223.4 + 109.95, 2)
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
+    assert s.day_open_confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_broker_open_corroborated_by_finalized_candle_confirmed(monkeypatch):
+    """Today's real case: broker open == finalized 09:15 candle open → confirmed=True."""
+    r = _bare_runner(monkeypatch)
+    _set_finalized(r, open_val=333.35, ce_open=223.4, pe_open=109.95)
+    _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
+    await r._acquire_broker_option_open(now)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open == 333.35
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
+    assert s.day_open_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_broker_open_divergent_from_candle_not_confirmed(monkeypatch):
+    """Broker open diverges from the independent finalized candle (>1.0) → broker
+    value is suspect → confirmed=False (req 5/6: not final truth uncorroborated)."""
+    r = _bare_runner(monkeypatch)
+    _set_finalized(r, open_val=333.35, ce_open=223.4, pe_open=109.95)
+    _mock_quotes(monkeypatch, ce_open=250.0, pe_open=120.0)  # 370.0 vs 333.35
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
+    await r._acquire_broker_option_open(now)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open == 370.0
+    assert s.day_open_confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_broker_skips_confirmed_live_tick(monkeypatch):
+    """Broker acquirer must NEVER overwrite a confirmed live-tick anchor."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    s.day_open, s.ce_day_open, s.pe_day_open = 333.35, 223.4, 109.95
+    s.day_open_source, s.day_open_confirmed = "LIVE_TICK_0915_CONFIRMED", True
+    _mock_quotes(monkeypatch, ce_open=999.0, pe_open=999.0)
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
+    await r._acquire_broker_option_open(now)
+    assert s.day_open == 333.35
+    assert s.day_open_source == "LIVE_TICK_0915_CONFIRMED"

@@ -109,11 +109,18 @@ class StrikeState:
     day_open: float | None = None
     ce_day_open: float | None = None
     pe_day_open: float | None = None
-    # "LIVE_TICK_0915_PROVISIONAL" | "REST_CANDLE_0915" | "REST_CONFIRMED_TICK_MATCH" | None
+    # Source priority (highest trust first):
+    #   "LIVE_TICK_0915_CONFIRMED"  — first valid in-window 09:15 session tick (per-leg); primary
+    #   "FINALIZED_CANDLE_0915"     — finalized exact 09:15 candle (authoritative fallback)
+    #   "FINALIZED_CANDLE_0915_RECOVERY" / "FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN"
+    #   "REST_CANDLE_0915" / "REST_CONFIRMED_TICK_MATCH"
+    #   "BROKER_OPTION_OPEN_0915"   — broker open_price; confirmed ONLY when corroborated by the
+    #                                 finalized 09:15 candle, else confirmed=False (provisional)
+    #   "OPEN_PENDING_BROKER_OPTION_OPEN" | None — not yet available
     day_open_source: str | None = None
     day_open_timestamp: str | None = None   # ISO string when anchor was set
-    day_open_confirmed: bool = False        # True once a REST exact 09:15 candle has written this anchor
-    day_open_mismatch: bool = False         # True if REST corrected a provisional tick with diff > tolerance
+    day_open_confirmed: bool = False        # True only for a genuinely confirmed/corroborated source
+    day_open_mismatch: bool = False         # True if a finalized candle corrected a divergent prior anchor
 
     # Latest CE/PE close (for regime/tType calc)
     ce_close: float = 0.0

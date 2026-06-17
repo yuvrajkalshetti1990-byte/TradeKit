@@ -1615,7 +1615,12 @@ class StrategyRunner:
             sc = self._get_strike_config(label)
             if s is None or sc is None or not sc.enabled or s.strike_price <= 0:
                 continue
-            if s.day_open_source == "BROKER_OPTION_OPEN_0915":
+            # Never overwrite an already-confirmed anchor (LIVE_TICK_0915_CONFIRMED, a
+            # corroborated broker open, or any finalized/REST candle source all set
+            # confirmed=True). Also skip a broker open already set this session (confirmed or
+            # not) — its confirmation is upgraded later by the finalized-candle reconciliation,
+            # not by re-running this acquirer.
+            if s.day_open_confirmed or s.day_open_source == "BROKER_OPTION_OPEN_0915":
                 continue
             pending_labels.append(label)
         if not pending_labels:
@@ -1733,19 +1738,40 @@ class StrategyRunner:
                     strike.day_open_source = "OPEN_PENDING_BROKER_OPTION_OPEN"
                 continue
 
-            # Accept — broker option open owns displayed day_open.
+            # Broker option open sets the DISPLAYED day_open value so the UI has a number from
+            # 09:15:00 (no waiting for the 09:18 candle). But broker open_price has a history
+            # of being stale/divergent (subscription-snapshot corruption), so it is NOT trusted
+            # as confirmed on its own — it is CORROBORATED against the finalized 09:15 straddle
+            # candle. confirmed=True only when the candle is available AND matches within
+            # tolerance; otherwise the value is shown but openReliable stays false (honest)
+            # until the finalized-candle reconciliation in _update_strike_data upgrades it.
+            _bro_open = round(ce_o + pe_o, 2)
             strike.ce_day_open = ce_o
             strike.pe_day_open = pe_o
-            strike.day_open = round(ce_o + pe_o, 2)
+            strike.day_open = _bro_open
             strike.day_open_source = "BROKER_OPTION_OPEN_0915"
-            strike.day_open_confirmed = True
             strike.day_open_mismatch = False
             strike.day_open_timestamp = now.isoformat()
+            _BROKER_CORROBORATION_TOL = 1.00
+            _fin_corr = self._finalized_0915_candle(label, _today)
+            if (_fin_corr is not None and _fin_corr.get("open") is not None
+                    and abs(_bro_open - float(_fin_corr["open"])) <= _BROKER_CORROBORATION_TOL):
+                strike.day_open_confirmed = True
+                _corr_note = f"CORROBORATED finalizedOpen={float(_fin_corr['open']):.2f} confirmed=True"
+            else:
+                strike.day_open_confirmed = False
+                if _fin_corr is None or _fin_corr.get("open") is None:
+                    _corr_note = "UNCORROBORATED (no finalized 09:15 candle yet) confirmed=False"
+                else:
+                    _corr_note = (
+                        f"UNCORROBORATED finalizedOpen={float(_fin_corr['open']):.2f} "
+                        f"diff>{_BROKER_CORROBORATION_TOL} confirmed=False"
+                    )
             logger.info(
                 f"BROKER_OPTION_OPEN_ACQUIRED | strike={label.value} | k={strike.strike_price} | "
                 f"ce={ce_sym} pe={pe_sym} | ceOpen={ce_o:.2f} peOpen={pe_o:.2f} "
                 f"dayOpen={strike.day_open:.2f} | ceVol={ce_v} peVol={pe_v} | "
-                f"ceTt={cev.get('tt')} peTt={pev.get('tt')} | ts={strike.day_open_timestamp}"
+                f"ceTt={cev.get('tt')} peTt={pev.get('tt')} | ts={strike.day_open_timestamp} | {_corr_note}"
             )
 
     def _finalized_0915_candle(self, label, today_date) -> dict | None:
@@ -1905,9 +1931,11 @@ class StrategyRunner:
                         )
                 strike.pe_session_tick_valid = True
 
-            # ── LIVE_TICK_0915_PROVISIONAL: seed day_open from first valid session ticks ──
-            # PROVISIONAL only — finalized 09:15 candle always confirms or corrects this later.
-            # Tight window: both first valid CE+PE session ticks must be within 0..5s of 09:15:00 IST.
+            # ── LIVE_TICK_0915_CONFIRMED: seed day_open from first valid session ticks ──
+            # PRIMARY anchor (ranks above broker open). Per-leg capture within a bounded 60s
+            # window; combined straddle anchor set + confirmed once BOTH legs have an in-window
+            # tick. The finalized 09:15 candle corroborates (kept) or, only on a >10pt bad
+            # print, corrects it later.
             #
             # Safety guards (mostly upstream by the per-leg session-tick validity gate above):
             #   - both CE and PE LTP > 0 and math.isfinite (line ~1477/1494)
@@ -1916,7 +1944,13 @@ class StrategyRunner:
             #   - both CE and PE vol_traded_today > 0 (line ~1475/1492 — blocks broker snapshot)
             #   - strike.day_open is None — once a finalized anchor sets day_open, this branch
             #     cannot fire, so finalized authority is preserved.
-            _TICK_TOL_S = 5
+            # Window relaxed 5s -> 60s and applied PER LEG (was: both legs coupled within 5s,
+            # which rejected the whole strike if either leg's first trade was a few seconds
+            # late). The window stays BOUNDED for two reasons: (1) it keeps the anchor close
+            # to the true 09:15 open; (2) it is the guard that prevents a MID-SESSION RESTART
+            # from stamping a late "first session tick" (e.g. 14:56) as the 09:15 open — such
+            # a tick's ltt offset is far outside the window and is rejected.
+            _TICK_TOL_S = 60
             if strike.day_open is None:
                 _ce_tick_ready = strike.ce_first_session_ltp is not None and strike.ce_first_session_ltp > 0
                 _pe_tick_ready = strike.pe_first_session_ltp is not None and strike.pe_first_session_ltp > 0
@@ -1924,6 +1958,15 @@ class StrategyRunner:
                 _pe_off = (strike.pe_first_session_ltt - session_open_ts) if strike.pe_first_session_ltt > 0 else -1
                 _ce_offset_pass = 0 <= _ce_off <= _TICK_TOL_S
                 _pe_offset_pass = 0 <= _pe_off <= _TICK_TOL_S
+
+                # PER-LEG independence: set each leg's day_open as soon as that leg has a
+                # valid in-window first session tick. A missing/late opposite leg must NOT
+                # block the valid leg. The combined straddle anchor (below) still requires
+                # both legs — a straddle open is CE+PE by definition.
+                if _ce_tick_ready and _ce_offset_pass and strike.ce_day_open is None:
+                    strike.ce_day_open = strike.ce_first_session_ltp
+                if _pe_tick_ready and _pe_offset_pass and strike.pe_day_open is None:
+                    strike.pe_day_open = strike.pe_first_session_ltp
 
                 # Today's IST trading date — used by the diagnostic to surface yesterday-tick
                 # rejections explicitly. The epoch comparison above is already correct
@@ -1937,25 +1980,36 @@ class StrategyRunner:
                 _ce_ltt_date_today = _ltt_date_today(strike.ce_first_session_ltt)
                 _pe_ltt_date_today = _ltt_date_today(strike.pe_first_session_ltt)
 
-                _accepted = _ce_tick_ready and _pe_tick_ready and _ce_offset_pass and _pe_offset_pass
+                # Combined straddle anchor: both legs must have a valid in-window live tick.
+                # A genuine session tick (vol>0, ltt>=09:15 IST, in-window) is a real exchange
+                # trade — it is treated as CONFIRMED (day_open_confirmed=True), which:
+                #   (a) makes it the trusted primary source (ranks ABOVE broker open_price), and
+                #   (b) protects it from the REST/backfill/Tier1/Tier2/early anchor writers, all
+                #       of which already skip when day_open_confirmed is True.
+                # The finalized 09:15 candle later CORROBORATES it (kept within tolerance) and
+                # only CORRECTS it on a materially divergent bad print (>10pt) — see the
+                # LIVE_TICK_0915_CONFIRMED branch in _update_strike_data reconciliation.
+                _accepted = (
+                    strike.ce_day_open is not None and strike.pe_day_open is not None
+                    and _ce_tick_ready and _pe_tick_ready
+                    and _ce_offset_pass and _pe_offset_pass
+                )
                 if _accepted:
-                    strike.ce_day_open = strike.ce_first_session_ltp
-                    strike.pe_day_open = strike.pe_first_session_ltp
-                    strike.day_open = strike.ce_day_open + strike.pe_day_open
-                    strike.day_open_source = "LIVE_TICK_0915_PROVISIONAL"
-                    strike.day_open_confirmed = False
+                    strike.day_open = round(strike.ce_day_open + strike.pe_day_open, 2)
+                    strike.day_open_source = "LIVE_TICK_0915_CONFIRMED"
+                    strike.day_open_confirmed = True
                     strike.day_open_mismatch = False
                     strike.day_open_timestamp = max(
                         strike.ce_first_session_seen_at or "",
                         strike.pe_first_session_seen_at or "",
                     ) or now.isoformat()
                     logger.info(
-                        f"ANCHOR_ACQUIRED [LIVE_TICK_0915_PROVISIONAL] [{label.value}]: "
+                        f"ANCHOR_ACQUIRED [LIVE_TICK_0915_CONFIRMED] [{label.value}]: "
                         f"ce={strike.ce_day_open:.2f} pe={strike.pe_day_open:.2f} "
                         f"day_open={strike.day_open:.2f} "
                         f"ce_ltt={strike.ce_first_session_ltt} pe_ltt={strike.pe_first_session_ltt} "
                         f"ce_off={_ce_off}s pe_off={_pe_off}s tol={_TICK_TOL_S}s "
-                        f"— finalized 09:15 candle will confirm/correct"
+                        f"confirmed=True — finalized 09:15 candle will corroborate/guard"
                     )
 
                 # ── One-shot decision diagnostic (Part B) ────────────────────────
@@ -1991,9 +2045,9 @@ class StrategyRunner:
                         elif strike.pe_first_session_vol <= 0:
                             _reject = "PE_VOLUME_ZERO"
                         elif not _ce_offset_pass:
-                            _reject = "CE_OFFSET_OUTSIDE_5S"
+                            _reject = "CE_OFFSET_OUTSIDE_WINDOW"
                         elif not _pe_offset_pass:
-                            _reject = "PE_OFFSET_OUTSIDE_5S"
+                            _reject = "PE_OFFSET_OUTSIDE_WINDOW"
                         else:
                             _reject = "UNKNOWN"
                         _ce_recv = self._tick_received_at_cache.get(ce_sym)
@@ -3202,11 +3256,65 @@ class StrategyRunner:
                                         f"newSource=FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN "
                                         f"reason=BROKER_OPEN_DIVERGENT tol={_BROKER_FINALIZED_CORRECTION_TOL}"
                                     )
+                            else:
+                                # Within tolerance — broker open is CORROBORATED by the
+                                # independent finalized 09:15 candle. Upgrade confirmed=True
+                                # (it was left confirmed=False at acquisition if no finalized
+                                # candle existed yet). Idempotent: a no-op once already confirmed.
+                                if not strike.day_open_confirmed:
+                                    strike.day_open_confirmed = True
+                                    strike.day_open_mismatch = False
+                                    strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
+                                    logger.info(
+                                        f"BROKER_OPTION_OPEN_CORROBORATED [{label.value}]: "
+                                        f"brokerOpen={strike.day_open:.2f} finalizedOpen={_fin_open:.2f} "
+                                        f"diff={_bdiff:.2f} tol={_BROKER_FINALIZED_CORRECTION_TOL} confirmed=True"
+                                    )
                         elif strike.day_open_source in ("FINALIZED_CANDLE_0915_RECOVERY",
                                                         "FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN"):
                             # Already finalized-based via the rare broker recovery/correction
                             # path — keep that explicit label; do not relabel to normal finalized.
                             pass
+                        elif strike.day_open_source == "LIVE_TICK_0915_CONFIRMED":
+                            # Confirmed live 09:15 tick is the trusted primary anchor. The
+                            # finalized candle CORROBORATES it (kept within tolerance) and only
+                            # CORRECTS it on a materially divergent bad print (>10pt). A late
+                            # 09:18 finalized candle must NOT overwrite a valid live tick.
+                            _ldiff = strike.day_open - _fin_open
+                            _llog = getattr(self, "_live_tick_compare_logged", None)
+                            if _llog is None:
+                                _llog = set()
+                                self._live_tick_compare_logged = _llog
+                            if label not in _llog:
+                                _llog.add(label)
+                                logger.info(
+                                    f"LIVE_TICK_VS_FINALIZED_COMPARE [{label.value}]: "
+                                    f"liveTickOpen={strike.day_open:.2f} finalizedOpen={_fin_open:.2f} "
+                                    f"diff={_ldiff:.2f} source=LIVE_TICK_0915_CONFIRMED action=keep_live_tick"
+                                )
+                            _LIVE_TICK_CORRECTION_TOL = 10.0
+                            if abs(_ldiff) > _LIVE_TICK_CORRECTION_TOL:
+                                _ltcl = getattr(self, "_live_tick_corrected_logged", None)
+                                if _ltcl is None:
+                                    _ltcl = set()
+                                    self._live_tick_corrected_logged = _ltcl
+                                if label not in _ltcl:
+                                    _ltcl.add(label)
+                                    _old_open = strike.day_open
+                                    strike.day_open = _fin_open
+                                    strike.ce_day_open = _fin_0915.get("ce_open", strike.ce_day_open)
+                                    strike.pe_day_open = _fin_0915.get("pe_open", strike.pe_day_open)
+                                    strike.day_open_source = "FINALIZED_CANDLE_0915"
+                                    strike.day_open_confirmed = True
+                                    strike.day_open_mismatch = True
+                                    strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
+                                    logger.warning(
+                                        f"LIVE_TICK_CORRECTED [FINALIZED_CANDLE_0915] [{label.value}]: "
+                                        f"liveTickOpen={_old_open:.2f} finalizedOpen={_fin_open:.2f} "
+                                        f"diff={_old_open - _fin_open:.2f} tol={_LIVE_TICK_CORRECTION_TOL} "
+                                        f"reason=LIVE_TICK_DIVERGENT_BAD_PRINT — finalized authoritative"
+                                    )
+                            # else: within tolerance — keep the confirmed live tick (no overwrite).
                         elif abs(strike.day_open - _fin_open) > 0.01:
                             _prev_open = strike.day_open
                             _prev_source = strike.day_open_source
