@@ -883,11 +883,11 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 pe_day_open = d.get("peDayOpen") or 0
                 ltp_val     = d.get("close") or 0
                 day_open_val = d.get("dayOpen") or 0
-                # Reliability is governed by CONFIRMATION, not mere presence. A
-                # provisional/unconfirmed anchor (LIVE_TICK_0915_PROVISIONAL,
-                # OPEN_PENDING_*) must serialize openReliable=false even when a
-                # value exists. day_open_val itself stays presence-based below so
-                # the displayed regime/lead/T.TYPE are unchanged.
+                # VALUE VISIBILITY is decoupled from RELIABILITY. Open/Change are shown
+                # whenever a day_open value exists, so the column never collapses to "—"
+                # after a restart with only a provisional/uncorroborated anchor.
+                # openReliable still follows CONFIRMATION (honest flag); day_open_val
+                # itself stays presence-based so regime/lead/T.TYPE are unchanged.
                 open_reliable = bool(d.get("dayOpenConfirmed", False))
                 ce_gain = round(ce_close - ce_day_open, 2) if ce_close and ce_day_open else 0
                 pe_gain = round(pe_close - pe_day_open, 2) if pe_close and pe_day_open else 0
@@ -903,13 +903,13 @@ async def get_table_snapshot(index: str = "NIFTY"):
                     "ltp":          _r(ltp_val),
                     "ce":           _r(ce_close),
                     "pe":           _r(pe_close),
-                    "open":             _r(day_open_val) if open_reliable else None,
+                    "open":             _r(day_open_val) if day_open_val else None,
                     "openReliable":     open_reliable,
                     "dayOpenSource":    d.get("dayOpenSource"),
                     "dayOpenTimestamp": d.get("dayOpenTimestamp"),
                     "dayOpenConfirmed": d.get("dayOpenConfirmed", False),
                     "dayOpenMismatch":  d.get("dayOpenMismatch", False),
-                    "change":           round(ltp_val - day_open_val, 2) if ltp_val and open_reliable else None,
+                    "change":           round(ltp_val - day_open_val, 2) if (ltp_val and day_open_val) else None,
                     "lead":    lead_str,
                     "regime":  regime_val,
                     "indReg":  ind_reg_str,
@@ -950,13 +950,15 @@ async def get_table_snapshot(index: str = "NIFTY"):
         ltp    = strike.close
         ce_ltp = strike.ce_close
         pe_ltp = strike.pe_close
-        # Reliability is governed by CONFIRMATION, not mere presence. The
-        # day_open VALUE used for regime/T.TYPE/lead stays presence-based
-        # (unchanged) — only the exposed openReliable flag and the open/change
-        # display fields follow confirmation.
+        # VALUE VISIBILITY is decoupled from RELIABILITY. The Open/Change values are
+        # shown whenever a day_open exists (from any source) — so the column never
+        # collapses to "—" after a restart that only has a provisional/uncorroborated
+        # anchor. openReliable still follows CONFIRMATION (honest flag); the day_open
+        # VALUE feeding regime/T.TYPE/lead stays presence-based (unchanged).
         open_reliable = strike.day_open_confirmed
         day_open = strike.day_open if strike.day_open is not None else 0.0
-        change = round(ltp - day_open, 2) if open_reliable else None
+        _has_open = strike.day_open is not None
+        change = round(ltp - day_open, 2) if (_has_open and ltp) else None
 
         ce_gain = round(ce_ltp - (strike.ce_day_open or 0.0), 2)
         pe_gain = round(pe_ltp - (strike.pe_day_open or 0.0), 2)
@@ -980,7 +982,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "ltp":          _r(ltp),
             "ce":           _r(ce_ltp),
             "pe":           _r(pe_ltp),
-            "open":              _r(strike.day_open) if open_reliable else None,
+            "open":              _r(strike.day_open) if _has_open else None,
             "openReliable":      open_reliable,
             "dayOpenSource":     strike.day_open_source,
             "dayOpenTimestamp":  strike.day_open_timestamp,
