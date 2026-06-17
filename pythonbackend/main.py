@@ -39,6 +39,17 @@ async def lifespan(app: FastAPI):
     # Initialize SQLite database on startup
     await init_db()
     await ensure_manual_trades_table()
+    # LIVE-lifecycle startup recovery scan — DB-READ-ONLY and fail-closed by
+    # default (no broker call unless LIVE_LIFECYCLE_RUNTIME_ENABLED=true). Logs
+    # clean state or records in-flight live orders so a FUTURE live submit path
+    # refuses to send. Never mutates broker; never enables StrategyRunner LIVE.
+    try:
+        from app.services.live_lifecycle_runtime import startup_recovery_scan
+        await startup_recovery_scan()
+    except Exception as _exc:  # never block app startup on the recovery scan
+        import logging
+        logging.getLogger(__name__).warning(
+            "LIVE_RECOVERY_SCAN_STARTUP_SKIPPED | %s", type(_exc).__name__)
     yield
     # Shutdown logic can go here (e.g. stop_runner)
 

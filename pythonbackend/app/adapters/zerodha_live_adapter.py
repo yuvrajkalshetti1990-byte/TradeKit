@@ -315,6 +315,26 @@ def live_send_allowed() -> bool:
     return LIVE_SEND_CAPABILITY_IMPLEMENTED and _zerodha_live_execution_enabled()
 
 
+def is_live_send_capability_available(*, kill_switch_disengaged: bool | None = None) -> bool:
+    """Capability helper (fail-closed). Returns True ONLY when the hard backstop
+    constant is implemented AND the live env gate is on AND the kill switch is
+    disengaged. The bare constant LIVE_SEND_CAPABILITY_IMPLEMENTED stays False as
+    the ultimate backstop, so this is ALWAYS False in production today — flipping
+    it to true is a separate, explicitly-approved future phase. Tests may patch
+    the constant to exercise the all-green path. Read-only; no broker call."""
+    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+        return False
+    if not _zerodha_live_execution_enabled():
+        return False
+    if kill_switch_disengaged is None:
+        try:
+            from app.adapters.live_kill_switch import is_broker_mutation_allowed
+            kill_switch_disengaged = is_broker_mutation_allowed()[0]
+        except Exception:
+            return False
+    return bool(kill_switch_disengaged)
+
+
 class ZerodhaSendCapableAdapter:
     """Send-capable Zerodha execution adapter skeleton — HARD-DISABLED (LIVE-6A).
 
