@@ -59,7 +59,15 @@ def _headers(api_key: str, access_token: str) -> dict[str, str]:
 def _fetch(url: str, api_key: str, access_token: str,
            http_get: HttpGet | None) -> dict[str, Any]:
     """GET one Kite endpoint. Returns {"ok", "data"|None, "error"|None}.
-    Ambiguity (non-200 / bad body / exception) is reported, never retried."""
+    Ambiguity (non-200 / bad body / exception) is reported, never retried.
+
+    Rate-limited (Phase 11): if the per-broker token bucket is empty the GET is
+    NOT made — we fail closed with a RATE_LIMITED error (no sleep, no retry).
+    Callers (poller/reconciler) already treat a non-ok fetch as AMBIGUOUS → no
+    DB change. Tests can disable the gate via reset_all_limiters / configure."""
+    from app.adapters.broker_rate_limit import get_rate_limiter
+    if not get_rate_limiter("ZERODHA").allow():
+        return {"ok": False, "data": None, "error": "RATE_LIMITED"}
     getter = http_get if http_get is not None else _default_kite_get
     try:
         status_code, body = getter(url, _headers(api_key, access_token))
