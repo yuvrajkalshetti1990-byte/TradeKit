@@ -251,6 +251,13 @@ class StrategyRunner:
         self.paper_execution_adapter = PaperExecutionAdapter()
         self.paper_execution_adapter.set_runner(self)
 
+        # Execution-mode dispatch boundary. PAPER delegates straight through to the
+        # PaperExecutionAdapter above (byte-identical); LIVE routes through the
+        # readiness-gated, fail-closed guarded boundary (dormant — never sends
+        # today). The runner imports ONLY this service, never a broker send adapter.
+        from app.services.execution_service import ExecutionService
+        self.execution_service = ExecutionService(self)
+
         # Per-strike state machines — the core Pine Script parity structure
         self.strikes: dict[StrikeLabel, StrikeState] = {}
         self._strike_buffers: dict[StrikeLabel, list[dict[str, Any]]] = {}
@@ -3570,7 +3577,7 @@ class StrategyRunner:
         # persisted (create_trade + entry_snapshot_json + record_trade_entry +
         # current_trade_id + log). Behavior is byte-identical to the previous inline
         # block — same trade_id format, same DB row shape, same API/UI contract.
-        adapter_result = await self.paper_execution_adapter.open_strategy_trade(
+        adapter_result = await self.execution_service.execute_entry(
             label=label,
             direction=TradeDirection.LONG if is_long else TradeDirection.SHORT,
             signal=signal,
@@ -3640,7 +3647,7 @@ class StrategyRunner:
         # byte-identical: same exit price source (strike.close at this instant),
         # same realized_pnl formula, same DB CLOSED row shape, same API/UI contract.
         exit_price = strike.close
-        adapter_result = await self.paper_execution_adapter.close_strategy_trade(
+        adapter_result = await self.execution_service.execute_exit(
             trade_id=trade_id,
             label=label,
             exit_price=exit_price,

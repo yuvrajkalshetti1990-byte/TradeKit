@@ -1,0 +1,139 @@
+"""StrategyRunner LIVE readiness gate — the single authority that answers
+"is StrategyRunner LIVE allowed?". It DEFAULTS TO NO-GO and only reports READY
+when every gate is explicitly satisfied. It NEVER enables anything, never calls a
+broker mutation, and never wires StrategyRunner LIVE — it only evaluates.
+
+External, time-sensitive facts (token valid, market data fresh, Day Open ok,
+recent read-only broker validation, static IPv4, risk limits) are passed in by
+the caller (None = unknown = blocker), so this stays pure/offline and testable.
+"""
+from __future__ import annotations
+
+import logging
+import pathlib
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_BACKEND = pathlib.Path(__file__).resolve().parents[2]
+
+
+async def evaluate_live_readiness(
+    *,
+    token_valid: bool | None = None,
+    broker_session_ready: bool | None = None,
+    static_ipv4_ok: bool | None = None,
+    broker_validation_recent: bool | None = None,
+    market_data_fresh: bool | None = None,
+    day_open_ok: bool | None = None,
+    risk_limits_configured: bool | None = None,
+    recon_loop_healthy_or_off: bool | None = None,
+    poller_healthy: bool | None = None,
+    ui_live_approved: bool = False,
+) -> dict[str, Any]:
+    """Return the structured readiness verdict. Default (no args) = NO-GO."""
+    blockers: list[str] = []
+    warnings: list[str] = []
+    evidence: dict[str, Any] = {}
+
+    # ── Hard internal gates (read from code/runtime state) ───────────────────
+    from app.adapters.zerodha_live_adapter import (
+        LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled,
+    )
+    from app.adapters.live_kill_switch import is_broker_mutation_allowed, is_engaged
+
+    evidence["liveSendCapabilityImplemented"] = LIVE_SEND_CAPABILITY_IMPLEMENTED
+    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+        blockers.append("CAPABILITY_NOT_IMPLEMENTED")
+
+    evidence["zerodhaLiveExecutionEnabled"] = _zerodha_live_execution_enabled()
+    if not _zerodha_live_execution_enabled():
+        blockers.append("LIVE_ENV_GATE_OFF")
+
+    mutation_allowed, ks_reason = is_broker_mutation_allowed()
+    evidence["killSwitchEngaged"] = is_engaged()
+    evidence["mutationAllowed"] = mutation_allowed
+    if not mutation_allowed:
+        blockers.append(f"KILL_SWITCH:{ks_reason}")
+
+    # ── DB clean (no active / UNKNOWN / recon live orders) ───────────────────
+    from app.services.live_lifecycle_runtime import scan_in_flight_live_orders
+    summary = await scan_in_flight_live_orders()
+    evidence["dbActiveOrders"] = summary["active_count"]
+    evidence["dbUnknown"] = summary["unknown_count"]
+    evidence["dbReconRequired"] = summary["recon_count"]
+    if summary["active_count"] > 0:
+        blockers.append(f"DB_ACTIVE_ORDERS:{summary['active_count']}")
+    if summary["unknown_count"] > 0:
+        blockers.append(f"DB_UNKNOWN_ORDERS:{summary['unknown_count']}")
+    if summary["recon_count"] > 0:
+        blockers.append(f"DB_RECON_REQUIRED:{summary['recon_count']}")
+
+    # ── Module-presence gates (guards/boundary wired) ────────────────────────
+    for label, mod in (("duplicateGuard", "app.adapters.live_duplicate_guard"),
+                       ("rateLimitGuard", "app.adapters.broker_rate_limit"),
+                       ("fillSourceOfTruth", "app.services.live_fill_pnl"),
+                       ("executionBoundary", "app.services.live_execution_service")):
+        try:
+            __import__(mod)
+            evidence[label] = True
+        except Exception:
+            evidence[label] = False
+            blockers.append(f"MISSING_{label}")
+
+    # ── StrategyRunner must NOT import a broker mutation path directly ────────
+    sr_clean = _strategy_runner_has_no_direct_broker_send()
+    evidence["strategyRunnerNoDirectBrokerSend"] = sr_clean
+    if not sr_clean:
+        blockers.append("STRATEGY_RUNNER_DIRECT_BROKER_SEND")
+
+    # ── Caller-supplied external facts (None = unknown = blocker) ────────────
+    external = {
+        "tokenValid": token_valid, "brokerSessionReady": broker_session_ready,
+        "staticIpv4Ok": static_ipv4_ok, "brokerValidationRecent": broker_validation_recent,
+        "marketDataFresh": market_data_fresh, "dayOpenOk": day_open_ok,
+        "riskLimitsConfigured": risk_limits_configured,
+        "reconLoopHealthyOrOff": recon_loop_healthy_or_off, "pollerHealthy": poller_healthy,
+    }
+    for k, v in external.items():
+        evidence[k] = v
+        if v is None:
+            blockers.append(f"UNKNOWN_{k}")
+        elif v is False:
+            blockers.append(f"NOT_READY_{k}")
+
+    evidence["uiLiveApproved"] = ui_live_approved
+    if not ui_live_approved:
+        warnings.append("UI_LIVE_NOT_APPROVED")
+
+    live_ready = len(blockers) == 0
+    # StrategyRunner LIVE additionally requires the no-direct-send invariant.
+    sr_allowed = live_ready and sr_clean
+    # Manual CLI is a separate gated test path — usable when the DB is clean
+    # (it still requires per-invocation env + exact confirmation phrase).
+    manual_cli_allowed = (summary["active_count"] == 0
+                          and summary["unknown_count"] == 0
+                          and summary["recon_count"] == 0)
+
+    reasons = ["LIVE_READY"] if live_ready else ["NO_GO"]
+    return {
+        "liveReady": live_ready,
+        "strategyRunnerLiveAllowed": sr_allowed,
+        "manualCliAllowed": manual_cli_allowed,
+        "reasons": reasons,
+        "blockers": blockers,
+        "warnings": warnings,
+        "evidence": evidence,
+    }
+
+
+def _strategy_runner_has_no_direct_broker_send() -> bool:
+    """True if strategy_runner.py does not import/reference a broker mutation
+    path directly (it must go through the execution-service boundary)."""
+    try:
+        src = (_BACKEND / "app/strategy/strategy_runner.py").read_text()
+    except Exception:
+        return False
+    banned = ("zerodha_live_adapter", "ZerodhaSendCapableAdapter", "_KITE_PLACE_ORDER_URL",
+              "submit_manual_test_limit_order", "kiteconnect", "KiteConnect")
+    return not any(b in src for b in banned)

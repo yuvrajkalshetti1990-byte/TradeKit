@@ -105,6 +105,10 @@ def _mock_runner(monkeypatch, short_scope, label):
         _calc_mode_str=lambda *a, **k: "TREND",
         _calc_trade_type=lambda *a, **k: "Sell",
     )
+    # _execute_entry now routes through the ExecutionService dispatch boundary;
+    # in PAPER mode (default) it delegates straight to paper_execution_adapter.
+    from app.services.execution_service import ExecutionService
+    runner.execution_service = ExecutionService(runner)
     return runner, adapter, strike
 
 
