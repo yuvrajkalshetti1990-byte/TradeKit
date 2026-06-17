@@ -114,8 +114,10 @@ class StrikeState:
     #   "FINALIZED_CANDLE_0915"     — finalized exact 09:15 candle (authoritative fallback)
     #   "FINALIZED_CANDLE_0915_RECOVERY" / "FINALIZED_CANDLE_0915_CORRECTED_BROKER_OPEN"
     #   "REST_CANDLE_0915" / "REST_CONFIRMED_TICK_MATCH"
-    #   "BROKER_OPTION_OPEN_0915"   — broker open_price; confirmed ONLY when corroborated by the
-    #                                 finalized 09:15 candle, else confirmed=False (provisional)
+    #   "BROKER_OPTION_OPEN_0915"             — broker open_price corroborated by the finalized
+    #                                            09:15 candle (confirmed=True, reliable)
+    #   "BROKER_OPTION_OPEN_0915_PROVISIONAL" — broker open_price not yet corroborated; VALUE is
+    #                                            displayed but confirmed=False (openReliable=false)
     #   "OPEN_PENDING_BROKER_OPTION_OPEN" | None — not yet available
     day_open_source: str | None = None
     day_open_timestamp: str | None = None   # ISO string when anchor was set

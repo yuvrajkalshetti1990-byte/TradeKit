@@ -201,8 +201,8 @@ async def test_broker_open_uncorroborated_not_confirmed(monkeypatch):
     now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
     await r._acquire_broker_option_open(now)
     s = r.strikes[StrikeLabel.S3]
-    assert s.day_open == round(223.4 + 109.95, 2)
-    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
+    assert s.day_open == round(223.4 + 109.95, 2)      # VALUE present (shown, not hidden)
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
     assert s.day_open_confirmed is False
 
 

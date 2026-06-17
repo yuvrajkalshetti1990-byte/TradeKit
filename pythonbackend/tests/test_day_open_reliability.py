@@ -1,13 +1,14 @@
 """Track C — Day Open reliability serialization correctness.
 
-The reliability flag exposed by /table-snapshot (and the market-data-health
-endpoint) must be governed by CONFIRMATION (`day_open_confirmed`), NOT by mere
-presence (`day_open is not None`). A provisional/unconfirmed anchor that happens
-to carry a value must serialize `openReliable=false`.
+`openReliable` is governed by CONFIRMATION (`day_open_confirmed`), NOT by mere
+presence. UPDATED 2026-06-17: VALUE VISIBILITY is DECOUPLED from reliability —
+the Open/Change VALUES are shown whenever a `day_open` exists (from any source),
+so the column never collapses to "—" after a restart with only a provisional/
+uncorroborated anchor. `openReliable` still reflects confirmation honestly.
 
-Scope (approved 2026-06-17): serialization-only. These tests also LOCK IN that:
-  * broker-open (BROKER_OPTION_OPEN_0915, confirmed=True) remains reliable — its
-    anchor confirmation behavior was intentionally NOT changed today;
+These tests LOCK IN that:
+  * a value is SHOWN even when unconfirmed (openReliable=false, value present);
+  * "—" appears only when NO day_open value exists;
   * the displayed regime / T.TYPE are unchanged for an unconfirmed-but-present
     open (the day_open VALUE feeding regime/T.TYPE stays presence-based).
 """
@@ -69,22 +70,46 @@ async def _snapshot_live(monkeypatch, strike: StrikeState) -> dict:
 # ── Live path (StrikeState) ──────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_unconfirmed_nonnull_day_open_not_reliable(monkeypatch):
-    """A non-null but unconfirmed day_open must NOT be reliable (the bug)."""
-    s = _make_strike(day_open=448.0, confirmed=False, source="LIVE_TICK_0915_PROVISIONAL")
+async def test_unconfirmed_nonnull_day_open_shown_but_unreliable(monkeypatch):
+    """A non-null but unconfirmed day_open is SHOWN (value + change), flagged unreliable.
+    The value must NOT be hidden just because openReliable=false (restart regression fix)."""
+    s = _make_strike(day_open=448.0, confirmed=False, source="BROKER_OPTION_OPEN_0915_PROVISIONAL")
     row = await _snapshot_live(monkeypatch, s)
     assert row["openReliable"] is False
-    assert row["open"] is None          # value withheld while unreliable
-    assert row["change"] is None
+    assert row["open"] == 448.0                          # VALUE shown, not hidden
+    assert row["change"] == round(s.close - 448.0, 2)    # change shown
     assert row["dayOpenConfirmed"] is False
+    assert row["dayOpenSource"] == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
 
 
 @pytest.mark.asyncio
-async def test_provisional_tick_open_unreliable(monkeypatch):
-    s = _make_strike(day_open=450.0, confirmed=False, source="LIVE_TICK_0915_PROVISIONAL")
+async def test_restart_broker_only_open_visible_unreliable(monkeypatch):
+    """Restart after 09:15 with ONLY a provisional broker open: Open visible, reliable=false."""
+    s = _make_strike(day_open=420.85, confirmed=False, source="BROKER_OPTION_OPEN_0915_PROVISIONAL")
     row = await _snapshot_live(monkeypatch, s)
+    assert row["open"] == 420.85
     assert row["openReliable"] is False
-    assert row["dayOpenSource"] == "LIVE_TICK_0915_PROVISIONAL"
+    assert row["dayOpenSource"] == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_live_tick_open_visible_reliable(monkeypatch):
+    """Confirmed live 09:15 tick: Open visible, reliable=true."""
+    s = _make_strike(day_open=333.35, confirmed=True, source="LIVE_TICK_0915_CONFIRMED")
+    row = await _snapshot_live(monkeypatch, s)
+    assert row["open"] == 333.35
+    assert row["openReliable"] is True
+    assert row["dayOpenSource"] == "LIVE_TICK_0915_CONFIRMED"
+
+
+@pytest.mark.asyncio
+async def test_no_day_open_source_shows_dash(monkeypatch):
+    """No day_open from any source → Open is None (UI renders '—')."""
+    s = _make_strike(day_open=None, confirmed=False, source=None)
+    row = await _snapshot_live(monkeypatch, s)
+    assert row["open"] is None
+    assert row["change"] is None
+    assert row["openReliable"] is False
 
 
 @pytest.mark.asyncio
@@ -156,12 +181,14 @@ def _offline_data(*, day_open, confirmed, source):
 
 
 @pytest.mark.asyncio
-async def test_offline_unconfirmed_not_reliable(monkeypatch):
+async def test_offline_unconfirmed_shown_but_unreliable(monkeypatch):
+    """Offline last-session path: unconfirmed broker open is SHOWN, flagged unreliable."""
     row = await _snapshot_offline(
-        monkeypatch, _offline_data(day_open=448.0, confirmed=False, source="LIVE_TICK_0915_PROVISIONAL"))
+        monkeypatch, _offline_data(day_open=448.0, confirmed=False, source="BROKER_OPTION_OPEN_0915_PROVISIONAL"))
     assert row["openReliable"] is False
-    assert row["open"] is None
-    assert row["change"] is None
+    assert row["open"] == 448.0                          # VALUE shown, not hidden
+    assert row["change"] == round(230.0 - 448.0, 2)      # close=230.0 in _offline_data
+    assert row["dayOpenSource"] == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
 
 
 @pytest.mark.asyncio

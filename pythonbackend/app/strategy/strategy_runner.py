@@ -1749,16 +1749,21 @@ class StrategyRunner:
             strike.ce_day_open = ce_o
             strike.pe_day_open = pe_o
             strike.day_open = _bro_open
-            strike.day_open_source = "BROKER_OPTION_OPEN_0915"
             strike.day_open_mismatch = False
             strike.day_open_timestamp = now.isoformat()
             _BROKER_CORROBORATION_TOL = 1.00
             _fin_corr = self._finalized_0915_candle(label, _today)
             if (_fin_corr is not None and _fin_corr.get("open") is not None
                     and abs(_bro_open - float(_fin_corr["open"])) <= _BROKER_CORROBORATION_TOL):
+                # Corroborated by the independent finalized 09:15 candle → reliable.
+                strike.day_open_source = "BROKER_OPTION_OPEN_0915"
                 strike.day_open_confirmed = True
                 _corr_note = f"CORROBORATED finalizedOpen={float(_fin_corr['open']):.2f} confirmed=True"
             else:
+                # No corroboration yet → value is SHOWN (PROVISIONAL) but NOT reliable.
+                # The candle-miss guard and reconciliation paths recognize this source so
+                # the displayed Open is never cleared to "—" while a broker value exists.
+                strike.day_open_source = "BROKER_OPTION_OPEN_0915_PROVISIONAL"
                 strike.day_open_confirmed = False
                 if _fin_corr is None or _fin_corr.get("open") is None:
                     _corr_note = "UNCORROBORATED (no finalized 09:15 candle yet) confirmed=False"
@@ -3013,8 +3018,12 @@ class StrategyRunner:
                     if not new_candle:
                         available = [c["date"] for c in strike_data.straddle_candles[-3:]] if strike_data.straddle_candles else []
                         logger.warning(f"CANDLE_MISS [{label.value}] target={target_iso} | last_3_available={available}")
-                        if "09:15:00" in target_iso and strike.day_open_source != "BROKER_OPTION_OPEN_0915":
+                        if "09:15:00" in target_iso and strike.day_open_source not in (
+                            "BROKER_OPTION_OPEN_0915", "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+                        ):
                             # Clear stale backfill day_open so UI shows unreliable rather than prior-session open.
+                            # Guard protects BOTH broker sources (confirmed + provisional) — a provisional
+                            # broker Open is still a real displayed value and must not be cleared to "—".
                             # Tier 2 recovery (below) will set it once Fyers finalises the 09:15 bar.
                             # Guard: never clear a BROKER_OPTION_OPEN_0915 anchor (it owns displayed OPEN).
                             strike.day_open = None
@@ -3213,10 +3222,12 @@ class StrategyRunner:
                     )
                     if _fin_0915 is not None and strike.day_open is not None:
                         _fin_open = _fin_0915["open"]
-                        if strike.day_open_source == "BROKER_OPTION_OPEN_0915":
-                            # Product rule: BROKER_OPTION_OPEN_0915 owns displayed day_open.
-                            # The finalized 09:15 candle is DIAGNOSTIC ONLY by default — log
-                            # the comparison once per strike, never silently overwrite.
+                        if strike.day_open_source in ("BROKER_OPTION_OPEN_0915",
+                                                       "BROKER_OPTION_OPEN_0915_PROVISIONAL"):
+                            # Broker open owns the displayed day_open VALUE. The finalized
+                            # 09:15 candle is DIAGNOSTIC by default — log the comparison once,
+                            # never silently overwrite. On match it CORROBORATES (upgrades a
+                            # PROVISIONAL broker open to confirmed); on >1.0 divergence it corrects.
                             _bdiff = strike.day_open - _fin_open
                             _logged = getattr(self, "_broker_open_compare_logged", None)
                             if _logged is None:
@@ -3264,6 +3275,8 @@ class StrategyRunner:
                                 if not strike.day_open_confirmed:
                                     strike.day_open_confirmed = True
                                     strike.day_open_mismatch = False
+                                    # Normalize PROVISIONAL → corroborated broker source.
+                                    strike.day_open_source = "BROKER_OPTION_OPEN_0915"
                                     strike.day_open_timestamp = datetime.now(MARKET_TZ).isoformat()
                                     logger.info(
                                         f"BROKER_OPTION_OPEN_CORROBORATED [{label.value}]: "
