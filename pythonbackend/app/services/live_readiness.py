@@ -30,6 +30,12 @@ async def evaluate_live_readiness(
     recon_loop_healthy_or_off: bool | None = None,
     poller_healthy: bool | None = None,
     ui_live_approved: bool = False,
+    # Granular risk-limit readiness (None = unknown = blocker; False = not ready).
+    # Additive — these do NOT change strategy risk logic; they only gate readiness.
+    daily_mtm_limit_configured: bool | None = None,
+    max_lots_per_order_configured: bool | None = None,
+    max_open_live_orders_configured: bool | None = None,
+    daily_loss_limit_configured: bool | None = None,
 ) -> dict[str, Any]:
     """Return the structured readiness verdict. Default (no args) = NO-GO."""
     blockers: list[str] = []
@@ -94,6 +100,11 @@ async def evaluate_live_readiness(
         "marketDataFresh": market_data_fresh, "dayOpenOk": day_open_ok,
         "riskLimitsConfigured": risk_limits_configured,
         "reconLoopHealthyOrOff": recon_loop_healthy_or_off, "pollerHealthy": poller_healthy,
+        # Granular risk-limit readiness (additive).
+        "dailyMtmLimitConfigured": daily_mtm_limit_configured,
+        "maxLotsPerOrderConfigured": max_lots_per_order_configured,
+        "maxOpenLiveOrdersConfigured": max_open_live_orders_configured,
+        "dailyLossLimitConfigured": daily_loss_limit_configured,
     }
     for k, v in external.items():
         evidence[k] = v

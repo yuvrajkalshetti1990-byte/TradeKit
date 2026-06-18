@@ -43,10 +43,11 @@ def test_no_public_live_submit_cancel_modify_route():
     routes_dir = _BACKEND / "app" / "routes"
     for p in routes_dir.glob("*.py"):
         src = p.read_text()
+        # No route may place/cancel/modify a real broker order. (The fail-closed
+        # request-live CONTROL-PLANE route is allowed — it places no order; it is
+        # covered by test_request_live_route.py.)
         assert "submit_manual_test_limit_order" not in src, f"{p.name}"
         assert "_KITE_PLACE_ORDER_URL" not in src, f"{p.name}"
-        # no request-live activation route (Option A is read-only)
-        assert "request-live" not in src, f"{p.name} must not expose a LIVE activation route"
 
 
 def test_strategy_config_still_blocks_live():
