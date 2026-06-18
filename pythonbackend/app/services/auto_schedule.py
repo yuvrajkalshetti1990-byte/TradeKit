@@ -1,0 +1,331 @@
+"""Server-side IST scheduler (Phase C) for the Auto Start + Auto Strike workflow.
+
+PAPER-ONLY. Drives two daily events for the configured default index:
+
+  09:01 IST (prepare): wake, verify market-day + token presence, mark auto-start
+                       pending. NO warmup, NO orders, NO strike-specific state.
+  09:08 IST (select) : run the read-only LIVE-quote Auto Strike Preview, save to
+                       the Strike Selection Master (fail-closed on stale quote;
+                       never overwrite MANUAL), APPLY the final strikes to the
+                       PAPER config, then start (or hot-reload) the PAPER engine
+                       and let it warm up.
+
+HARD GUARANTEES:
+  - No LIVE enablement, no broker order submit/cancel/modify, no broker mutation.
+  - execution_mode is forced to PAPER on every apply/start.
+  - Idempotent: once per trading date per index; restart-safe (state reconstructed
+    from the Strike Selection Master + live engine state).
+  - If the engine is running with an ACTIVE trade, strikes are NOT changed
+    (fail-closed). If the 09:08 quote is stale/missing, nothing is saved/started.
+  - NOT a browser timer — runs as an asyncio task in the FastAPI lifespan.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.services import automation_settings as au
+from app.services import strike_selection_master as sm
+
+logger = logging.getLogger(__name__)
+
+_IST = ZoneInfo("Asia/Kolkata")
+_TICK_SECONDS = 20  # loop cadence; events fire on the first tick at/after their time
+
+
+class _SchedulerState:
+    def __init__(self) -> None:
+        self.date: str | None = None
+        self.fired: set[str] = set()          # event keys fired today, e.g. "prepare:NIFTY"
+        self.last_prepare: str | None = None
+        self.last_select: str | None = None
+        self.last_start: str | None = None
+        self.warmup_status: str = "PENDING"   # PENDING | READY | FAILED | SKIPPED
+        self.last_select_result: str | None = None
+
+    def roll_date(self, today: str) -> None:
+        if self.date != today:
+            self.date = today
+            self.fired = set()
+            self.warmup_status = "PENDING"
+
+
+_state = _SchedulerState()
+_task: asyncio.Task | None = None
+_running = False
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _now() -> datetime:
+    return datetime.now(_IST)
+
+
+def _hhmm_to_min(s: str) -> int:
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def _is_market_day(index: str, now: datetime) -> bool:
+    """True on non-holiday weekdays. Uses the existing session model (weekend +
+    declared holiday → HOLIDAY). Fail-open to weekday-only if the model errors."""
+    try:
+        from app.models.market_session import compute_session_state
+        state = compute_session_state(index, now).get("state")
+        if state == "HOLIDAY":
+            return False
+        return True
+    except Exception:
+        return now.weekday() < 5  # at minimum, skip weekends
+
+
+def _apply_strikes_to_config(config: Any, strikes: list[dict[str, Any]]) -> int:
+    """Set per-label strike price on the config from the selection. Returns the
+    count applied. Only known S1..S5 labels with a positive strike are applied."""
+    by_label = {str(s.get("label")): s for s in (strikes or []) if s.get("label")}
+    applied = 0
+    for sc in config.strikes:
+        sel = by_label.get(sc.label)
+        if sel and sel.get("strike"):
+            sc.price = float(sel["strike"])
+            applied += 1
+    return applied
+
+
+# ── 09:01 prepare ─────────────────────────────────────────────────────────────
+
+async def _fire_prepare(index: str, now: datetime) -> None:
+    logger.info(f"AUTO_ENGINE_PREPARE_TRIGGERED | index={index} | now={now.strftime('%H:%M:%S')} IST")
+    # Read-only readiness signal only — NO engine start, NO warmup, NO orders,
+    # NO broker call. Token presence is checked by file existence only.
+    token_present = False
+    try:
+        from pathlib import Path
+        from app.config import DATA_DIR
+        base = Path(DATA_DIR) if DATA_DIR else Path(__file__).resolve().parents[2] / "data"
+        tok = base / "fyers-token.json"
+        token_present = tok.exists() and tok.stat().st_size > 0
+    except Exception:
+        token_present = False  # honest unknown → False
+    _state.last_prepare = now.isoformat()
+    logger.info(
+        f"AUTO_ENGINE_PREPARE_STATUS | index={index} | marketDay=True | tokenPresent={token_present}"
+    )
+
+
+# ── 09:08 select + apply + start ──────────────────────────────────────────────
+
+async def _resolve_selection(index: str, today: str, settings: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Resolve final strikes for today. Returns (selection, source_or_reason).
+    selection is a dict with a 'strikes' list, or None when nothing usable."""
+    status = await sm.get_status(index, today)
+    if status["source"] == sm.SOURCE_MANUAL:
+        logger.info(f"AUTO_STRIKE_SELECTION_SKIPPED_MANUAL_OVERRIDE | index={index} | date={today}")
+        current = await sm.get_current(index, today)
+        return ({"strikes": (current or {}).get("strikes", [])}, sm.SOURCE_MANUAL)
+
+    if not settings.get("autoStrikeSelectionEnabled"):
+        # Auto strike disabled — use whatever is already in the master/config.
+        current = await sm.get_current(index, today)
+        return ({"strikes": (current or {}).get("strikes", [])} if current else None, "AUTO_STRIKE_DISABLED")
+
+    logger.info(f"AUTO_STRIKE_SELECTION_TRIGGERED | index={index} | date={today}")
+    preview = await sm.run_auto_strike_preview(index)
+    selection, reason = sm.extract_selection_from_preview(preview)
+    if selection is None:
+        logger.warning(f"AUTO_STRIKE_SELECTION_FAILED_STALE_QUOTE | index={index} | reason={reason}")
+        return (None, reason or "PREVIEW_FAILED")
+    saved = await sm.save_auto_selection(index, today, selection)
+    if not saved["saved"]:
+        # stale quote / manual override → fail closed; do NOT proceed to start
+        return (None, saved["reason"])
+    return (selection, sm.SOURCE_AUTO)
+
+
+async def _apply_and_start(index: str, selection: dict[str, Any], today: str) -> None:
+    """Apply final strikes to the PAPER config, then start or hot-reload the PAPER
+    engine. Fail-closed if a running engine has an ACTIVE trade."""
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+    from app.strategy.strategy_runner import get_runner, start_runner
+
+    idx = IndexType(index)
+    runner = get_runner(idx)
+
+    # Running engine with an active trade → do NOT change strikes (rule 3).
+    if runner is not None and getattr(runner.state, "engine_running", False):
+        active = any(getattr(t, "is_active", False) for t in runner.state.active_trades)
+        if active:
+            logger.warning(
+                f"AUTO_APPLY_SKIPPED_ACTIVE_TRADE | index={index} | date={today} "
+                f"| strikes unchanged (fail-closed)"
+            )
+            _state.warmup_status = "SKIPPED"
+            return
+
+    config = StrategyConfig.load_from_disk(idx)
+    config.execution_mode = "PAPER"  # PAPER-only, always
+    applied = _apply_strikes_to_config(config, selection.get("strikes", []))
+    config.save_to_disk()
+
+    if runner is not None and getattr(runner.state, "engine_running", False):
+        logger.info(f"AUTO_PAPER_ENGINE_HOT_RELOAD | index={index} | strikesApplied={applied}")
+        logger.info(f"AUTO_WARMUP_STARTED | index={index}")
+        await runner.hot_reload_config(config, reason="AUTO_0908_STRIKE_APPLY")
+    else:
+        logger.info(f"AUTO_PAPER_ENGINE_START_TRIGGERED | index={index} | strikesApplied={applied}")
+        logger.info(f"AUTO_WARMUP_STARTED | index={index}")
+        runner = await start_runner(config)
+
+    _state.last_start = _now().isoformat()
+    await sm.mark_applied(index, today)
+    # Bounded, non-blocking-ish warmup confirmation (does not gate trading).
+    for _ in range(30):
+        if not getattr(runner.state, "is_warming_up", True):
+            _state.warmup_status = "READY"
+            logger.info(f"AUTO_WARMUP_COMPLETED | index={index}")
+            return
+        await asyncio.sleep(1)
+    _state.warmup_status = "PENDING"  # still warming; existing warmup logs continue
+
+
+async def _fire_select(index: str, now: datetime, today: str, settings: dict[str, Any]) -> None:
+    selection, source = await _resolve_selection(index, today, settings)
+    _state.last_select = now.isoformat()
+    _state.last_select_result = source
+    if source == sm.SOURCE_AUTO:
+        logger.info(f"AUTO_STRIKE_SELECTION_SAVED | index={index} | date={today}")
+    if selection is None or not selection.get("strikes"):
+        logger.warning(f"AUTO_SELECT_FAILED_CLOSED | index={index} | reason={source} | engine NOT started")
+        _state.warmup_status = "FAILED"
+        return
+    if not settings.get("autoStartPaperEngineEnabled"):
+        logger.info(f"AUTO_START_DISABLED | index={index} | strikes saved, engine not auto-started")
+        _state.warmup_status = "SKIPPED"
+        return
+    await _apply_and_start(index, selection, today)
+
+
+# ── tick + reconstruction ─────────────────────────────────────────────────────
+
+async def _reconstruct_fired(index: str, today: str) -> None:
+    """Restart-safe: if today's master row already exists, the select event is
+    considered done; if the engine is already running, prepare is done too."""
+    try:
+        current = await sm.get_current(index, today)
+        # The select step is "done" only if the scheduler already ran it: an AUTO
+        # row means auto-save ran; applied_to_strategy_config means apply+start ran.
+        # A user's pre-09:08 MANUAL row that is NOT yet applied must still trigger
+        # the 09:08 apply+start (using the manual strikes).
+        if current is not None and (
+            current["source"] == sm.SOURCE_AUTO or current["applied_to_strategy_config"]
+        ):
+            _state.fired.add(f"select:{index}")
+        from app.strategy.types import IndexType
+        from app.strategy.strategy_runner import get_runner
+        runner = get_runner(IndexType(index))
+        if runner is not None and getattr(runner.state, "engine_running", False):
+            _state.fired.add(f"prepare:{index}")
+    except Exception:
+        pass  # best-effort reconstruction; never block the tick
+
+
+async def run_tick(now: datetime | None = None) -> dict[str, Any]:
+    """One scheduler evaluation. Safe to call repeatedly. Returns actions taken."""
+    now = now or _now()
+    today = now.strftime("%Y-%m-%d")
+    _state.roll_date(today)
+    settings = au.load_settings()
+    index = settings.get("defaultIndex", "NIFTY")
+    actions: list[str] = []
+
+    if not (settings.get("autoStartPaperEngineEnabled") or settings.get("autoStrikeSelectionEnabled")):
+        return {"actions": actions, "reason": "automation_disabled"}
+    if not _is_market_day(index, now):
+        return {"actions": actions, "reason": "not_market_day"}
+
+    await _reconstruct_fired(index, today)
+    now_min = now.hour * 60 + now.minute
+
+    prepare_key = f"prepare:{index}"
+    if (settings.get("autoStartPaperEngineEnabled")
+            and prepare_key not in _state.fired
+            and now_min >= _hhmm_to_min(settings["autoStartPaperEngineTimeIst"])):
+        _state.fired.add(prepare_key)
+        actions.append("prepare")
+        await _fire_prepare(index, now)
+
+    select_key = f"select:{index}"
+    if (select_key not in _state.fired
+            and now_min >= _hhmm_to_min(settings["autoStrikeSelectionTimeIst"])):
+        _state.fired.add(select_key)
+        actions.append("select")
+        await _fire_select(index, now, today, settings)
+
+    return {"actions": actions, "index": index, "date": today}
+
+
+def _next_run_ist(settings: dict[str, Any], now: datetime) -> str | None:
+    times = []
+    if settings.get("autoStartPaperEngineEnabled"):
+        times.append(settings["autoStartPaperEngineTimeIst"])
+    if settings.get("autoStrikeSelectionEnabled"):
+        times.append(settings["autoStrikeSelectionTimeIst"])
+    if not times:
+        return None
+    now_min = now.hour * 60 + now.minute
+    upcoming = sorted(t for t in times if _hhmm_to_min(t) > now_min)
+    if upcoming:
+        return f"{now.strftime('%Y-%m-%d')} {upcoming[0]} IST"
+    nxt = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    return f"{nxt} {sorted(times)[0]} IST"
+
+
+def scheduler_status() -> dict[str, Any]:
+    """Display-only scheduler state for the automation /status endpoint."""
+    settings = au.load_settings()
+    return {
+        "schedulerWired": _running,
+        "lastPrepareRun": _state.last_prepare,
+        "lastSelectRun": _state.last_select,
+        "lastSelectResult": _state.last_select_result,
+        "lastStartRun": _state.last_start,
+        "warmupStatus": _state.warmup_status,
+        "nextRunIst": _next_run_ist(settings, _now()),
+    }
+
+
+# ── lifecycle ─────────────────────────────────────────────────────────────────
+
+async def _loop() -> None:
+    logger.info("AUTO_SCHEDULER_STARTED")
+    while _running:
+        try:
+            await run_tick()
+        except Exception as exc:  # never let the loop die
+            logger.warning(f"AUTO_SCHEDULER_TICK_ERROR | {type(exc).__name__}: {exc}")
+        await asyncio.sleep(_TICK_SECONDS)
+    logger.info("AUTO_SCHEDULER_STOPPED")
+
+
+def start_scheduler() -> None:
+    global _task, _running
+    if _running:
+        return
+    _running = True
+    _task = asyncio.create_task(_loop())
+
+
+async def stop_scheduler() -> None:
+    global _task, _running
+    _running = False
+    if _task is not None:
+        _task.cancel()
+        try:
+            await _task
+        except (asyncio.CancelledError, Exception):
+            pass
+        _task = None

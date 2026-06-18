@@ -1073,6 +1073,10 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "tMode":    tmode_str,
             "tType":    ttype_str,
             "isATM":    is_atm,
+            # Phase 1 tick-freshness gate: True when this strike's CE/PE ticks are stale
+            # (older than the trade-block threshold) → LTP/P&L below are NOT trusted and
+            # the UI should render a pending/STALE state instead of the numeric value.
+            "tickStale":         bool(getattr(strike, "tick_stale", False)),
             "indicators": {
                 "rsi":           _r(ind.rsi),
                 "roc":           _r(ind.roc),
@@ -1135,6 +1139,10 @@ async def get_table_snapshot(index: str = "NIFTY"):
         "status": "success",
         "data": {
             "engineRunning":          runner.state.engine_running,
+            # Phase 1 tick-freshness gate: False when any strike holding a position has
+            # stale ticks → floating MTM/P&L shown is not tick-fresh. UI must mark it
+            # untrusted/STALE. Strategy math is unaffected by this flag.
+            "mtmTrusted":             bool(getattr(runner, "mtm_trusted", True)),
             "isWarmingUp":            runner.state.is_warming_up,
             "isReadyForMarket":       runner.state.is_ready_for_market,
             # Phase B4 — split readiness (additive; legacy fields above preserved)

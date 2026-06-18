@@ -22,6 +22,7 @@ from app.routes.symbol_master_health_routes import router as symbol_master_healt
 from app.routes.market_session_routes import router as market_session_router
 from app.routes.market_quotes_routes import router as market_quotes_router
 from app.routes.backtest_routes import router as backtest_router
+from app.routes.automation_routes import router as automation_router
 
 
 from db.database import init_db
@@ -51,8 +52,22 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning(
             "LIVE_RECOVERY_SCAN_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    # Auto Start + Auto Strike scheduler (PAPER-only, IST-aware, fail-closed).
+    # Background asyncio task — never a browser timer. No broker mutation.
+    try:
+        from app.services.auto_schedule import start_scheduler
+        start_scheduler()
+    except Exception as _exc:  # never block app startup on the scheduler
+        import logging
+        logging.getLogger(__name__).warning(
+            "AUTO_SCHEDULER_STARTUP_SKIPPED | %s", type(_exc).__name__)
     yield
-    # Shutdown logic can go here (e.g. stop_runner)
+    # Shutdown: stop the scheduler cleanly.
+    try:
+        from app.services.auto_schedule import stop_scheduler
+        await stop_scheduler()
+    except Exception:
+        pass
 
 app = FastAPI(title="Trading Platform Python Backend", lifespan=lifespan)
 
@@ -95,6 +110,7 @@ app.include_router(symbol_master_health_router)
 app.include_router(market_session_router)
 app.include_router(market_quotes_router)
 app.include_router(backtest_router)
+app.include_router(automation_router)
 
 
 @app.get("/")

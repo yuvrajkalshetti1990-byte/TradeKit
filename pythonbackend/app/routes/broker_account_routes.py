@@ -78,7 +78,13 @@ async def validate_account(account_id: str) -> dict[str, Any]:
     Returns the masked public account + sanitized validation result. LIVE stays blocked.
     """
     try:
-        return _ok(reg.validate_account(account_id))
+        # Offload the sync validation (which performs a bounded broker network call)
+        # to a worker thread so it can NEVER block the event loop. Combined with the
+        # registry-side lock-scope fix + circuit breaker, a slow/hung Zerodha endpoint
+        # can no longer stall the candle/tick/health loops or trip the watchdog.
+        import asyncio
+        result = await asyncio.to_thread(reg.validate_account, account_id)
+        return _ok(result)
     except reg.RegistryError as exc:
         status = 404 if "not found" in str(exc).lower() else 400
         raise HTTPException(status_code=status, detail=str(exc))

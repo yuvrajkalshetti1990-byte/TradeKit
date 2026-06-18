@@ -35,6 +35,40 @@ logger = logging.getLogger(__name__)
 _REGISTRY_FILE = DATA_DIR / "broker_registry.json"
 _lock = threading.Lock()
 
+# ── Phase 1 validate circuit breaker ────────────────────────────────────────
+# The Zerodha profile network call must NEVER (a) run inside _lock, or (b) be
+# retried into a hang. After CB_FAIL_THRESHOLD consecutive NETWORK failures for an
+# account, the breaker opens for CB_OPEN_SEC: validate returns the last persisted
+# status (inconclusive, circuitOpen=True) without touching the network. Conclusive
+# results (VALID/INVALID/EXPIRED) reset the breaker.
+import time as _time  # noqa: E402
+
+CB_FAIL_THRESHOLD: int = 3
+CB_OPEN_SEC: float = 60.0
+_validate_cb: dict[str, dict[str, Any]] = {}
+
+
+def _cb_record_failure(account_id: str) -> None:
+    cb = _validate_cb.setdefault(account_id, {"fails": 0, "open_until": None})
+    cb["fails"] = int(cb.get("fails", 0)) + 1
+    if cb["fails"] >= CB_FAIL_THRESHOLD:
+        cb["open_until"] = _time.monotonic() + CB_OPEN_SEC
+
+
+def _cb_reset(account_id: str) -> None:
+    _validate_cb[account_id] = {"fails": 0, "open_until": None}
+
+
+def _cb_is_open(account_id: str) -> bool:
+    cb = _validate_cb.get(account_id)
+    if not cb or not cb.get("open_until"):
+        return False
+    if _time.monotonic() >= cb["open_until"]:
+        # window elapsed → half-open: allow one trial, clear the timer
+        cb["open_until"] = None
+        return False
+    return True
+
 # ── Allowed value sets ──────────────────────────────────────────────────────
 BROKERS: frozenset[str] = frozenset({"FYERS", "DHAN", "ZERODHA"})
 
@@ -265,6 +299,10 @@ def validate_account(account_id: str, *, http_get: Any = None) -> dict[str, Any]
     """
     from app.adapters.zerodha_auth import validate_zerodha_profile
 
+    # 1) Read the account snapshot UNDER the lock, then release it. The network call
+    #    must NOT hold _lock (it would serialize every other registry op behind a slow
+    #    broker call) and must NOT block the event loop (the route offloads via
+    #    asyncio.to_thread).
     with _lock:
         data = _load()
         account = next((a for a in data["accounts"] if a.get("id") == account_id), None)
@@ -275,20 +313,69 @@ def validate_account(account_id: str, *, http_get: Any = None) -> dict[str, Any]
                 f"Profile validation is only supported for ZERODHA accounts "
                 f"(account {account_id} is {account.get('broker')})."
             )
+        account_snapshot = dict(account)  # shallow copy for the out-of-lock network call
 
-        result = validate_zerodha_profile(account, http_get=http_get)
+    # 2) Circuit breaker: if open, return the LAST PERSISTED status without any network
+    #    call (inconclusive, fail-safe). Never hang on a known-bad endpoint.
+    if _cb_is_open(account_id):
+        with _lock:
+            data = _load()
+            account = next((a for a in data["accounts"] if a.get("id") == account_id), None)
+            pub = to_public(account) if account else {"id": account_id}
+            cached_status = (account or {}).get("tokenStatus", "UNKNOWN")
+            cached_at = (account or {}).get("lastValidatedAt")
+        logger.warning("BROKER_ACCOUNT_VALIDATE_CIRCUIT_OPEN id=%s cached_status=%s", account_id, cached_status)
+        return {
+            "account": pub,
+            "validation": {
+                "status": cached_status,
+                "reason": "CIRCUIT_OPEN_CACHED",
+                "last_validated_at": cached_at,
+                "circuitOpen": True,
+            },
+        }
 
-        # Persist sanitized outcome only — never the raw profile / secrets.
+    # 3) Network call OUTSIDE the lock (bounded timeout enforced in zerodha_auth).
+    result = validate_zerodha_profile(account_snapshot, http_get=http_get)
+
+    # 4) Update the breaker: only NETWORK failures count; conclusive results reset it.
+    if result.status == "UNKNOWN" and result.reason == "NETWORK_ERROR":
+        _cb_record_failure(account_id)
+    else:
+        _cb_reset(account_id)
+
+    # 5) Persist the sanitized outcome UNDER the lock (re-find to tolerate a concurrent
+    #    edit; never persist raw profile / secrets).
+    with _lock:
+        data = _load()
+        account = next((a for a in data["accounts"] if a.get("id") == account_id), None)
+        if account is None:
+            raise RegistryError(f"Account not found: {account_id}")
         account["tokenStatus"] = result.status
         account["lastValidatedAt"] = result.last_validated_at
         if result.status == "VALID":
             account["profile"] = result.profile_metadata()
         account["updatedAt"] = _now_iso()
         _save(data)
-        logger.info(
-            "BROKER_ACCOUNT_VALIDATED id=%s status=%s", account_id, result.status
-        )
-        return {"account": to_public(account), "validation": result.to_dict()}
+        pub = to_public(account)
+    logger.info("BROKER_ACCOUNT_VALIDATED id=%s status=%s", account_id, result.status)
+    return {"account": pub, "validation": result.to_dict()}
+
+
+def zerodha_connected() -> bool:
+    """Phase 1 auth-status authority: True iff a persisted ZERODHA account has
+    tokenStatus == VALID. Read-only, NO network call — safe to call from /auth/status
+    on every poll. This is the single source of truth for `zerodhaConnected`, replacing
+    the legacy module-global token check that diverged from the registry."""
+    try:
+        with _lock:
+            data = _load()
+        for a in data.get("accounts", []):
+            if (a.get("broker") or "").upper() == "ZERODHA" and a.get("tokenStatus") == "VALID":
+                return True
+    except Exception:  # never let a status poll raise
+        return False
+    return False
 
 
 # ── LIVE-6B-PRE1B: instrument-refresh credential source ─────────────────────

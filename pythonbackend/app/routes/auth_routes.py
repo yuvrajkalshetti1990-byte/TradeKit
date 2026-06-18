@@ -100,20 +100,37 @@ async def zerodha_callback(
 
 async def status_payload():
     # HDFC Sky removed (2026-06-11) — Fyers/Zerodha are the only brokers.
-    connected = (fyers_model._access_token is not None) or (zerodha_model._access_token is not None)
+    #
+    # Phase 1 auth-status alignment: `zerodhaConnected` is now sourced from the broker
+    # REGISTRY (single authority, read-only, no network call) — a VALID persisted
+    # Zerodha account. The legacy module-global `zerodha_model._access_token` diverged
+    # from the registry (registry token VALID while the global was None → false
+    # "disconnected"). The legacy flag is retained only as a diagnostic field.
+    from app.services import broker_registry as reg
+
+    legacy_zerodha_token = zerodha_model._access_token is not None
+    try:
+        zerodha_connected = reg.zerodha_connected()
+    except Exception:
+        zerodha_connected = legacy_zerodha_token  # fail-safe to legacy if registry read fails
+
+    fyers_connected = fyers_model._access_token is not None
+    connected = fyers_connected or zerodha_connected
 
     broker = None
-    if fyers_model._access_token:
+    if fyers_connected:
         broker = "Fyers"
-    elif zerodha_model._access_token:
+    elif zerodha_connected:
         broker = "Zerodha"
 
     return {
         "status": "success",
         "connected": connected,
         "broker": broker if connected else None,
-        "fyersConnected": fyers_model._access_token is not None,
-        "zerodhaConnected": zerodha_model._access_token is not None,
+        "fyersConnected": fyers_connected,
+        "zerodhaConnected": zerodha_connected,
+        # Diagnostic only — legacy module-global token presence (not the authority).
+        "zerodhaLegacyTokenPresent": legacy_zerodha_token,
     }
 
 

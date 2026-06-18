@@ -86,6 +86,11 @@ class StrikeState:
     tick_high: float | None = None
     tick_low: float | None = None
 
+    # Phase 1 tick-freshness gate flag. TRANSIENT / runtime-derived: recomputed every
+    # tick by the runner (CE or PE tick older than TICK_TRADE_BLOCK_SEC → True). NOT
+    # serialized (intentionally absent from to_dict/from_dict) and reset each new day.
+    tick_stale: bool = False
+
     # Per-leg session validity: True once the leg has received a WS tick whose
     # last_traded_time >= 09:15 IST today. Prevents forced entry on WS subscription
     # snapshots that carry yesterday's LTP for options not yet traded in the new session.
@@ -229,6 +234,7 @@ class StrikeState:
         self.prev_indicators = None
         self.tick_high = None
         self.tick_low = None
+        self.tick_stale = False
         self.ce_session_tick_valid = False
         self.pe_session_tick_valid = False
         self.ce_first_session_ltp = None

@@ -383,6 +383,28 @@ async def init_db() -> None:
                 )
             """)
 
+            # Strike Selection Master (Phase B) — durable record of the strikes
+            # chosen for a trading date per index, with source provenance + quote
+            # evidence. One row per (trading_date, index). MANUAL wins over AUTO.
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS strike_selection_master (
+                    trading_date TEXT NOT NULL,
+                    index_name TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    strikes_json TEXT NOT NULL,
+                    expiry TEXT,
+                    quote_value REAL,
+                    quote_provider TEXT,
+                    quote_timestamp TEXT,
+                    freshness_age_s REAL,
+                    manual_override INTEGER NOT NULL DEFAULT 0,
+                    applied_to_strategy_config INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (trading_date, index_name)
+                )
+            """)
+
             await db.execute("PRAGMA journal_mode=WAL")
             await db.commit()
             logger.info(f"Database initialized at {DB_PATH} in WAL mode.")
