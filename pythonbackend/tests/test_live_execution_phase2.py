@@ -325,7 +325,10 @@ async def test_readiness_all_clean_ready_in_mock_only(db_ready, monkeypatch):
         token_valid=True, broker_session_ready=True, static_ipv4_ok=True,
         broker_validation_recent=True, market_data_fresh=True, day_open_ok=True,
         risk_limits_configured=True, recon_loop_healthy_or_off=True,
-        poller_healthy=True, ui_live_approved=True)
+        poller_healthy=True, ui_live_approved=True,
+        # granular risk-limit readiness (added in the final pass) must all be green
+        daily_mtm_limit_configured=True, max_lots_per_order_configured=True,
+        max_open_live_orders_configured=True, daily_loss_limit_configured=True)
     assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
     # but the real capability constant is unchanged outside the patch
     import importlib

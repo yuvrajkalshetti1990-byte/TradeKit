@@ -1,0 +1,183 @@
+"""Final LIVE-readiness pass: granular risk-limit readiness (P5), LIVE exit path
+(P3), and M2 pre-validation tooling (P6). Offline; no broker call; no mutation.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import pytest_asyncio
+
+from app.services import live_readiness as rd
+from app.services import m2_preflight as m2
+from app.services.execution_service import ExecutionService
+from app.adapters import zerodha_live_adapter as zla
+from app.adapters import live_kill_switch as ks
+from app.adapters import broker_rate_limit as rl
+
+
+@pytest_asyncio.fixture
+async def db_ready(tmp_path, monkeypatch):
+    import db.database as dbase
+    monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "m2.db")
+    await dbase.init_db()
+    return dbase
+
+
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch):
+    monkeypatch.delenv(ks.KILL_SWITCH_ENV_VAR, raising=False)
+    ks.reset_for_tests()
+    rl.reset_all_limiters()
+    yield
+    ks.reset_for_tests()
+    rl.reset_all_limiters()
+
+
+# ════════════ P5 — granular risk-limit readiness ════════════
+
+@pytest.mark.asyncio
+async def test_missing_risk_config_blocks(db_ready):
+    r = await rd.evaluate_live_readiness()
+    assert r["liveReady"] is False
+    for b in ("UNKNOWN_dailyMtmLimitConfigured", "UNKNOWN_maxLotsPerOrderConfigured",
+              "UNKNOWN_maxOpenLiveOrdersConfigured", "UNKNOWN_dailyLossLimitConfigured"):
+        assert b in r["blockers"]
+
+
+@pytest.mark.asyncio
+async def test_risk_false_blocks_not_ready(db_ready):
+    r = await rd.evaluate_live_readiness(daily_mtm_limit_configured=False)
+    assert "NOT_READY_dailyMtmLimitConfigured" in r["blockers"]
+
+
+@pytest.mark.asyncio
+async def test_risk_evidence_present(db_ready):
+    r = await rd.evaluate_live_readiness(max_lots_per_order_configured=True)
+    assert r["evidence"]["maxLotsPerOrderConfigured"] is True
+
+
+@pytest.mark.asyncio
+async def test_all_green_incl_risk_ready_mock_only(db_ready, monkeypatch):
+    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
+    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    ks.disengage_kill_switch(operator="yuvi", reason="mock")
+    r = await rd.evaluate_live_readiness(
+        token_valid=True, broker_session_ready=True, static_ipv4_ok=True,
+        broker_validation_recent=True, market_data_fresh=True, day_open_ok=True,
+        risk_limits_configured=True, recon_loop_healthy_or_off=True, poller_healthy=True,
+        ui_live_approved=True, daily_mtm_limit_configured=True,
+        max_lots_per_order_configured=True, max_open_live_orders_configured=True,
+        daily_loss_limit_configured=True)
+    assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
+    import importlib
+    importlib.reload(zla)
+    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+
+
+# ════════════ P3 — LIVE exit path ════════════
+
+class _RecPaper:
+    async def open_strategy_trade(self, **k): pass
+    async def close_strategy_trade(self, **k): pass
+
+
+class _LiveSend:
+    def __init__(self): self.calls = []
+    async def place_order(self, req): self.calls.append(("place", req)); return {"brokerOrderId": "Z"}
+    async def cancel_order(self, boid): self.calls.append(("cancel", boid)); return {"cancelled": True}
+
+
+def _runner(mode="LIVE"):
+    return SimpleNamespace(config=SimpleNamespace(execution_mode=mode, lot_size=65),
+                           paper_execution_adapter=_RecPaper(), strikes={})
+
+
+_EXIT_KW = dict(trade_id="T1", label="S3", exit_price=72.0,
+                exit_time="2026-06-18T10:05:00", exit_reason="SIGNAL", source=None,
+                broker_order_id="B1")
+
+
+@pytest.mark.asyncio
+async def test_live_exit_blocked_by_readiness_default(db_ready):
+    live = _LiveSend()
+    svc = ExecutionService(_runner(), live_send_adapter=live)
+    r = await svc.execute_exit(**_EXIT_KW)
+    assert r.accepted is False and r.error_code == "LIVE_NOT_READY" and live.calls == []
+
+
+@pytest.mark.asyncio
+async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkeypatch):
+    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
+    live = _LiveSend()
+    svc = ExecutionService(_runner(), live_send_adapter=live)
+    r = await svc.execute_exit(**_EXIT_KW)
+    assert r.accepted is False and "KILL_SWITCH" in r.raw.get("reason", "") and live.calls == []
+
+
+@pytest.mark.asyncio
+async def test_live_exit_all_green_reaches_mock_cancel(db_ready, monkeypatch):
+    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
+    monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
+    monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    live = _LiveSend()
+    svc = ExecutionService(_runner(), live_send_adapter=live)
+    r = await svc.execute_exit(**_EXIT_KW)
+    assert r.accepted is True and live.calls and live.calls[0][0] == "cancel"
+
+
+@pytest.mark.asyncio
+async def test_paper_exit_unchanged(db_ready):
+    called = []
+
+    class _Paper:
+        async def close_strategy_trade(self, **k):
+            called.append(k)
+            return SimpleNamespace(accepted=True)
+
+    runner = SimpleNamespace(config=SimpleNamespace(execution_mode="PAPER"),
+                             paper_execution_adapter=_Paper(), strikes={})
+    svc = ExecutionService(runner)
+    await svc.execute_exit(**_EXIT_KW)
+    assert len(called) == 1 and called[0] == _EXIT_KW   # delegated unchanged
+
+
+# ════════════ P6 — M2 pre-validation tooling ════════════
+
+@pytest.mark.asyncio
+async def test_readiness_report_no_go_default(db_ready):
+    r = await m2.readiness_report()
+    assert r["strategyRunnerLiveAllowed"] is False and len(r["blockers"]) > 0
+
+
+def test_egress_ip_proof_match():
+    r = m2.egress_ip_proof(fetch_ip=lambda: m2.EXPECTED_ZERODHA_WHITELIST_IP)
+    assert r["match"] is True and r["egressIp"] == m2.EXPECTED_ZERODHA_WHITELIST_IP
+
+
+def test_egress_ip_proof_mismatch():
+    r = m2.egress_ip_proof(fetch_ip=lambda: "1.2.3.4")
+    assert r["match"] is False
+
+
+def test_egress_ip_proof_fail_closed():
+    def _boom(): raise RuntimeError("net")
+    r = m2.egress_ip_proof(fetch_ip=_boom)
+    assert r["match"] is False and r["error"] == "RuntimeError"
+
+
+def test_readonly_broker_proof_mocked():
+    with patch("app.adapters.zerodha_readonly.get_readonly_zerodha_creds", return_value=("k", "t")):
+        r = m2.readonly_broker_proof(http_get=lambda u, h: (200, {"status": "success", "data": []}))
+    assert r["ok"] is True and r["tokenSource"] == "BROKER_REGISTRY"
+
+
+def test_m2_tooling_no_secrets_in_source():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "app/services/m2_preflight.py").read_text()
+    # no access token / api key literals; broker mutation absent
+    assert "access_token" not in src and "api_key" not in src.replace("api_keyx", "")
+    assert "place_order" not in src and "cancel_order" not in src and ".post(" not in src

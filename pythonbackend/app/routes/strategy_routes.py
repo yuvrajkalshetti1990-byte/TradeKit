@@ -427,6 +427,84 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
     }
 
 
+# ── LIVE request flow (control-plane only; NO order placement) ───────────────
+# POST /api/v1/strategy/request-live — the ONLY route that may transition the
+# runner to LIVE, and only when the readiness gate passes AT REQUEST TIME. It
+# places NO order, calls NO broker API, and (because the capability backstop is
+# False) ALWAYS returns blocked in production today. The legacy PUT /config and
+# PUT /broker/routing LIVE rejections remain unchanged.
+REQUEST_LIVE_CONFIRMATION_TEXT = "I UNDERSTAND REAL ORDERS WILL BE PLACED"
+
+
+class RequestLiveBody(BaseModel):
+    index: str = "NIFTY"
+    requestedMode: str
+    confirmationText: str
+    uiLiveApproved: bool = False
+    clientEvidenceId: str | None = None
+
+
+@router.post("/request-live")
+async def request_live(body: RequestLiveBody) -> dict[str, Any]:
+    """Gated LIVE-mode request. Re-runs readiness fresh; fail-closed; audited.
+    Never places/cancels/modifies an order; never calls a broker mutation API."""
+
+    def _audit(result: str, blockers: list[str]) -> None:
+        from zoneinfo import ZoneInfo
+        logger.warning(
+            "LIVE_REQUEST_ATTEMPT | ts=%s | index=%s | requestedMode=%s | result=%s | "
+            "uiApproved=%s | evidenceId=%s | blockers=%s",
+            datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(), body.index,
+            body.requestedMode, result, body.uiLiveApproved, body.clientEvidenceId,
+            blockers,
+        )
+
+    # (1) only LIVE is meaningful on this route
+    if (body.requestedMode or "").strip().upper() != "LIVE":
+        _audit("REJECTED_BAD_MODE", [])
+        return {"status": "error", "code": "BAD_REQUESTED_MODE",
+                "message": "request-live accepts requestedMode='LIVE' only."}
+
+    # (2) exact confirmation phrase
+    if body.confirmationText != REQUEST_LIVE_CONFIRMATION_TEXT:
+        _audit("REJECTED_BAD_PHRASE", [])
+        return {"status": "error", "code": "BAD_CONFIRMATION",
+                "message": "Confirmation phrase mismatch."}
+
+    # (3) explicit UI approval flag
+    if not body.uiLiveApproved:
+        _audit("REJECTED_NO_APPROVAL", [])
+        return {"status": "error", "code": "UI_LIVE_NOT_APPROVED",
+                "message": "uiLiveApproved must be true."}
+
+    # (4) re-run the readiness gate FRESH at request time
+    from app.services.live_readiness import evaluate_live_readiness
+    verdict = await evaluate_live_readiness(ui_live_approved=body.uiLiveApproved)
+
+    if not verdict.get("strategyRunnerLiveAllowed"):
+        _audit("BLOCKED", list(verdict.get("blockers", [])))
+        return {"status": "blocked", "code": "LIVE_NOT_READY",
+                "message": "StrategyRunner LIVE is not ready.",
+                "blockers": verdict.get("blockers", []),
+                "warnings": verdict.get("warnings", []),
+                "evidence": verdict.get("evidence", {})}
+
+    # (5) readiness passed (only possible when the capability backstop is True —
+    # never in production today). Transition mode through the single backend-owned
+    # setter. NO order is placed here; execution still re-gates per-signal.
+    try:
+        idx = IndexType(body.index)
+    except Exception:
+        _audit("REJECTED_BAD_INDEX", [])
+        return {"status": "error", "code": "BAD_INDEX", "message": f"Unknown index {body.index!r}."}
+    runner = get_runner(idx)
+    if runner is not None:
+        runner.config.execution_mode = "LIVE"  # backend-owned transition; no broker call
+    _audit("APPROVED", [])
+    return {"status": "success", "mode": "LIVE",
+            "message": "LIVE mode approved by readiness gate (no order placed)."}
+
+
 @router.get("/trades")
 async def get_trades(
     index: str = "NIFTY",

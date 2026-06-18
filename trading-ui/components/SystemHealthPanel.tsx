@@ -108,6 +108,7 @@ interface LiveReadiness {
   killSwitchEngaged?: boolean;
   capabilityImplemented?: boolean;
   liveEnvEnabled?: boolean;
+  executionMode?: string;
   blockers?: string[];
   warnings?: string[];
   evidence?: Record<string, unknown>;
@@ -167,6 +168,36 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
   const [healthError, setHealthError] = useState<string | null>(null);
   const [readinessError, setReadinessError] = useState<string | null>(null);
   const [lastFetch, setLastFetch] = useState<Date | null>(null);
+  // Request LIVE modal (fail-closed control plane). Backend is the sole authority;
+  // we never set LIVE mode optimistically and never persist approval to localStorage.
+  const [showLiveModal, setShowLiveModal] = useState(false);
+  const [livePhrase, setLivePhrase] = useState('');
+  const [liveRequesting, setLiveRequesting] = useState(false);
+  const [liveRequestResult, setLiveRequestResult] = useState<{ status?: string; code?: string; message?: string; blockers?: string[] } | null>(null);
+
+  const LIVE_CONFIRM_PHRASE = 'I UNDERSTAND REAL ORDERS WILL BE PLACED';
+
+  const submitLiveRequest = async () => {
+    setLiveRequesting(true);
+    setLiveRequestResult(null);
+    try {
+      const res = await fetch('/api/v1/strategy/request-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          index: indexName, requestedMode: 'LIVE',
+          confirmationText: livePhrase, uiLiveApproved: true,
+        }),
+      });
+      const json = await res.json();
+      setLiveRequestResult(json);   // backend is source of truth — display only
+    } catch (e) {
+      setLiveRequestResult({ status: 'error', message: e instanceof Error ? e.message : 'request failed' });
+    } finally {
+      setLiveRequesting(false);
+    }
+    // Never switch UI mode optimistically — the badge re-reads backend on its poll.
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -536,16 +567,34 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         )}
       </section>
 
-      {/* LIVE Readiness — READ-ONLY. No toggle, no button, no mutation. Backend
-          (GET /api/v1/live/readiness) is the single authority; default NO-GO. */}
+      {/* LIVE Readiness — backend (GET /api/v1/live/readiness) is the single
+          authority; default NO-GO. The Request LIVE button is disabled unless the
+          backend reports strategyRunnerLiveAllowed (always false in prod today). */}
       <section className="bg-gray-800 border border-gray-700 rounded-md p-4">
         <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-semibold">LIVE Readiness <span className="text-[10px] text-gray-500">(read-only)</span></h3>
-          {liveReadiness?.liveReady ? (
-            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-600/25 text-red-300 border border-red-600/40" title="Backend reports LIVE ready — execution still requires explicit approval">● LIVE READY</span>
-          ) : (
-            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-green-600/20 text-green-400 border border-green-600/30" title="LIVE execution is blocked by backend gates">🔒 LIVE BLOCKED</span>
-          )}
+          <h3 className="text-sm font-semibold">LIVE Readiness</h3>
+          <div className="flex items-center gap-2">
+            {liveReadiness?.liveReady ? (
+              <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-600/25 text-red-300 border border-red-600/40" title="Backend reports LIVE ready — execution still requires explicit approval">● LIVE READY</span>
+            ) : (
+              <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-green-600/20 text-green-400 border border-green-600/30" title="LIVE execution is blocked by backend gates">🔒 LIVE BLOCKED</span>
+            )}
+            <button
+              type="button"
+              disabled={!liveReadiness?.strategyRunnerLiveAllowed}
+              onClick={() => { setLivePhrase(''); setLiveRequestResult(null); setShowLiveModal(true); }}
+              className={`px-2 py-0.5 text-[11px] font-bold rounded border ${
+                liveReadiness?.strategyRunnerLiveAllowed
+                  ? 'bg-red-600/20 text-red-300 border-red-600/40 hover:bg-red-600/30 cursor-pointer'
+                  : 'bg-gray-700/40 text-gray-500 border-gray-600/40 cursor-not-allowed'
+              }`}
+              title={liveReadiness?.strategyRunnerLiveAllowed
+                ? 'Request LIVE mode (backend re-evaluates readiness)'
+                : 'Disabled — backend readiness is NO-GO'}
+            >
+              Request LIVE
+            </button>
+          </div>
         </div>
         {liveReadiness === null ? (
           <div className="text-xs text-gray-500">No readiness data.</div>
@@ -578,6 +627,60 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
               </div>
             )}
           </>
+        )}
+
+        {/* Request LIVE modal — fail-closed. Backend re-evaluates readiness and is
+            the sole authority; we never set LIVE optimistically or persist it. */}
+        {showLiveModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+            <div className="bg-gray-900 border border-red-700/50 rounded-lg p-5 max-w-lg w-full max-h-[90vh] overflow-y-auto">
+              <h3 className="text-base font-bold text-red-300 mb-1">⚠ Request LIVE Execution</h3>
+              <p className="text-xs text-gray-400 mb-3">Backend re-evaluates readiness on submit and remains the sole authority. No order is placed by this request.</p>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 mb-3 text-[11px]">
+                <KV k="targetMode" v="LIVE" />
+                <KV k="executionMode (now)" v={liveReadiness?.executionMode ?? 'PAPER'} />
+                <KV k="capabilityImplemented" v={fmtBool(liveReadiness?.capabilityImplemented)} />
+                <KV k="killSwitchEngaged" v={fmtBool(liveReadiness?.killSwitchEngaged)} />
+                <KV k="liveEnvEnabled" v={fmtBool(liveReadiness?.liveEnvEnabled)} />
+                <KV k="strategyRunnerLiveAllowed" v={fmtBool(liveReadiness?.strategyRunnerLiveAllowed)} />
+              </div>
+              {(liveReadiness?.blockers?.length ?? 0) > 0 && (
+                <div className="mb-3">
+                  <div className="text-[11px] text-gray-400 mb-1">Blockers</div>
+                  <div className="flex flex-wrap gap-2">{liveReadiness!.blockers!.map((b) => <Badge key={b} text={b} tone="bad" />)}</div>
+                </div>
+              )}
+              <label className="block text-[11px] text-gray-400 mb-1">Type exactly: <span className="text-gray-200 font-mono">{LIVE_CONFIRM_PHRASE}</span></label>
+              <input
+                type="text" value={livePhrase} onChange={(e) => setLivePhrase(e.target.value)}
+                className="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-sm text-white mb-3"
+                placeholder="confirmation phrase" autoComplete="off"
+              />
+              {liveRequestResult && (
+                <div className={`text-xs mb-3 ${liveRequestResult.status === 'success' ? 'text-green-400' : 'text-red-400'}`}>
+                  {liveRequestResult.status?.toUpperCase()} {liveRequestResult.code ? `· ${liveRequestResult.code}` : ''} {liveRequestResult.message ? `· ${liveRequestResult.message}` : ''}
+                  {(liveRequestResult.blockers?.length ?? 0) > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">{liveRequestResult.blockers!.map((b) => <Badge key={b} text={b} tone="bad" />)}</div>
+                  )}
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setShowLiveModal(false)} className="px-3 py-1 text-xs rounded border border-gray-600 text-gray-300 hover:bg-gray-800">Cancel</button>
+                <button
+                  type="button"
+                  disabled={liveRequesting || livePhrase !== LIVE_CONFIRM_PHRASE || !liveReadiness?.strategyRunnerLiveAllowed}
+                  onClick={submitLiveRequest}
+                  className={`px-3 py-1 text-xs font-bold rounded border ${
+                    !liveRequesting && livePhrase === LIVE_CONFIRM_PHRASE && liveReadiness?.strategyRunnerLiveAllowed
+                      ? 'bg-red-600/30 text-red-200 border-red-600/50 hover:bg-red-600/40 cursor-pointer'
+                      : 'bg-gray-700/40 text-gray-500 border-gray-600/40 cursor-not-allowed'
+                  }`}
+                >
+                  {liveRequesting ? 'Requesting…' : 'Submit Request'}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </section>
 
