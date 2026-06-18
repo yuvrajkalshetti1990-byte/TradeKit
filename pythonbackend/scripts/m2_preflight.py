@@ -27,9 +27,23 @@ def main() -> int:
     p.add_argument("--readiness", action="store_true")
     p.add_argument("--egress-ip", action="store_true")
     p.add_argument("--readonly-broker", action="store_true")
+    p.add_argument("--write-proof", action="store_true",
+                   help="run read-only egress+broker proofs and persist a no-secret proof artifact")
+    p.add_argument("--proof-status", action="store_true",
+                   help="show whether the readiness proof is fresh / stale / missing")
     args = p.parse_args()
 
     from app.services import m2_preflight as m2
+
+    if args.write_proof:
+        r = m2.build_and_write_proof()
+        print(json.dumps(r, indent=2, default=str))
+        return 0 if r.get("state") == "FRESH" else 1
+    if args.proof_status:
+        from app.services.m2_proof import proof_status
+        r = proof_status()
+        print(json.dumps(r, indent=2, default=str))
+        return 0 if r.get("state") == "FRESH" else 1
 
     if args.readiness:
         r = asyncio.run(m2.readiness_report())

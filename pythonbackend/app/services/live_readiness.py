@@ -104,6 +104,60 @@ async def evaluate_live_readiness(
     if not sr_clean:
         blockers.append("STRATEGY_RUNNER_DIRECT_BROKER_SEND")
 
+    # ── Auto-source facts when the caller did NOT inject them ────────────────
+    # The /live/readiness route calls with no args; we fill from the real sources
+    # (risk env config, fresh M2 proof artifact, recon/poller health derived from
+    # DB + runtime flag). Tests that inject explicit values take precedence
+    # (auto-source only fills params still None). Auto-source NEVER enables LIVE.
+    if any(v is None for v in (risk_limits_configured, daily_mtm_limit_configured,
+                               max_lots_per_order_configured, max_open_live_orders_configured,
+                               daily_loss_limit_configured)):
+        try:
+            from app.services.live_risk_config import get_risk_config
+            rc = get_risk_config()
+            if daily_mtm_limit_configured is None:
+                daily_mtm_limit_configured = rc["dailyMtmLimitConfigured"]
+            if daily_loss_limit_configured is None:
+                daily_loss_limit_configured = rc["dailyLossLimitConfigured"]
+            if max_lots_per_order_configured is None:
+                max_lots_per_order_configured = rc["maxLotsPerOrderConfigured"]
+            if max_open_live_orders_configured is None:
+                max_open_live_orders_configured = rc["maxOpenLiveOrdersConfigured"]
+            if risk_limits_configured is None:
+                risk_limits_configured = rc["riskLimitsConfigured"]
+            evidence["riskConfigValues"] = rc.get("values")
+        except Exception as exc:
+            evidence["riskConfigError"] = type(exc).__name__
+    if any(v is None for v in (token_valid, broker_session_ready, static_ipv4_ok,
+                               broker_validation_recent)):
+        try:
+            from app.services.m2_proof import load_fresh_proof, proof_status
+            evidence["m2ProofStatus"] = proof_status()
+            fp = load_fresh_proof()
+            if fp:
+                if token_valid is None:
+                    token_valid = bool(fp.get("tokenValid"))
+                if broker_session_ready is None:
+                    broker_session_ready = bool(fp.get("brokerSessionReady"))
+                if static_ipv4_ok is None:
+                    static_ipv4_ok = bool(fp.get("staticIpv4Ok"))
+                if broker_validation_recent is None:
+                    broker_validation_recent = bool(fp.get("brokerValidationRecent"))
+        except Exception as exc:
+            evidence["m2ProofError"] = type(exc).__name__
+    if recon_loop_healthy_or_off is None or poller_healthy is None:
+        try:
+            from app.services.live_lifecycle_runtime import is_runtime_reconciliation_enabled
+            _runtime_on = is_runtime_reconciliation_enabled()
+        except Exception:
+            _runtime_on = False
+        _has_work = summary["active_count"] > 0 or summary["unknown_count"] > 0 or summary["recon_count"] > 0
+        _health = _runtime_on or not _has_work  # clean+off OK; work+off NOT ok
+        if recon_loop_healthy_or_off is None:
+            recon_loop_healthy_or_off = _health
+        if poller_healthy is None:
+            poller_healthy = _health
+
     # ── Caller-supplied external facts (None = unknown = blocker) ────────────
     external = {
         "tokenValid": token_valid, "brokerSessionReady": broker_session_ready,
