@@ -38,6 +38,20 @@ _PREVIEW_STALE = {"status": "success", "data": {
     "reference": {"price": 24048.5, "referenceFresh": False},
     "resolvedStrikes": [{"label": "S3", "strike": 24050}], "expiry": "2026-06-23"}}
 
+_S1_S5_SELECTION = [
+    {"label": "S1", "strike": 23900},
+    {"label": "S2", "strike": 24000},
+    {"label": "S3", "strike": 24050},
+    {"label": "S4", "strike": 24100},
+    {"label": "S5", "strike": 24200},
+]
+
+_PREVIEW_FRESH_S1_S5 = {"status": "success", "data": {
+    "validation": {"status": "PASS"},
+    "reference": {"price": 24048.5, "referenceFresh": True, "source": "FYERS_QUOTE:X",
+                  "quoteTime": "T", "ageSeconds": 1.0},
+    "resolvedStrikes": list(_S1_S5_SELECTION), "expiry": "2026-06-23"}}
+
 
 @pytest_asyncio.fixture
 async def db_ready(tmp_path, monkeypatch):
@@ -45,6 +59,23 @@ async def db_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "sched.db")
     await dbase.init_db()
     return dbase
+
+
+@pytest.fixture
+def temp_strategy_config_paths(tmp_path, monkeypatch):
+    from app.strategy.config import StrategyConfig
+
+    paths = {
+        "NIFTY": tmp_path / "strategy_config_nifty.json",
+        "BANKNIFTY": tmp_path / "strategy_config_banknifty.json",
+    }
+
+    def _path(index):
+        key = index.value if hasattr(index, "value") else str(index)
+        return str(paths[key])
+
+    monkeypatch.setattr(StrategyConfig, "_get_path", staticmethod(_path))
+    return paths
 
 
 @pytest.fixture(autouse=True)
@@ -122,6 +153,139 @@ async def test_manual_override_not_overwritten(db_ready, monkeypatch):
     assert applied.calls == 1  # still applies/starts using MANUAL strikes
 
 
+# ── config apply proof ────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_manual_selection_applies_s1_s5_to_strategy_config_and_trade_settings_api(
+    db_ready, temp_strategy_config_paths, monkeypatch
+):
+    """MANUAL save alone is not enough: the 09:08 scheduler select trigger must
+    apply the master row into strategy_config_<index>.json before Trade Settings
+    can show the new S1-S5 values.
+    """
+    from app.routes.strategy_routes import get_config
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+    import app.strategy.strategy_runner as sr
+
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    cfg.execution_mode = "LIVE"  # apply must force PAPER
+    cfg.initial_capital = 987654.0
+    for i, strike in enumerate(cfg.strikes):
+        strike.price = 10000 + i
+    cfg.save_to_disk()
+
+    await sm.save_manual_selection("NIFTY", "2026-06-18", list(_S1_S5_SELECTION), "2026-06-23")
+
+    monkeypatch.setattr(sm, "run_auto_strike_preview", _raises("manual row must bypass AUTO preview"))
+    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
+    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+
+    result = await sch.run_tick(_at(9, 8))
+    assert "select" in result["actions"]
+
+    current = await sm.get_current("NIFTY", "2026-06-18")
+    assert current["source"] == sm.SOURCE_MANUAL
+    assert current["applied_to_strategy_config"] is True
+
+    saved = StrategyConfig.load_from_disk(IndexType.NIFTY)
+    assert [int(s.price) for s in saved.strikes] == [s["strike"] for s in _S1_S5_SELECTION]
+    assert saved.execution_mode == "PAPER"
+    assert saved.initial_capital == 987654.0
+
+    api = await get_config("NIFTY")
+    assert [int(s["price"]) for s in api["data"]["strikes"]] == [s["strike"] for s in _S1_S5_SELECTION]
+
+
+@pytest.mark.asyncio
+async def test_auto_selection_applies_s1_s5_to_strategy_config(
+    db_ready, temp_strategy_config_paths, monkeypatch
+):
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+    import app.strategy.strategy_runner as sr
+
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    cfg.execution_mode = "LIVE"
+    cfg.short.lots = 11
+    cfg.save_to_disk()
+
+    monkeypatch.setattr(sm, "run_auto_strike_preview", _aresult(_PREVIEW_FRESH_S1_S5))
+    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
+    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+
+    result = await sch.run_tick(_at(9, 8))
+    assert "select" in result["actions"]
+
+    current = await sm.get_current("NIFTY", "2026-06-18")
+    assert current["source"] == sm.SOURCE_AUTO
+    assert current["applied_to_strategy_config"] is True
+
+    saved = StrategyConfig.load_from_disk(IndexType.NIFTY)
+    assert [int(s.price) for s in saved.strikes] == [s["strike"] for s in _S1_S5_SELECTION]
+    assert saved.execution_mode == "PAPER"
+    assert saved.short.lots == 11
+
+
+@pytest.mark.asyncio
+async def test_apply_updates_only_requested_index(db_ready, temp_strategy_config_paths, monkeypatch):
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+    import app.strategy.strategy_runner as sr
+
+    nifty = StrategyConfig(index=IndexType.NIFTY)
+    banknifty = StrategyConfig(index=IndexType.BANKNIFTY)
+    for i, strike in enumerate(nifty.strikes):
+        strike.price = 11000 + i
+    for i, strike in enumerate(banknifty.strikes):
+        strike.price = 44000 + i
+    nifty.save_to_disk()
+    banknifty.save_to_disk()
+
+    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
+    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+
+    await sch._apply_and_start("NIFTY", {"strikes": list(_S1_S5_SELECTION)}, "2026-06-18")
+
+    assert [int(s.price) for s in StrategyConfig.load_from_disk(IndexType.NIFTY).strikes] == [
+        s["strike"] for s in _S1_S5_SELECTION
+    ]
+    assert [int(s.price) for s in StrategyConfig.load_from_disk(IndexType.BANKNIFTY).strikes] == [
+        44000, 44001, 44002, 44003, 44004
+    ]
+
+
+@pytest.mark.asyncio
+async def test_active_trade_blocks_config_save_and_applied_flag(
+    db_ready, temp_strategy_config_paths, monkeypatch
+):
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+    import app.strategy.strategy_runner as sr
+
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    for i, strike in enumerate(cfg.strikes):
+        strike.price = 12000 + i
+    cfg.save_to_disk()
+
+    await sm.save_manual_selection("NIFTY", "2026-06-18", list(_S1_S5_SELECTION), "2026-06-23")
+
+    fake_runner = SimpleNamespace(state=SimpleNamespace(
+        engine_running=True, active_trades=[SimpleNamespace(is_active=True)], is_warming_up=False))
+    monkeypatch.setattr(sr, "get_runner", lambda idx: fake_runner)
+
+    def _boom(*a, **k):
+        raise AssertionError("start_runner must NOT be called with an active trade")
+    monkeypatch.setattr(sr, "start_runner", _boom)
+
+    await sch._apply_and_start("NIFTY", {"strikes": list(_S1_S5_SELECTION)}, "2026-06-18")
+
+    saved = StrategyConfig.load_from_disk(IndexType.NIFTY)
+    assert [int(s.price) for s in saved.strikes] == [12000, 12001, 12002, 12003, 12004]
+    current = await sm.get_current("NIFTY", "2026-06-18")
+    assert current["applied_to_strategy_config"] is False
+
+
 # ── market-day / disabled gating ──────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -191,6 +355,21 @@ def _aresult(value):
 def _noop_apply():
     async def _f(*a, **k):
         return None
+    return _f
+
+
+def _start_runner_ready():
+    async def _f(config):
+        return SimpleNamespace(
+            config=config,
+            state=SimpleNamespace(engine_running=True, active_trades=[], is_warming_up=False),
+        )
+    return _f
+
+
+def _raises(message: str):
+    async def _f(*a, **k):
+        raise AssertionError(message)
     return _f
 
 
