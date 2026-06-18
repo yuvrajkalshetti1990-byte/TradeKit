@@ -1,0 +1,209 @@
+"""ZerodhaSendCapableAdapter real send/read behavior — MOCKED transport only.
+No real broker call. Gate (live_send_allowed) blocks send unless capability+env
+are patched on. ACKNOWLEDGED is never FILLED; no LTP-as-fill.
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.adapters import zerodha_live_adapter as zla
+
+
+def _open_gates(monkeypatch):
+    """Patch the capability backstop + env so live_send_allowed() is True (TEST
+    ONLY). The real constant stays False on disk."""
+    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
+    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+
+
+_ORDER = {"broker_symbol": "NIFTY2660923300CE", "side": "BUY", "qty": 65,
+          "product": "MIS", "order_type": "LIMIT", "limit_price": 70.0,
+          "correlation_id": "SR-S3-abc", "exchange": "NFO", "validity": "DAY"}
+
+
+def _adapter(monkeypatch, *, poster=None, deleter=None, getter=None):
+    return zla.ZerodhaSendCapableAdapter(
+        account_id="z1", http_post=poster, http_delete=deleter, http_get=getter,
+        creds_provider=lambda: ("k", "t"))
+
+
+# ── place_order ──────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_place_gate_blocks_before_http_when_capability_false():
+    calls = []
+    a = zla.ZerodhaSendCapableAdapter(account_id="z1",
+                                      http_post=lambda u, h, d: calls.append(1) or (200, {}),
+                                      creds_provider=lambda: ("k", "t"))
+    r = await a.place_order(_ORDER)  # capability False by default
+    assert r["status"] == "LIVE_EXECUTION_DISABLED" and calls == []
+
+
+@pytest.mark.asyncio
+async def test_place_payload_exact_and_ack_only(monkeypatch):
+    _open_gates(monkeypatch)
+    captured = {}
+
+    def _post(url, headers, form):
+        captured["url"], captured["form"] = url, form
+        return 200, {"status": "success", "data": {"order_id": "Z123"}}
+
+    a = _adapter(monkeypatch, poster=_post)
+    r = await a.place_order(_ORDER)
+    f = captured["form"]
+    assert f["tradingsymbol"] == "NIFTY2660923300CE" and f["transaction_type"] == "BUY"
+    assert f["order_type"] == "LIMIT" and f["quantity"] == "65" and f["price"] == "70.0"
+    assert f["product"] == "MIS" and f["validity"] == "DAY" and f["tag"]
+    # ACK only — never FILLED
+    assert r["accepted"] is True and r["status"] == "ACKNOWLEDGED"
+    assert r["brokerOrderId"] == "Z123" and r["filled"] is False
+    # no credential keys leaked into the returned result
+    assert not any(k in r for k in ("access_token", "api_key", "Authorization"))
+
+
+@pytest.mark.asyncio
+async def test_place_missing_order_id_unknown(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, poster=lambda u, h, d: (200, {"status": "success", "data": {}}))
+    r = await a.place_order(_ORDER)
+    assert r["status"] == "UNKNOWN" and r["reconciliationRequired"] is True
+
+
+@pytest.mark.asyncio
+async def test_place_timeout_unknown(monkeypatch):
+    _open_gates(monkeypatch)
+
+    def _boom(u, h, d):
+        raise TimeoutError("t")
+
+    a = _adapter(monkeypatch, poster=_boom)
+    r = await a.place_order(_ORDER)
+    assert r["status"] == "UNKNOWN" and "NETWORK_ERROR" in r["reason"]
+
+
+@pytest.mark.asyncio
+async def test_place_broker_reject(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, poster=lambda u, h, d: (400, {"status": "error", "message": "bad"}))
+    r = await a.place_order(_ORDER)
+    assert r["status"] == "REJECTED" and "BROKER_REJECT" in r["reason"]
+
+
+@pytest.mark.asyncio
+async def test_place_bad_shape_no_http(monkeypatch):
+    _open_gates(monkeypatch)
+    calls = []
+    a = _adapter(monkeypatch, poster=lambda u, h, d: calls.append(1) or (200, {}))
+    r = await a.place_order(dict(_ORDER, qty=0))
+    assert r["status"] == "REJECTED" and calls == []
+
+
+@pytest.mark.asyncio
+async def test_place_missing_correlation_no_http(monkeypatch):
+    _open_gates(monkeypatch)
+    calls = []
+    o = dict(_ORDER); o.pop("correlation_id")
+    a = _adapter(monkeypatch, poster=lambda u, h, d: calls.append(1) or (200, {}))
+    r = await a.place_order(o)
+    assert r["reason"] == "MISSING_CORRELATION_ID" and calls == []
+
+
+@pytest.mark.asyncio
+async def test_place_no_creds_rejected(monkeypatch):
+    _open_gates(monkeypatch)
+    a = zla.ZerodhaSendCapableAdapter(account_id="z1", creds_provider=lambda: None,
+                                      http_post=lambda u, h, d: (200, {}))
+    r = await a.place_order(_ORDER)
+    assert r["reason"] == "NO_REGISTRY_CREDS"
+
+
+# ── cancel_order ─────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_cancel_gate_blocks_before_http():
+    calls = []
+    a = zla.ZerodhaSendCapableAdapter(account_id="z1",
+                                      http_delete=lambda u, h: calls.append(1) or (200, {}),
+                                      creds_provider=lambda: ("k", "t"))
+    r = await a.cancel_order("O1")  # capability False
+    assert r["status"] == "LIVE_EXECUTION_DISABLED" and calls == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_missing_id(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, deleter=lambda u, h: (200, {}))
+    r = await a.cancel_order("")
+    assert r["reason"] == "MISSING_BROKER_ORDER_ID"
+
+
+@pytest.mark.asyncio
+async def test_cancel_success_request(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, deleter=lambda u, h: (200, {"status": "success", "data": {"order_id": "O1"}}))
+    r = await a.cancel_order("O1")
+    assert r["accepted"] is True and r["status"] == "CANCEL_REQUESTED"
+
+
+@pytest.mark.asyncio
+async def test_cancel_ambiguous_unknown(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, deleter=lambda u, h: (503, {}))
+    r = await a.cancel_order("O1")
+    assert r["status"] == "UNKNOWN"
+
+
+# ── modify_order ─────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_modify_not_implemented(monkeypatch):
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch)
+    r = await a.modify_order("O1", {"price": 1})
+    assert r["status"] == "NOT_IMPLEMENTED" and r["sendOrder"] is False
+
+
+# ── read methods ─────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_get_order_status_maps(monkeypatch):
+    # order-history read → last status mapped to internal
+    def _get(url, headers):
+        return 200, {"status": "success", "data": [{"status": "OPEN"}, {"status": "COMPLETE"}]}
+
+    a = _adapter(monkeypatch, getter=_get)
+    r = await a.get_order_status("O1")
+    assert r["ok"] is True and r["brokerStatus"] == "COMPLETE" and r["status"] == "FILLED"
+
+
+@pytest.mark.asyncio
+async def test_get_trades_maps_fills(monkeypatch):
+    def _get(url, headers):
+        return 200, {"status": "success", "data": [
+            {"order_id": "O1", "trade_id": "T1", "quantity": 65, "average_price": 70.0,
+             "tradingsymbol": "NIFTY2660923300CE", "transaction_type": "BUY"}]}
+
+    a = _adapter(monkeypatch, getter=_get)
+    r = await a.get_trades()
+    assert r["ok"] is True and r["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_read_failure_safe(monkeypatch):
+    a = _adapter(monkeypatch, getter=lambda u, h: (500, {}))
+    r = await a.get_order_status("O1")
+    assert r["ok"] is False
+
+
+def test_capability_constant_still_false_on_disk():
+    import importlib
+    importlib.reload(zla)
+    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+
+
+def test_adapter_class_source_has_no_broker_literals():
+    import inspect
+    src = inspect.getsource(zla.ZerodhaSendCapableAdapter)
+    for bad in ("api.kite.trade", "httpx.", "requests.post", "requests.get",
+                "KiteConnect", "kiteconnect", "kite.place_order", "kite.cancel_order"):
+        assert bad not in src, bad

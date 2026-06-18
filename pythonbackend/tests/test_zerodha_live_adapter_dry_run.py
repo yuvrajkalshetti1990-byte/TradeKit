@@ -160,21 +160,35 @@ def test_live6a_env_true_still_disabled(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live6a_all_send_methods_disabled():
+async def test_live6a_send_methods_disabled_when_capability_false():
+    # SEND methods stay hard-disabled while LIVE_SEND_CAPABILITY_IMPLEMENTED is
+    # False (live_send_allowed() False) — the real transport is unreachable.
     a = _zla.ZerodhaSendCapableAdapter(account_id="z1")
-    results = {
+    for m, r in {
         "place_order": await a.place_order({"x": 1}),
         "cancel_order": await a.cancel_order("O1"),
         "modify_order": await a.modify_order("O1", {"price": 1}),
-        "get_order_status": await a.get_order_status("O1"),
-        "get_positions": await a.get_positions(),
-        "get_trades": await a.get_trades(),
-    }
-    for m, r in results.items():
+    }.items():
         assert r["accepted"] is False, m
         assert r["status"] == "LIVE_EXECUTION_DISABLED", m
         assert r["sendOrder"] is False, m
         assert r["brokerOrderId"] is None, m
+
+
+@pytest.mark.asyncio
+async def test_live6a_read_methods_safe_no_mutation():
+    # READ methods are creds-gated (not capability-gated); with no registry creds
+    # they fail-closed to a read result — never an order, never a broker mutation.
+    a = _zla.ZerodhaSendCapableAdapter(account_id="z1", creds_provider=lambda: None)
+    for m, r in {
+        "get_order_status": await a.get_order_status("O1"),
+        "get_trades": await a.get_trades(),
+        "get_positions": await a.get_positions(),
+    }.items():
+        assert r["ok"] is False, m
+        assert "brokerOrderId" not in r or r.get("brokerOrderId") in (None, "O1"), m
+        # no order/mutation keys
+        assert r.get("accepted") in (None, False), m
 
 
 @pytest.mark.asyncio

@@ -345,9 +345,47 @@ class ZerodhaSendCapableAdapter:
 
     broker = Broker.ZERODHA.value
 
-    def __init__(self, account_id: str | None = None):
-        # Construction is allowed (it's a skeleton); the SEND PATHS are what's gated.
+    def __init__(self, account_id: str | None = None, *,
+                 http_post: "HttpPost | None" = None,
+                 http_delete: "HttpDelete | None" = None,
+                 http_get: Any = None,
+                 creds_provider: Any = None):
+        # Construction is allowed; the SEND PATHS are gated by live_send_allowed().
+        # HTTP seams are injectable so tests never reach a real broker. The real
+        # transport (module-level _default_kite_* / zerodha_readonly) is only used
+        # when a seam is not injected AND the gates allow it.
         self.account_id = account_id
+        self._http_post = http_post
+        self._http_delete = http_delete
+        self._http_get = http_get
+        self._creds_provider = creds_provider
+
+    # ── internal helpers (no broker literals in class source) ────────────────
+    def _creds(self) -> tuple[str, str] | None:
+        if self._creds_provider is not None:
+            return self._creds_provider()
+        from app.adapters.zerodha_readonly import get_readonly_zerodha_creds
+        return get_readonly_zerodha_creds()
+
+    def _hdrs(self, api_key: str, access_token: str) -> dict[str, str]:
+        return {
+            "Authorization": f"token {api_key}:{access_token}",
+            "X-Kite-Version": _KITE_VERSION_HEADER,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+
+    @staticmethod
+    def _reject(method: str, reason: str, **extra: Any) -> dict[str, Any]:
+        out = {"accepted": False, "status": "REJECTED", "sendOrder": True,
+               "brokerOrderId": None, "method": method, "reason": reason}
+        out.update(extra)
+        return out
+
+    @staticmethod
+    def _unknown(method: str, reason: str) -> dict[str, Any]:
+        return {"accepted": False, "status": "UNKNOWN", "sendOrder": True,
+                "brokerOrderId": None, "method": method, "reason": reason,
+                "reconciliationRequired": True}
 
     def _disabled(self, method: str, **ctx: Any) -> dict[str, Any]:
         logger.warning(
@@ -365,24 +403,141 @@ class ZerodhaSendCapableAdapter:
             "reason": "LIVE execution adapter is hard-disabled in LIVE-6A",
         }
 
-    # ── Send-capable surface — all hard-disabled ─────────────────────────────
+    # ── Send-capable surface — gated by live_send_allowed() ──────────────────
+    # When the capability backstop is False (today) live_send_allowed() is False,
+    # so every send method returns _disabled() and the real transport below is
+    # UNREACHABLE. ACKNOWLEDGED is never treated as FILLED; fills come only from
+    # the read methods / reconciliation. No DB writes here (the caller persists).
+    _VALID_SIDES = frozenset({"BUY", "SELL"})
+
     async def place_order(self, request: Any) -> dict[str, Any]:
-        return self._disabled("place_order")
+        if not live_send_allowed():
+            return self._disabled("place_order")
+        if not isinstance(request, dict):
+            return self._reject("place_order", "ORDER_NOT_DICT")
+        for f in ("broker_symbol", "side", "qty", "product", "order_type"):
+            if not request.get(f):
+                return self._reject("place_order", f"MISSING_{f.upper()}")
+        if request["side"] not in self._VALID_SIDES:
+            return self._reject("place_order", "BAD_SIDE")
+        corr = request.get("correlation_id") or request.get("client_order_id")
+        if not corr:
+            return self._reject("place_order", "MISSING_CORRELATION_ID")
+        try:
+            qty = int(request["qty"])
+            assert qty > 0
+        except Exception:
+            return self._reject("place_order", "BAD_QTY")
+        is_limit = str(request["order_type"]).upper() == "LIMIT"
+        if is_limit and float(request.get("limit_price") or 0) <= 0:
+            return self._reject("place_order", "BAD_LIMIT_PRICE")
+        creds = self._creds()
+        if not creds:
+            return self._reject("place_order", "NO_REGISTRY_CREDS")
+        api_key, access_token = creds
+        payload = {
+            "tradingsymbol": str(request["broker_symbol"]),
+            "exchange": str(request.get("exchange", "NFO")),
+            "transaction_type": str(request["side"]),
+            "order_type": str(request["order_type"]).upper(),
+            "quantity": str(qty),
+            "product": str(request["product"]),
+            "validity": str(request.get("validity", "DAY")),
+            "tag": str(request.get("tag") or f"SR{str(corr)[:8]}"),
+        }
+        if is_limit:
+            payload["price"] = str(request["limit_price"])
+        poster = self._http_post if self._http_post is not None else _default_kite_post
+        try:
+            sc, body = poster(_KITE_PLACE_ORDER_URL, self._hdrs(api_key, access_token), payload)
+        except Exception as exc:
+            return self._unknown("place_order", f"NETWORK_ERROR:{type(exc).__name__}")
+        if sc == 200 and (body or {}).get("status") == "success":
+            raw_id = ((body or {}).get("data") or {}).get("order_id")
+            oid = str(raw_id).strip() if raw_id else None
+            if not oid:
+                return self._unknown("place_order", "NO_ORDER_ID")
+            # ACKNOWLEDGED only — never FILLED here (fills via tradebook/recon).
+            return {"accepted": True, "status": "ACKNOWLEDGED", "sendOrder": True,
+                    "brokerOrderId": oid, "method": "place_order", "filled": False,
+                    "correlationId": corr}
+        if sc in (400, 403) or (body or {}).get("status") == "error":
+            msg = (body or {}).get("error_type") or (body or {}).get("message") or "broker_error"
+            return self._reject("place_order", f"BROKER_REJECT:{msg}")
+        return self._unknown("place_order", f"AMBIGUOUS_HTTP_{sc}")
 
     async def cancel_order(self, broker_order_id: str) -> dict[str, Any]:
-        return self._disabled("cancel_order", broker_order_id=broker_order_id)
+        if not live_send_allowed():
+            return self._disabled("cancel_order", broker_order_id=broker_order_id)
+        if not broker_order_id:
+            return self._reject("cancel_order", "MISSING_BROKER_ORDER_ID")
+        creds = self._creds()
+        if not creds:
+            return self._reject("cancel_order", "NO_REGISTRY_CREDS")
+        api_key, access_token = creds
+        url = _KITE_CANCEL_ORDER_URL_TPL.format(order_id=broker_order_id)
+        deleter = self._http_delete if self._http_delete is not None else _default_kite_delete
+        try:
+            sc, body = deleter(url, self._hdrs(api_key, access_token))
+        except Exception as exc:
+            return self._unknown("cancel_order", f"NETWORK_ERROR:{type(exc).__name__}")
+        if sc == 200 and (body or {}).get("status") == "success":
+            # Broker accepted the cancel REQUEST; final CANCELLED confirmed by recon.
+            return {"accepted": True, "status": "CANCEL_REQUESTED", "sendOrder": True,
+                    "brokerOrderId": broker_order_id, "method": "cancel_order"}
+        if sc in (400, 403) or (body or {}).get("status") == "error":
+            msg = (body or {}).get("error_type") or (body or {}).get("message") or "broker_error"
+            return self._reject("cancel_order", f"BROKER_REJECT:{msg}",
+                                brokerOrderId=broker_order_id)
+        return self._unknown("cancel_order", f"AMBIGUOUS_HTTP_{sc}")
 
     async def modify_order(self, broker_order_id: str, changes: Any = None) -> dict[str, Any]:
-        return self._disabled("modify_order", broker_order_id=broker_order_id)
+        if not live_send_allowed():
+            return self._disabled("modify_order", broker_order_id=broker_order_id)
+        # Modify is not part of this phase — fail-closed, never sent.
+        return {"accepted": False, "status": "NOT_IMPLEMENTED", "sendOrder": False,
+                "brokerOrderId": broker_order_id, "method": "modify_order",
+                "reason": "MODIFY_NOT_IMPLEMENTED"}
 
+    # ── Read-only surface — no mutation, creds-gated (not capability-gated) ───
     async def get_order_status(self, broker_order_id: str) -> dict[str, Any]:
-        return self._disabled("get_order_status", broker_order_id=broker_order_id)
-
-    async def get_positions(self) -> dict[str, Any]:
-        return self._disabled("get_positions")
+        from app.adapters.zerodha_readonly import (
+            fetch_kite_order_history, map_kite_order_status,
+        )
+        if not broker_order_id:
+            return {"ok": False, "error": "MISSING_BROKER_ORDER_ID"}
+        creds = self._creds()
+        if not creds:
+            return {"ok": False, "error": "NO_REGISTRY_CREDS"}
+        api_key, access_token = creds
+        r = fetch_kite_order_history(broker_order_id, api_key=api_key,
+                                     access_token=access_token, http_get=self._http_get)
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error")}
+        rows = r.get("data") or []
+        last = rows[-1] if rows else {}
+        return {"ok": True, "brokerOrderId": broker_order_id,
+                "status": map_kite_order_status(last.get("status")),
+                "brokerStatus": last.get("status")}
 
     async def get_trades(self) -> dict[str, Any]:
-        return self._disabled("get_trades")
+        from app.adapters.zerodha_readonly import (
+            fetch_kite_tradebook, kite_trade_to_simulated_fill,
+        )
+        creds = self._creds()
+        if not creds:
+            return {"ok": False, "error": "NO_REGISTRY_CREDS"}
+        api_key, access_token = creds
+        r = fetch_kite_tradebook(api_key=api_key, access_token=access_token,
+                                 http_get=self._http_get)
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error")}
+        fills = [kite_trade_to_simulated_fill(t) for t in (r.get("data") or [])]
+        return {"ok": True, "fills": fills, "count": len(fills)}
+
+    async def get_positions(self) -> dict[str, Any]:
+        # Not part of this phase — read NOT_IMPLEMENTED (no mutation, no broker call).
+        return {"ok": False, "error": "NOT_IMPLEMENTED"}
 
 
 # ════════════════════════════════════════════════════════════════════════════
