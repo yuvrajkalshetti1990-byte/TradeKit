@@ -27,7 +27,35 @@ async def live_readiness() -> dict[str, Any]:
         LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled,
     )
 
-    verdict = await evaluate_live_readiness()
+    # Source live-engine facts (fail-closed: any exception leaves None = blocker).
+    # market_data_fresh: last_data_received_at within 360s of now.
+    # day_open_ok: at least one running strike has day_open confirmed.
+    market_data_fresh: bool | None = None
+    day_open_ok: bool | None = None
+    try:
+        import datetime as _dt
+        from app.strategy.strategy_runner import get_all_runners
+        for _runner in get_all_runners().values():
+            if not getattr(_runner.state, "engine_running", False):
+                continue
+            _ldr = getattr(_runner.state, "last_data_received_at", None)
+            if _ldr is not None:
+                _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
+                market_data_fresh = _age < 360
+            _strikes = getattr(_runner.state, "strikes", {})
+            _with_open = [s for s in _strikes.values()
+                          if getattr(s, "day_open", None) is not None]
+            if _with_open:
+                day_open_ok = any(getattr(s, "day_open_confirmed", False)
+                                  for s in _with_open)
+            break  # use the first running runner
+    except Exception:
+        pass  # fail-closed: None = unknown = blocker
+
+    verdict = await evaluate_live_readiness(
+        market_data_fresh=market_data_fresh,
+        day_open_ok=day_open_ok,
+    )
     mutation_allowed, ks_reason = is_broker_mutation_allowed()
 
     # Top-level convenience flags for the read-only UI panel (also in evidence).
