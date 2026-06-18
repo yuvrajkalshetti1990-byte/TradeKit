@@ -10,6 +10,9 @@ interface StartupStatus {
   state: 'LOADING' | 'IDLE' | 'STARTING' | 'AUTHENTICATING' | 'WARMING_UP' | 'READY' | 'ERROR';
   message: string;
   details?: string;
+  // Backend-authoritative execution mode (from /strategy/status). Default PAPER.
+  // The badge reads this; the UI never infers or selects LIVE locally.
+  executionMode?: string;
 }
 
 const StartupOrchestrator = ({
@@ -50,8 +53,8 @@ const StartupOrchestrator = ({
           if (r.status === 'success' && r.data?.engineRunning) {
             const d = r.data;
             setStatus(d.isWarmingUp
-              ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}` }
-              : { state: 'READY', message: 'Ready for Market', details: `${d.index || selectedIndex} Active` });
+              ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}`, executionMode: d.executionMode }
+              : { state: 'READY', message: 'Ready for Market', details: `${d.index || selectedIndex} Active`, executionMode: d.executionMode });
             if (onStatusChange) onStatusChange(true);
             return;
           }
@@ -221,8 +224,8 @@ const StartupOrchestrator = ({
         }
         if (onStatusChange) onStatusChange(true);
         setStatus(d.isWarmingUp
-          ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}` }
-          : { state: 'READY', message: 'Ready for Market', details: `${d.index} Active | ${d.regime || 'WAIT'}` });
+          ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}`, executionMode: d.executionMode }
+          : { state: 'READY', message: 'Ready for Market', details: `${d.index} Active | ${d.regime || 'WAIT'}`, executionMode: d.executionMode });
       } catch (_) {}
     }, 2000);
     return () => clearInterval(iv);
@@ -383,9 +386,17 @@ const StartupOrchestrator = ({
               <div className="text-lg font-bold text-white tracking-tight">{status.message}</div>
               {status.details && <div className="text-xs text-gray-400 uppercase tracking-widest mt-0.5">{status.details}</div>}
               <div className="mt-1">
-                <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-widest uppercase rounded bg-amber-500/15 text-amber-400 border border-amber-500/20">
-                  PAPER
-                </span>
+                {/* Backend-authoritative badge. LIVE shown only if backend says LIVE
+                    (gate-blocked today → always PAPER). Display-only, not clickable. */}
+                {status.executionMode === 'LIVE' ? (
+                  <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-widest uppercase rounded bg-red-500/20 text-red-400 border border-red-500/30">
+                    ● LIVE
+                  </span>
+                ) : (
+                  <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-widest uppercase rounded bg-amber-500/15 text-amber-400 border border-amber-500/20">
+                    PAPER
+                  </span>
+                )}
                 <span className="ml-1.5 text-[10px] text-gray-500 uppercase tracking-widest">· Live Data</span>
               </div>
             </div>

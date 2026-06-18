@@ -100,6 +100,19 @@ interface BrokerReadiness {
   warnings?: string[];
 }
 
+// Read-only LIVE readiness (GET /api/v1/live/readiness). Default NO-GO.
+interface LiveReadiness {
+  liveReady?: boolean;
+  strategyRunnerLiveAllowed?: boolean;
+  manualCliAllowed?: boolean;
+  killSwitchEngaged?: boolean;
+  capabilityImplemented?: boolean;
+  liveEnvEnabled?: boolean;
+  blockers?: string[];
+  warnings?: string[];
+  evidence?: Record<string, unknown>;
+}
+
 type Tone = 'ok' | 'warn' | 'bad' | 'grey' | 'info';
 const toneClass = (t: Tone) => ({
   ok:   'bg-green-500/15 text-green-300 border-green-500/30',
@@ -150,6 +163,7 @@ interface Props { indexName?: string; pollMs?: number; }
 const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000 }) => {
   const [health, setHealth] = useState<MarketDataHealth | null>(null);
   const [readiness, setReadiness] = useState<BrokerReadiness | null>(null);
+  const [liveReadiness, setLiveReadiness] = useState<LiveReadiness | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [readinessError, setReadinessError] = useState<string | null>(null);
   const [lastFetch, setLastFetch] = useState<Date | null>(null);
@@ -177,6 +191,12 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
       } catch (e) {
         if (!cancelled) setReadinessError(e instanceof Error ? e.message : 'fetch failed');
       }
+      // LIVE readiness (read-only; default NO-GO). Never mutates anything.
+      try {
+        const res = await fetch('/api/v1/live/readiness');
+        const json = await res.json();
+        if (!cancelled && res.ok && json?.data) setLiveReadiness(json.data);
+      } catch { /* read-only; ignore */ }
       if (!cancelled) setLastFetch(new Date());
     };
     tick();
@@ -513,6 +533,51 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
           <div className="mt-3 text-[11px] text-gray-500">
             config keys: {Object.keys(readiness.config).join(', ') || '—'}
           </div>
+        )}
+      </section>
+
+      {/* LIVE Readiness — READ-ONLY. No toggle, no button, no mutation. Backend
+          (GET /api/v1/live/readiness) is the single authority; default NO-GO. */}
+      <section className="bg-gray-800 border border-gray-700 rounded-md p-4">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-semibold">LIVE Readiness <span className="text-[10px] text-gray-500">(read-only)</span></h3>
+          {liveReadiness?.liveReady ? (
+            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-600/25 text-red-300 border border-red-600/40" title="Backend reports LIVE ready — execution still requires explicit approval">● LIVE READY</span>
+          ) : (
+            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-green-600/20 text-green-400 border border-green-600/30" title="LIVE execution is blocked by backend gates">🔒 LIVE BLOCKED</span>
+          )}
+        </div>
+        {liveReadiness === null ? (
+          <div className="text-xs text-gray-500">No readiness data.</div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+              <KV k="strategyRunnerLiveAllowed" v={fmtBool(liveReadiness.strategyRunnerLiveAllowed)} />
+              <KV k="manualCliAllowed" v={fmtBool(liveReadiness.manualCliAllowed)} />
+              <KV k="capabilityImplemented" v={fmtBool(liveReadiness.capabilityImplemented)} />
+              <KV k="liveEnvEnabled" v={fmtBool(liveReadiness.liveEnvEnabled)} />
+              <KV k="killSwitchEngaged" v={fmtBool(liveReadiness.killSwitchEngaged)} />
+              <KV k="liveReady" v={fmtBool(liveReadiness.liveReady)} />
+            </div>
+            <div className="mt-3">
+              <div className="text-[11px] text-gray-400 mb-1">Blockers ({liveReadiness.blockers?.length ?? 0})</div>
+              {(liveReadiness.blockers?.length ?? 0) === 0 ? (
+                <div className="text-xs text-gray-500">None.</div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {liveReadiness.blockers!.map((b) => <Badge key={b} text={b} tone="bad" />)}
+                </div>
+              )}
+            </div>
+            {(liveReadiness.warnings?.length ?? 0) > 0 && (
+              <div className="mt-3">
+                <div className="text-[11px] text-gray-400 mb-1">Warnings ({liveReadiness.warnings!.length})</div>
+                <div className="flex flex-wrap gap-2">
+                  {liveReadiness.warnings!.map((w) => <Badge key={w} text={w} tone="warn" />)}
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
 

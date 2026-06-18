@@ -90,6 +90,9 @@ export default function Home() {
     engineRunning?: boolean; isWarmingUp?: boolean; marketOpen?: boolean;
     invariant_breach?: boolean; activeTrades?: number;
     lastDataReceivedAt?: string | null;
+    // Backend-authoritative execution mode (default PAPER). LIVE is gate-blocked;
+    // the badge reads this — the UI never infers or selects LIVE locally.
+    executionMode?: string;
   } | null>(null);
   const [timeframe, setTimeframe] = useState('3');
 
@@ -697,9 +700,15 @@ export default function Home() {
             ⏳ WARMING UP
           </span>
         ) : strategyStatus.marketOpen ? (
-          <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
-            ● PAPER · Live Data
-          </span>
+          strategyStatus.executionMode === 'LIVE' ? (
+            <span className="flex items-center gap-1 bg-red-600/25 text-red-400 px-2 py-0.5 rounded border border-red-600/40 font-bold" title="LIVE execution — real broker orders. Backend-confirmed mode.">
+              ● LIVE
+            </span>
+          ) : (
+            <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
+              ● PAPER · Live Data
+            </span>
+          )
         ) : (
           <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
             🌙 MARKET CLOSED

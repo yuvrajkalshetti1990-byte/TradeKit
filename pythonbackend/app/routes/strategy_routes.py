@@ -1086,7 +1086,9 @@ async def get_table_snapshot(index: str = "NIFTY"):
             "vixChangePercent":       vix_change_pct,
             "marketClosed":           not _market_open,
             "strikes":                rows,
-            "executionMode":          "PAPER",
+            # Backend-authoritative execution mode (default PAPER). LIVE is gate-
+            # blocked everywhere; the UI badge must read this, never infer locally.
+            "executionMode":          getattr(runner.config, "execution_mode", "PAPER") or "PAPER",
         },
     }
 
