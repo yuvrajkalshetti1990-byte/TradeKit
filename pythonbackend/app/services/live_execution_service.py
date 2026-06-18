@@ -116,7 +116,56 @@ async def submit_live_order(
     adapter = send_adapter or ZerodhaSendCapableAdapter(execution_account_id)
     logger.warning("LIVE_EXEC_ALL_GATES_PASSED | action=%s — calling send adapter", action)
     result = await adapter.place_order(order)
-    return {"sent": True, "reason": "SENT", "result": result}
+
+    # 9) persist the broker-confirmed result to live_orders (official helpers only).
+    # ACK → ACKNOWLEDGED (broker_order_id stored, NO fill); UNKNOWN → recon-required
+    # (blocks future submit); REJECTED → REJECTED. NEVER inserts broker_fills here.
+    persisted = await _persist_place_result(order, correlation_id, broker,
+                                            execution_account_id, result)
+    return {"sent": True, "reason": "SENT", "result": result,
+            "liveOrderId": persisted.get("live_order_id"),
+            "status": persisted.get("status")}
+
+
+async def _persist_place_result(order, correlation_id, broker, account, result) -> dict[str, Any]:
+    """Map the adapter's place_order result onto a live_orders row via the
+    transition-guarded official helpers. No broker_fills, no LTP, no raw SQL."""
+    from db.live_models import insert_live_order, update_live_order_status
+    status = (result or {}).get("status")
+    boid = (result or {}).get("brokerOrderId")
+    side = order.get("side")
+    live_order_id = await insert_live_order({
+        "execution_broker": broker, "execution_account_id": account,
+        "broker_symbol": order.get("broker_symbol"), "broker_order_id": boid,
+        "order_side": side, "transaction_type": side,
+        "product_type": order.get("product"), "order_type": order.get("order_type"),
+        "validity": order.get("validity"), "requested_qty": order.get("qty"),
+        "pending_qty": order.get("qty"), "correlation_id": correlation_id,
+        "status": "CREATED",
+    })
+    if status == "ACKNOWLEDGED":
+        await update_live_order_status(live_order_id, "SUBMITTING")
+        await update_live_order_status(live_order_id, "SUBMITTED", extra={"broker_order_id": boid})
+        await update_live_order_status(live_order_id, "ACKNOWLEDGED")
+        final = "ACKNOWLEDGED"
+    elif status == "UNKNOWN":
+        await update_live_order_status(
+            live_order_id, "UNKNOWN",
+            extra={"reconciliation_status": "RECONCILIATION_REQUIRED",
+                   "reconciliation_reason": (result or {}).get("reason")},
+            event_meta={"reason_code": "PLACE_UNKNOWN",
+                        "message": (result or {}).get("reason", "ambiguous place")})
+        final = "UNKNOWN"
+    elif status == "REJECTED":
+        await update_live_order_status(live_order_id, "SUBMITTING")
+        await update_live_order_status(
+            live_order_id, "REJECTED",
+            extra={"broker_rejection_reason": (result or {}).get("reason")})
+        final = "REJECTED"
+    else:
+        # disabled / unexpected — leave CREATED, no position
+        final = status or "CREATED"
+    return {"live_order_id": live_order_id, "status": final}
 
 
 async def cancel_live_order(

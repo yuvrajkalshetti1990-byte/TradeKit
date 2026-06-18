@@ -95,15 +95,33 @@ class ExecutionService:
         return self._result(True, "", "LIVE order sent (broker-confirmed lifecycle)", res)
 
     async def _live_exit(self, **kwargs: Any) -> Any:
+        """Close a FILLED/open position with an OPPOSITE broker order (BUY entry
+        exits with SELL and vice-versa) — NOT a cancel. Routed through the same
+        guarded submit path (readiness/kill/capability/rate-limit/duplicate/shape/
+        correlation). The position is NOT marked exited until a broker fill is
+        confirmed (via reconciliation); no auto-square-off. A pending-unfilled
+        cancel is a separate path (live_execution_service.cancel_live_order)."""
         ok, blockers = await self._readiness_ok()
         if not ok:
             logger.warning("SR_LIVE_EXIT_BLOCKED | readiness NO-GO | blockers=%s", blockers)
             return self._result(False, "LIVE_NOT_READY", "StrategyRunner LIVE not ready: "
                                 + ",".join(blockers), {"blockers": blockers})
-        from app.services.live_execution_service import cancel_live_order
-        # Exit-as-cancel of the resting entry; a real exit-order path is a later phase.
-        boid = kwargs.get("broker_order_id") or ""
-        res = await cancel_live_order(broker_order_id=boid, send_adapter=self._live_send_adapter)
+        label = kwargs.get("label")
+        strike = self._runner.strikes.get(label) if hasattr(self._runner, "strikes") else None
+        # Opposite of the recorded entry direction. Long entry (BUY) → exit SELL;
+        # short entry (SELL) → exit BUY.
+        entry_is_long = bool(getattr(strike, "is_long", False))
+        exit_side = "SELL" if entry_is_long else "BUY"
+        qty = int(getattr(getattr(self._runner, "config", None), "lot_size", 0) or 0) or 65
+        symbol = getattr(strike, "ce_symbol", None) or getattr(strike, "broker_symbol", None) or str(label)
+        order = {"broker_symbol": symbol, "side": exit_side, "qty": qty,
+                 "product": "MIS", "order_type": "LIMIT",
+                 "limit_price": kwargs.get("exit_price"), "intent": "EXIT"}
+        correlation_id = f"SR-EXIT-{label}-{kwargs.get('exit_time')}"
+        from app.services.live_execution_service import submit_live_order
+        res = await submit_live_order(order=order, correlation_id=correlation_id,
+                                      send_adapter=self._live_send_adapter)
         if not res.get("sent"):
             return self._result(False, "LIVE_SEND_BLOCKED", res.get("reason", ""), res)
-        return self._result(True, "", "LIVE exit sent (broker-confirmed lifecycle)", res)
+        # Exit ACK only — position stays open until the exit fill is broker-confirmed.
+        return self._result(True, "", "LIVE opposite-side exit order sent (broker-confirmed lifecycle)", res)

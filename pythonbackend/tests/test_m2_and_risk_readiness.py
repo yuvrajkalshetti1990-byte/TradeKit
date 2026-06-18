@@ -118,7 +118,9 @@ async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkey
 
 
 @pytest.mark.asyncio
-async def test_live_exit_all_green_reaches_mock_cancel(db_ready, monkeypatch):
+async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkeypatch):
+    # Exit is now an OPPOSITE-SIDE order (place), not a cancel (LIVE lifecycle
+    # completion). Short entry (is_long False) exits with a BUY place.
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
@@ -126,7 +128,7 @@ async def test_live_exit_all_green_reaches_mock_cancel(db_ready, monkeypatch):
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)
-    assert r.accepted is True and live.calls and live.calls[0][0] == "cancel"
+    assert r.accepted is True and live.calls and live.calls[0][0] == "place"
 
 
 @pytest.mark.asyncio
