@@ -70,6 +70,11 @@ def _bare_runner(monkeypatch) -> StrategyRunner:
     r._ltp_cache, r._ltt_cache, r._vol_cache = {}, {}, {}
     r._tick_received_at_cache = {}
     r._prov_anchor_logged = set()
+    # Phase 1 tick-freshness gate needs these; _ws=None + empty subs → all_stale=False
+    # so _global_trading_blocked() returns False (no subs → nothing can be stale).
+    r._ws_subscribed_symbols = []
+    r._ws = None
+    r._ws_last_error = None
     r._finalized_ohlc = {}
     r._market_data_armed = True
     r._mtm_halted = {}

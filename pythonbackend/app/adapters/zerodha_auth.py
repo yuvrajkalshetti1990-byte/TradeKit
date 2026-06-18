@@ -73,10 +73,16 @@ def _now_iso() -> str:
 
 
 def _default_http_get(url: str, headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
-    """Real read-only GET via httpx. Imported lazily so the module stays import-light."""
+    """Real read-only GET via httpx. Imported lazily so the module stays import-light.
+
+    Explicit, bounded per-phase timeouts (connect 3s / read 5s / write 3s / pool 3s)
+    instead of a single 10s blanket — a hung connect or slow read can never stall the
+    caller for an unbounded period. Phase 1 validate-safety fix.
+    """
     import httpx
 
-    with httpx.Client(timeout=10.0) as client:
+    timeout = httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0)
+    with httpx.Client(timeout=timeout) as client:
         resp = client.get(url, headers=headers)
         try:
             body = resp.json()

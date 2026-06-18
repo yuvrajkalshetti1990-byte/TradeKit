@@ -116,9 +116,18 @@ TIMED_ENTRY_WINDOW_SECONDS: int = 7
 
 # Stale-tick WS reconnect/resubscribe watchdog (Part C). Health-only — does NOT alter
 # candle/signal/exit logic; it only restores the live tick feed when it goes dead.
-TICK_STALE_WARN_SEC: int = 60          # per-symbol "stale" warning threshold (matches health endpoint)
+TICK_STALE_WARN_SEC: int = 30          # per-symbol "stale" warning threshold (matches health endpoint)
 WS_RECONNECT_STALE_SEC: int = 120      # all/majority subscribed stale beyond this → reconnect
 WS_RECONNECT_COOLDOWN_SEC: int = 120   # minimum gap between reconnect attempts (anti-spam)
+
+# Phase 1 hard tick-freshness TRADING gate (fail-closed freeze, NOT engine halt).
+# Distinct from the health/watchdog thresholds above: when a strike's CE/PE tick is
+# older than this, the runner FREEZES trading on that strike (no live entry, no tick
+# exit, no forced entry) and marks its floating MTM untrusted — but keeps the engine
+# alive so the watchdog can restore the feed. Hardcoded by approval (no config field
+# in Phase 1). Thresholds: warn=30s, trade-block=60s, reconnect=120s, global block on
+# all-subscribed-stale.
+TICK_TRADE_BLOCK_SEC: int = 60         # CE or PE tick older than this → freeze trading for that strike
 
 
 def _is_within_timed_entry_window(
@@ -213,6 +222,11 @@ class StrategyRunner:
         self._ws_subscribed_symbols: list[str] = []
         self._tick_last_received_at: datetime | None = None
         self._tick_received_at_cache: dict[str, datetime] = {}
+        # Phase 1 tick-freshness gate: True only when the floating MTM/P&L shown to the
+        # UI is backed by FRESH ticks for all strikes with active positions. Set False
+        # by the tick loop whenever any position's strike is stale. Read-only display
+        # flag — never gates strategy math.
+        self.mtm_trusted: bool = True
         # Stale-tick reconnect/resubscribe watchdog state
         self._ws_reconnect_count: int = 0
         self._ws_last_reconnect_at: datetime | None = None
@@ -971,10 +985,22 @@ class StrategyRunner:
                     await self._execute_exit(label, exit_result, TradeSource.LIVE, current_time)
                     exited_short = True
 
+            # Phase 1: freeze NEW live entries (both signal and forced) when this
+            # strike's ticks are stale or the feed is all-stale. Fail-closed: a position
+            # we open now must be monitorable by a live feed. Inactive in replay/backfill
+            # (_market_data_armed False) so parity is preserved. Computed once per
+            # strike-bar and reused for the long-entry gate below.
+            _entry_frozen = self._trading_frozen_for(label, current_time)
+
             # --- 2. Short Entry ---
             # DIV-013: Do NOT enter short on the same bar we just exited short.
             # Matches Pine Script's barstate.isconfirmed single-pass semantics.
-            if not exited_short and not strike.has_short and not strike.has_long and not self._mtm_halted.get("account"):
+            if _entry_frozen and signal.sell and not strike.has_short and not strike.has_long:
+                logger.warning(
+                    f"ENTRY_BLOCKED_STALE_TICK | side=SHORT | strike={label.value} | "
+                    f"time={current_time.strftime('%H:%M:%S')} IST"
+                )
+            if not exited_short and not strike.has_short and not strike.has_long and not self._mtm_halted.get("account") and not _entry_frozen:
                 scope_ok = self.config.short.scope.is_in_scope(label.value) if self.config.short.restrict_scope else True
                 allowed, reason = can_enter_short(
                     sell_cond=signal.sell,
@@ -1069,7 +1095,13 @@ class StrategyRunner:
 
             # --- 4. Long Entry ---
             # DIV-013: Do NOT enter long on the same bar we just exited long.
-            if not exited_long and not strike.has_long and strike.lSig == 0 and not self._mtm_halted.get("account"):
+            # Phase 1: same stale-tick freeze as short entry (reuses _entry_frozen).
+            if _entry_frozen and signal.buy and not strike.has_long and strike.lSig == 0:
+                logger.warning(
+                    f"ENTRY_BLOCKED_STALE_TICK | side=LONG | strike={label.value} | "
+                    f"time={current_time.strftime('%H:%M:%S')} IST"
+                )
+            if not exited_long and not strike.has_long and strike.lSig == 0 and not self._mtm_halted.get("account") and not _entry_frozen:
                 scope_ok = self.config.long.scope.is_in_scope(label.value) if self.config.long.restrict_scope else True
                 allowed, reason = can_enter_long(
                     close=c_close,
@@ -1444,6 +1476,62 @@ class StrategyRunner:
             "has_error": has_error,
             "usable": usable,
         }
+
+    # ── Phase 1 hard tick-freshness TRADING gate (fail-closed freeze) ──────────
+    # Single freshness authority shared by every trade-gate consumer. Reads the
+    # per-symbol arrival cache (_tick_received_at_cache) maintained by the tick loop.
+    # Liveness is judged by data ARRIVAL, never by socket is_connected(). These are
+    # read-only and never mutate state.
+    def _tick_age(self, sym: str, now: datetime | None = None) -> float | None:
+        """Seconds since the last tick for *sym*, or None if it never ticked."""
+        recv = self._tick_received_at_cache.get(sym)
+        if recv is None:
+            return None
+        now = now or datetime.now(MARKET_TZ)
+        r = recv if recv.tzinfo else recv.replace(tzinfo=MARKET_TZ)
+        return (now - r).total_seconds()
+
+    def _sym_tick_fresh(self, sym: str, now: datetime | None = None) -> bool:
+        """A symbol is fresh only if it ticked within TICK_TRADE_BLOCK_SEC. Never
+        ticked (None) is NOT fresh — fail closed."""
+        age = self._tick_age(sym, now)
+        return age is not None and age <= TICK_TRADE_BLOCK_SEC
+
+    def _strike_tick_fresh(self, label: "StrikeLabel", now: datetime | None = None) -> bool:
+        """Strike is fresh only if BOTH CE and PE legs are fresh. Used to freeze
+        trading per strike. Returns False if the strike/symbols are unknown."""
+        from app.strategy.data_engine import build_fyers_symbol
+        strike = self.strikes.get(label)
+        if strike is None or strike.strike_price <= 0:
+            return False
+        now = now or datetime.now(MARKET_TZ)
+        ce = build_fyers_symbol(self.config.index.value, strike.strike_price, "CE",
+                                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
+        pe = build_fyers_symbol(self.config.index.value, strike.strike_price, "PE",
+                                self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
+        return self._sym_tick_fresh(ce, now) and self._sym_tick_fresh(pe, now)
+
+    def _global_trading_blocked(self, now: datetime | None = None) -> bool:
+        """True when ALL subscribed symbols are stale → block trading across every
+        strike (decision #7). Reuses the existing health truth so the trade gate and
+        health endpoint cannot diverge."""
+        st = self.tick_feed_status(now, stale_threshold_sec=TICK_TRADE_BLOCK_SEC)
+        return bool(st.get("all_stale"))
+
+    def _trading_frozen_for(self, label: "StrikeLabel", now: datetime | None = None) -> bool:
+        """The one predicate every Phase 1 trade gate calls: trading is frozen for a
+        strike when the global feed is all-stale OR this strike's ticks are stale.
+        Fail-closed: any uncertainty → frozen (no trade).
+
+        Replay/restart/backfill safety: the gate is INACTIVE unless live market data is
+        armed (WS subscribed). In replay/backfill/unit tests `_market_data_armed` is
+        False, so this always returns False there — preserving deterministic replay and
+        restart parity. Live signal entries are gated only when ticks are genuinely
+        expected."""
+        if not self._market_data_armed:
+            return False
+        now = now or datetime.now(MARKET_TZ)
+        return self._global_trading_blocked(now) or not self._strike_tick_fresh(label, now)
 
     def _tick_feed_watchdog(self, now: datetime) -> None:
         """Reconnect + resubscribe when the live tick feed goes stale during market hours.
@@ -1917,6 +2005,11 @@ class StrategyRunner:
         # yesterday's LTP for options that haven't yet traded in today's session).
         session_open_ts = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
 
+        # Phase 1 tick-freshness gate: recompute MTM trust each tick. Starts trusted;
+        # set False below if any strike holding a position is stale. Strategy math is
+        # never affected — this only flags the floating P&L shown to the UI.
+        self.mtm_trusted = True
+
         # --- 3. Per-strike: update LTP and tick-authority controls ---
         for label in STRIKE_ORDER:
             if label not in strike_symbols:
@@ -1929,6 +2022,10 @@ class StrategyRunner:
             ce_ltp = ltp_map.get(ce_sym)
             pe_ltp = ltp_map.get(pe_sym)
             if ce_ltp is None or pe_ltp is None:
+                # No quote at all for a leg → cannot trade or trust MTM for this strike.
+                strike.tick_stale = True
+                if not strike.is_flat:
+                    self.mtm_trusted = False
                 if strike.tick_high is None:
                     logger.info(f"TICK_WAITING_FOR_FIRST_QUOTE | strike={label.value}")
                 continue
@@ -2143,6 +2240,37 @@ class StrategyRunner:
                 strike.tick_low = tick_price
             if was_first_quote:
                 logger.info(f"TICK_FIRST_QUOTE_RECEIVED | strike={label.value} | ltp={tick_price:.2f}")
+
+            # ── Phase 1 hard tick-freshness gate (fail-closed trading freeze) ──────
+            # If this strike's CE/PE ticks are stale (older than TICK_TRADE_BLOCK_SEC)
+            # or the whole feed is all-stale, FREEZE trading on this strike: no tick
+            # exit (SL/TGT/trailing/time), no forced entry. The engine stays alive so
+            # the watchdog can restore the feed; the display close was updated above but
+            # is flagged stale for the UI. Open positions are intentionally NOT force-
+            # exited on a stale price (decision #3). Strategy math is untouched.
+            _frozen = self._global_trading_blocked(now) or not (
+                self._sym_tick_fresh(ce_sym, now) and self._sym_tick_fresh(pe_sym, now)
+            )
+            strike.tick_stale = _frozen
+            if _frozen:
+                if not strike.is_flat:
+                    self.mtm_trusted = False
+                if not hasattr(self, "_tick_gate_state"):
+                    self._tick_gate_state = {}
+                if self._tick_gate_state.get(label) is not True:
+                    self._tick_gate_state[label] = True
+                    _ce_age = self._tick_age(ce_sym, now)
+                    _pe_age = self._tick_age(pe_sym, now)
+                    logger.warning(
+                        f"TICK_GATE_BLOCK | strike={label.value} | ce_age={_ce_age} "
+                        f"| pe_age={_pe_age} | block_sec={TICK_TRADE_BLOCK_SEC} "
+                        f"| global_all_stale={self._global_trading_blocked(now)}"
+                    )
+                continue
+            else:
+                if getattr(self, "_tick_gate_state", {}).get(label) is True:
+                    self._tick_gate_state[label] = False
+                    logger.info(f"TICK_GATE_CLEAR | strike={label.value} | fresh ticks restored")
 
             bar = self._build_bar_data(strike, label)
 

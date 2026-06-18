@@ -235,6 +235,18 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
             detail="Engine not running — cannot create manual trade. Start the engine first.",
         )
 
+    # Phase 1 tick-freshness gate: block manual/QTP PAPER entries when the selected
+    # strike's CE/PE ticks are stale (or the whole feed is all-stale). Same freshness
+    # authority as strategy entries — never fill a manual trade on a stale price.
+    # Inactive when live data is not armed (warmup/replay) so it never false-blocks.
+    _sel_label = next((lbl for lbl in runner.strikes if lbl.value == label_str), None)
+    if _sel_label is not None and runner._trading_frozen_for(_sel_label):
+        raise HTTPException(
+            status_code=409,
+            detail=f"TICK_STALE — live tick feed for {label_str} is stale; manual/QTP "
+                   f"entry is blocked until fresh ticks return.",
+        )
+
     # --- Instrument identity (QTP-2) ---------------------------------------
     # STRADDLE = legacy combined CE+PE premium model (unchanged).
     # SINGLE_LEG = CE-only or PE-only trade priced off the leg LTP.

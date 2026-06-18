@@ -354,6 +354,9 @@ interface StrikeRow {
   tMode: string;
   tType: string;
   isATM: boolean;
+  // Phase 1 tick-freshness gate: true when this strike's CE/PE ticks are stale →
+  // LTP/CE/PE/change are NOT tick-fresh and must render as a pending/STALE state.
+  tickStale?: boolean;
   indicators?: Indicators;
 }
 
@@ -511,6 +514,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               tMode: s.tMode,
               tType: s.tType,
               isATM: s.isATM,
+              tickStale: s.tickStale ?? false,
               indicators: {
                 rsi: s.indicators?.rsi ?? null,
                 roc: s.indicators?.roc ?? null,
@@ -559,6 +563,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               tMode: s.tMode,
               tType: s.tType,
               isATM: s.isATM,
+              tickStale: s.tickStale ?? false,
               indicators: {
                 rsi: s.indicators?.rsi ?? null,
                 roc: s.indicators?.roc ?? null,
@@ -739,6 +744,10 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                 : row.indReg === 'Neutral' ? 'var(--tk-warn)'
                 : 'var(--tk-fg-3)';
 
+              // Phase 1: when this strike's ticks are stale, do NOT show stale numeric
+              // LTP/CE/PE/change as trusted — render a pending/STALE state instead.
+              const stale = row.tickStale === true;
+
               return (
                 <tr key={i} onClick={() => setSelectedStrike(Number(row.strike))}
                   className={`cursor-pointer ${isAtm ? 'tk-tr-atm' : ''}`}
@@ -754,12 +763,16 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                   <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>
                     {row.open == null ? '—' : row.open}
                   </td>
-                  <td className="tk-td font-semibold" style={{ color: 'var(--tk-fg-1)' }}>{row.ltp}</td>
-                  <td className="tk-td" style={{ color: 'var(--tk-accent)' }}>{row.ce}</td>
-                  <td className="tk-td" style={{ color: 'var(--tk-down)' }}>{row.pe}</td>
+                  <td className="tk-td font-semibold" style={{ color: stale ? 'var(--tk-warn)' : 'var(--tk-fg-1)' }}>
+                    {stale ? (
+                      <span className="tk-pill tk-pill-warn" style={{ fontSize: 8 }} title="Live tick feed stale — value not trusted">STALE</span>
+                    ) : row.ltp}
+                  </td>
+                  <td className="tk-td" style={{ color: stale ? 'var(--tk-fg-4)' : 'var(--tk-accent)' }}>{stale ? '—' : row.ce}</td>
+                  <td className="tk-td" style={{ color: stale ? 'var(--tk-fg-4)' : 'var(--tk-down)' }}>{stale ? '—' : row.pe}</td>
                   <td className="tk-td font-semibold"
-                    style={{ color: row.change == null ? 'var(--tk-fg-4)' : row.change >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
-                    {row.change == null ? '—' : `${row.change >= 0 ? '+' : ''}${row.change}`}
+                    style={{ color: stale ? 'var(--tk-fg-4)' : row.change == null ? 'var(--tk-fg-4)' : row.change >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
+                    {stale ? '—' : row.change == null ? '—' : `${row.change >= 0 ? '+' : ''}${row.change}`}
                   </td>
                   <td className="tk-td" style={{ color: 'var(--tk-warn)' }}>{row.lead}</td>
                   <td className="tk-td">
