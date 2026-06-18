@@ -54,3 +54,30 @@ def readonly_broker_proof(*, http_get: Any = None) -> dict[str, Any]:
     token SOURCE only (never the token). Mockable via http_get. No mutation."""
     from app.services.live_lifecycle_runtime import validate_readonly_broker_access
     return validate_readonly_broker_access(http_get=http_get)
+
+
+def build_and_write_proof(*, fetch_ip: Callable[[], str] | None = None,
+                          http_get: Any = None) -> dict[str, Any]:
+    """Run the read-only egress-IP + broker proofs and persist a NO-SECRET proof
+    artifact for readiness to consume. Returns the proof status. Read-only — no
+    broker mutation, no token stored. Injectors keep tests offline."""
+    from app.services import m2_proof
+    egress = egress_ip_proof(fetch_ip=fetch_ip)
+    broker = readonly_broker_proof(http_get=http_get)
+    broker_ok = bool(broker.get("ok"))
+    proof = {
+        "tokenValid": broker_ok,
+        "brokerSessionReady": broker_ok,
+        "staticIpv4Ok": bool(egress.get("match")),
+        "brokerValidationRecent": broker_ok,
+        "source": "m2_preflight",
+        "tokenSource": broker.get("tokenSource"),
+        "observedIp": egress.get("egressIp"),
+        "expectedIp": egress.get("expectedIp"),
+        "orderbookRead": ("OK" if broker_ok else "FAIL"),
+        "tradebookRead": ("OK" if broker_ok else "FAIL"),
+        "orders": broker.get("orders"),
+        "trades": broker.get("trades"),
+    }
+    m2_proof.write_proof(proof)
+    return m2_proof.proof_status()
