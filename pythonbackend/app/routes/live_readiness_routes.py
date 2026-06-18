@@ -42,7 +42,7 @@ async def live_readiness() -> dict[str, Any]:
             if _ldr is not None:
                 _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
                 market_data_fresh = _age < 360
-            _strikes = getattr(_runner.state, "strikes", {})
+            _strikes = getattr(_runner, "strikes", {})
             _with_open = [s for s in _strikes.values()
                           if getattr(s, "day_open", None) is not None]
             if _with_open:
