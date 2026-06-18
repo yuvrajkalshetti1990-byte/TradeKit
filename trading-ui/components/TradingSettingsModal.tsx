@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import BrokerRoutingSettings from './BrokerRoutingSettings';
+import AutomationSettings from './AutomationSettings';
 
 interface TradingSettingsModalProps {
   isOpen: boolean;
@@ -9,7 +10,7 @@ interface TradingSettingsModalProps {
 }
 
 const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) => {
-  const [activeTab, setActiveTab] = useState<'broker' | 'routing' | 'chart' | 'trading' | 'notifications'>('broker');
+  const [activeTab, setActiveTab] = useState<'broker' | 'routing' | 'chart' | 'trading' | 'automation' | 'notifications'>('broker');
   const [settings, setSettings] = useState({
     // Broker API Settings
     brokerApiKey: '',
@@ -114,6 +115,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                 { id: 'routing', label: '🔀 Broker Routing', icon: '🏦' },
                 { id: 'chart', label: '📈 Chart API', icon: '📊' },
                 { id: 'trading', label: '⚡ Trading Rules', icon: '🤖' },
+                { id: 'automation', label: '⏱️ Automation', icon: '⏱️' },
                 { id: 'notifications', label: '🔔 Notifications', icon: '📢' }
               ].map((tab) => (
                 <button
@@ -245,6 +247,8 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
 
             {/* Broker Accounts & Routing Tab */}
             {activeTab === 'routing' && <BrokerRoutingSettings />}
+
+            {activeTab === 'automation' && <AutomationSettings />}
 
             {/* Chart API Tab */}
             {activeTab === 'chart' && (
