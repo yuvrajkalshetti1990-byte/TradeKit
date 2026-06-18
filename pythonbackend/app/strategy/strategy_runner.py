@@ -1654,6 +1654,28 @@ class StrategyRunner:
             return
         if not resp or resp.get("s") != "ok" or not resp.get("d"):
             logger.warning("BROKER_OPTION_OPEN_PENDING | reason=QUOTE_PAYLOAD_MISSING")
+            # Broker quote batch failed — still attempt finalized-candle recovery for
+            # any provisional pending strike that has its 09:15 candle in _finalized_ohlc.
+            # This is the same recovery as the per-strike Case 1 path; we run it here
+            # because the early return would otherwise skip the per-strike loop entirely.
+            _today = now.date()
+            for _rl in pending_labels:
+                _rs = self.strikes[_rl]
+                if _rs.day_open_source == "FINALIZED_CANDLE_0915_RECOVERY":
+                    continue
+                _rfin = self._finalized_0915_candle(_rl, _today)
+                if _rfin is not None and _rfin.get("open") is not None:
+                    _rs.day_open = round(float(_rfin["open"]), 2)
+                    _rs.ce_day_open = _rfin.get("ce_open", _rs.ce_day_open)
+                    _rs.pe_day_open = _rfin.get("pe_open", _rs.pe_day_open)
+                    _rs.day_open_source = "FINALIZED_CANDLE_0915_RECOVERY"
+                    _rs.day_open_confirmed = True
+                    _rs.day_open_mismatch = False
+                    _rs.day_open_timestamp = now.isoformat()
+                    logger.warning(
+                        f"BROKER_OPTION_OPEN_RECOVERY_USED | strike={_rl.value} | "
+                        f"finalizedOpen={_rs.day_open:.2f} | reason=QUOTE_PAYLOAD_MISSING_RECOVERY"
+                    )
             return
         qmap = {d.get("n"): (d.get("v") or {}) for d in resp["d"] if isinstance(d, dict)}
 
