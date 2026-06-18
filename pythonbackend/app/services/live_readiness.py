@@ -79,6 +79,7 @@ async def evaluate_live_readiness(
     for label, mod in (("duplicateGuard", "app.adapters.live_duplicate_guard"),
                        ("rateLimitGuard", "app.adapters.broker_rate_limit"),
                        ("fillSourceOfTruth", "app.services.live_fill_pnl"),
+                       ("brokerFillIngestion", "app.services.live_order_sync"),
                        ("executionBoundary", "app.services.live_execution_service")):
         try:
             __import__(mod)
@@ -86,6 +87,16 @@ async def evaluate_live_readiness(
         except Exception:
             evidence[label] = False
             blockers.append(f"MISSING_{label}")
+
+    # ── Exit-path implemented (opposite-side LIVE exit, not cancel-only) ──────
+    try:
+        from app.services.execution_service import ExecutionService as _ES
+        exit_ok = hasattr(_ES, "_live_exit") and hasattr(_ES, "execute_exit")
+    except Exception:
+        exit_ok = False
+    evidence["exitPathImplemented"] = exit_ok
+    if not exit_ok:
+        blockers.append("MISSING_exitPathImplemented")
 
     # ── StrategyRunner must NOT import a broker mutation path directly ────────
     sr_clean = _strategy_runner_has_no_direct_broker_send()
