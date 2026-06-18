@@ -276,6 +276,10 @@ class StrategyRunner:
         # Keyed by scope: "account" | "strategy" | "manual"
         self._mtm_halted: dict[str, bool] = {"account": False, "strategy": False, "manual": False}
         self._mtm_state: dict[str, Any] = _make_mtm_default_state()
+        # Server-side time-exit lifecycle lock (deliberate Pine-parity deviation,
+        # acceptance-layer only). Holds {"SHORT","LONG"} once TIME_EXIT has fired
+        # this session — blocks re-entry for that direction. Cleared in day_reset().
+        self._time_exit_fired: set[str] = set()
         self._mtm_manual_active_cache: list[dict[str, Any]] = []
         self._mtm_manual_realized_cache: float = 0.0
         self._mtm_eval_tick: int = 0
@@ -989,8 +993,14 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if allowed:
+                    _te_blocked, _te_reason = self._entry_blocked_by_time_exit("SHORT", current_time)
+                    if _te_blocked:
+                        logger.info(
+                            f"{_te_reason} | side=SHORT | strike={label.value} | "
+                            f"time={current_time.strftime('%H:%M:%S')} IST"
+                        )
                     # Guard A: Hard validation before trade creation
-                    if not is_trading_session(current_time):
+                    elif not is_trading_session(current_time):
                         logger.warning(
                             f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
                             f"action=SKIP_SHORT_ENTRY | strike={label.value} | "
@@ -1087,8 +1097,14 @@ class StrategyRunner:
                     forced_entry_used=strike.forced_entry_used,
                 )
                 if allowed:
+                    _te_blocked, _te_reason = self._entry_blocked_by_time_exit("LONG", current_time)
+                    if _te_blocked:
+                        logger.info(
+                            f"{_te_reason} | side=LONG | strike={label.value} | "
+                            f"time={current_time.strftime('%H:%M:%S')} IST"
+                        )
                     # Guard A: Hard validation before trade creation
-                    if not is_trading_session(current_time):
+                    elif not is_trading_session(current_time):
                         logger.warning(
                             f"EXECUTION_BLOCKED | reason=OUTSIDE_TRADING_SESSION | "
                             f"action=SKIP_LONG_ENTRY | strike={label.value} | "
@@ -2314,6 +2330,13 @@ class StrategyRunner:
                             f"| start={self.config.short.start_time}"
                         )
                         strike.forced_entry_used = True
+                        _te_blocked, _te_reason = self._entry_blocked_by_time_exit("SHORT", now)
+                        if _te_blocked:
+                            logger.info(
+                                f"{_te_reason} | side=SHORT(forced) | strike={label.value} | "
+                                f"now={now.strftime('%H:%M:%S')} IST"
+                            )
+                            continue
                         dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
                         forced_open_price = (
                             strike.ce_first_session_ltp + strike.pe_first_session_ltp
@@ -2378,6 +2401,13 @@ class StrategyRunner:
                             f"| start={self.config.long.start_time}"
                         )
                         strike.forced_entry_used = True
+                        _te_blocked, _te_reason = self._entry_blocked_by_time_exit("LONG", now)
+                        if _te_blocked:
+                            logger.info(
+                                f"{_te_reason} | side=LONG(forced) | strike={label.value} | "
+                                f"now={now.strftime('%H:%M:%S')} IST"
+                            )
+                            continue
                         dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
                         forced_open_price = (
                             strike.ce_first_session_ltp + strike.pe_first_session_ltp
@@ -2837,7 +2867,15 @@ class StrategyRunner:
                             ignore_logic=self.config.short.ignore_logic,
                             forced_entry_used=strike.forced_entry_used,
                         )
-                        if _bf_allowed:
+                        _bf_te_blocked, _bf_te_reason = (
+                            self._entry_blocked_by_time_exit("SHORT", bar_time) if _bf_allowed else (False, "")
+                        )
+                        if _bf_allowed and _bf_te_blocked:
+                            logger.info(
+                                f"{_bf_te_reason} | side=SHORT(backfill) | strike={label.value} | "
+                                f"time={bar_time.strftime('%H:%M:%S')} IST"
+                            )
+                        elif _bf_allowed:
                             if _bf_reason == "short_entry_ignore_logic":
                                 if self.config.trading_mode != "replay":
                                     # Safety gate: backfill today-bars must not fire forced entry.
@@ -2890,7 +2928,15 @@ class StrategyRunner:
                             ignore_logic=self.config.long.ignore_logic,
                             forced_entry_used=strike.forced_entry_used,
                         )
-                        if _bf_long_allowed:
+                        _bf_long_te_blocked, _bf_long_te_reason = (
+                            self._entry_blocked_by_time_exit("LONG", bar_time) if _bf_long_allowed else (False, "")
+                        )
+                        if _bf_long_allowed and _bf_long_te_blocked:
+                            logger.info(
+                                f"{_bf_long_te_reason} | side=LONG(backfill) | strike={label.value} | "
+                                f"time={bar_time.strftime('%H:%M:%S')} IST"
+                            )
+                        elif _bf_long_allowed:
                             if _bf_long_reason == "long_entry_ignore_logic":
                                 if self.config.trading_mode != "replay":
                                     logger.warning(
@@ -3640,6 +3686,33 @@ class StrategyRunner:
         except Exception as _shadow_exc:
             logger.warning(f"ZERODHA_SHADOW_DRY_RUN_FAILED | reason={_shadow_exc} | strike={label.value} | entry")
 
+    def _entry_blocked_by_time_exit(
+        self, direction: str, now: datetime
+    ) -> tuple[bool, str]:
+        """Server-side trade-lifecycle safety guard (deliberate Pine-parity deviation,
+        acceptance-layer only — entry_engine stays pure Pine).
+
+        Blocks a NEW entry for ``direction`` ("SHORT"/"LONG") when either:
+          1. TIME_EXIT has already fired for this direction this session
+             (re-entry lock), or
+          2. current IST market time is at/after the configured time-exit cutoff
+             (strict ``>=``; only when time exit is enabled for that direction).
+
+        Returns (blocked, reason). reason is "" when not blocked.
+        """
+        direction = direction.upper()
+        if direction in self._time_exit_fired:
+            return True, "ENTRY_BLOCKED_AFTER_TIME_EXIT_FIRED"
+        cfg = self.config.short if direction == "SHORT" else self.config.long
+        if not cfg.time_exit_enabled:
+            return False, ""
+        ist = now.astimezone(MARKET_TZ) if now.tzinfo else now
+        now_min = ist.hour * 60 + ist.minute
+        cutoff_min = cfg.time_exit_hour * 60 + cfg.time_exit_minute
+        if now_min >= cutoff_min:
+            return True, "ENTRY_BLOCKED_AFTER_TIME_EXIT_CUTOFF"
+        return False, ""
+
     async def _execute_exit(
         self,
         label: StrikeLabel,
@@ -3650,6 +3723,11 @@ class StrategyRunner:
         """Canonical exit execution logic. Phase 4B: persistence routed through adapter."""
         strike = self.strikes[label]
         trade_id = strike.current_trade_id
+        # Capture direction BEFORE the flat-state reset below, so a TIME_EXIT can
+        # set the session re-entry lock for the correct side.
+        _exit_direction = "SHORT" if strike.has_short else "LONG"
+        if getattr(exit_result, "reason", None) == "TIME_EXIT":
+            self._time_exit_fired.add(_exit_direction)
 
         # Strategy decision: I'm flat. Strike-state reset stays in the runner.
         # lSig/lSigLong mark flat state. ep/epLong are preserved so the P&L table
@@ -4594,6 +4672,7 @@ class StrategyRunner:
         for strike in self.strikes.values():
             strike.daily_reset()
         self.directional_engine.reset()
+        self._time_exit_fired = set()
         self._mtm_halted = {"account": False, "strategy": False, "manual": False}
         self._mtm_state = _make_mtm_default_state()
         self._mtm_manual_active_cache = []
