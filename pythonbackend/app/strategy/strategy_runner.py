@@ -2098,7 +2098,14 @@ class StrategyRunner:
             # from stamping a late "first session tick" (e.g. 14:56) as the 09:15 open — such
             # a tick's ltt offset is far outside the window and is rejected.
             _TICK_TOL_S = 60
-            if strike.day_open is None:
+            # Allow LIVE_TICK_0915_CONFIRMED to overwrite BROKER_OPTION_OPEN_0915_PROVISIONAL.
+            # The provisional broker value is set by _acquire_broker_option_open (REST call) and
+            # races the first real WS tick — on slower connections the REST fires first, locking
+            # out the live tick via the `day_open is None` guard. Confirmed/finalized anchors
+            # (BROKER_OPTION_OPEN_0915, FINALIZED_CANDLE_0915, REST_CANDLE_0915) are still
+            # protected by the `day_open_confirmed=True` check at line 1734 and Tier 2 guard.
+            _broker_prov = strike.day_open_source == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+            if strike.day_open is None or _broker_prov:
                 _ce_tick_ready = strike.ce_first_session_ltp is not None and strike.ce_first_session_ltp > 0
                 _pe_tick_ready = strike.pe_first_session_ltp is not None and strike.pe_first_session_ltp > 0
                 _ce_off = (strike.ce_first_session_ltt - session_open_ts) if strike.ce_first_session_ltt > 0 else -1
@@ -2110,9 +2117,9 @@ class StrategyRunner:
                 # valid in-window first session tick. A missing/late opposite leg must NOT
                 # block the valid leg. The combined straddle anchor (below) still requires
                 # both legs — a straddle open is CE+PE by definition.
-                if _ce_tick_ready and _ce_offset_pass and strike.ce_day_open is None:
+                if _ce_tick_ready and _ce_offset_pass and (strike.ce_day_open is None or _broker_prov):
                     strike.ce_day_open = strike.ce_first_session_ltp
-                if _pe_tick_ready and _pe_offset_pass and strike.pe_day_open is None:
+                if _pe_tick_ready and _pe_offset_pass and (strike.pe_day_open is None or _broker_prov):
                     strike.pe_day_open = strike.pe_first_session_ltp
 
                 # Today's IST trading date — used by the diagnostic to surface yesterday-tick
