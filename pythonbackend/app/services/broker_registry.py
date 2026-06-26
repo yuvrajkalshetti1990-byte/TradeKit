@@ -460,6 +460,64 @@ def get_strategy_execution_zerodha_account() -> dict[str, Any] | None:
 
 # ── BA-ZERODHA-AUTH: login URL + token exchange ─────────────────────────────
 _KITE_LOGIN_URL_TPL = "https://kite.zerodha.com/connect/login?v=3&api_key={api_key}"
+def get_strategy_execution_session_status() -> dict[str, Any]:
+    """LIVE-8C P2 — read-only session truth for the strategyExecution ZERODHA account.
+
+    Sourced from the persisted registry state that ``validate_account`` writes after a
+    REAL read-only broker profile call (``validate_zerodha_profile``): tokenStatus,
+    lastValidatedAt. Never makes a network call here, never logs secrets. ``connected``
+    means a single enabled strategyExecution=ZERODHA account exists with creds AND its
+    last broker validation returned VALID and is from the current IST day.
+
+    Returns: {present, connected, tokenStatus, lastValidatedAt, validationStaleHours,
+              validationFresh, clientId}. All fields safe to expose."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    out: dict[str, Any] = {
+        "present": False, "connected": False, "tokenStatus": "MISSING",
+        "lastValidatedAt": None, "validationStaleHours": None,
+        "validationFresh": False, "clientId": None,
+    }
+    try:
+        data = _load()
+        matches = [
+            a for a in data.get("accounts", [])
+            if a.get("enabled") and (a.get("broker") or "").upper() == "ZERODHA"
+            and (a.get("roles") or {}).get("strategyExecution")
+        ]
+        if len(matches) != 1:
+            out["tokenStatus"] = "MISSING" if not matches else "AMBIGUOUS"
+            return out
+        acct = matches[0]
+        out["present"] = True
+        out["clientId"] = (acct.get("clientId") or "").strip() or None
+        out["tokenStatus"] = acct.get("tokenStatus", "UNKNOWN")
+        lva = acct.get("lastValidatedAt")
+        out["lastValidatedAt"] = lva
+        has_creds = bool((acct.get("apiKey") or "").strip()
+                         and (acct.get("accessToken") or acct.get("tokenRef") or "").strip())
+        ist = ZoneInfo("Asia/Kolkata")
+        fresh = False
+        if lva:
+            try:
+                dt = datetime.fromisoformat(lva)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                out["validationStaleHours"] = round(
+                    (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0, 2)
+                # Fresh = validated during the current IST trading day (tokens expire
+                # daily ~6am IST, so a prior-day validation is not authoritative).
+                fresh = dt.astimezone(ist).date() == datetime.now(ist).date()
+            except Exception:
+                fresh = False
+        out["validationFresh"] = fresh
+        out["connected"] = bool(has_creds and out["tokenStatus"] == "VALID" and fresh)
+        return out
+    except Exception:  # defensive — never break the caller
+        return out
+
+
 _KITE_SESSION_URL = "https://api.kite.trade/session/token"
 _KITE_VERSION = "3"
 

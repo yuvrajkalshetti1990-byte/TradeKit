@@ -123,8 +123,16 @@ async def reconcile_live_state(
     simulated_positions: list[Any] | None = None,
     *,
     price_tolerance: float = 0.0,
+    positions_checked: bool = False,
 ) -> ReconciliationReport:
-    """Reconcile DB live_orders/broker_fills vs SIMULATED broker state. Pure report."""
+    """Reconcile DB live_orders/broker_fills vs SIMULATED broker state. Pure report.
+
+    ``positions_checked`` (LIVE-7C): set True ONLY when ``simulated_positions`` is the
+    REAL fetched broker position book (so an empty list means "broker reports no open
+    positions"). When True, a local net position with no matching broker position is
+    flagged POSITION_LOCAL_ORPHAN (BLOCKING). Default False preserves the legacy
+    behaviour where ``[]`` means "positions not fetched" (the CLI's historical call),
+    so no local-orphan is inferred from absent position data."""
     from db.live_models import get_all_live_orders, get_all_broker_fills
 
     simulated_orders = simulated_orders or []
@@ -147,12 +155,22 @@ async def reconcile_live_state(
     sim_by_oid = {str(_g(o, "broker_order_id")): o for o in simulated_orders}
     db_fills_by_oid: dict[str, set[str]] = {}
     db_symbols: set[str] = set()
+    # LIVE-7C: local position truth = signed net qty per symbol from broker_fills
+    # (BUY=+qty, SELL=-qty). This is the fills-derived truth G1 reconciles.
+    db_net_by_symbol: dict[str, int] = {}
     for f in db_fills:
         oid = f.get("broker_order_id")
         if oid:
             db_fills_by_oid.setdefault(str(oid), set()).add(str(f.get("broker_fill_id")))
-        if f.get("broker_symbol"):
-            db_symbols.add(str(f.get("broker_symbol")))
+        sym = f.get("broker_symbol")
+        if sym:
+            db_symbols.add(str(sym))
+            txn = str(f.get("transaction_type") or f.get("side") or "").strip().upper()
+            qty = int(f.get("fill_qty") or 0)
+            if txn == "BUY":
+                db_net_by_symbol[str(sym)] = db_net_by_symbol.get(str(sym), 0) + qty
+            elif txn == "SELL":
+                db_net_by_symbol[str(sym)] = db_net_by_symbol.get(str(sym), 0) - qty
     sim_fills_by_oid: dict[str, set[str]] = {}
     for f in simulated_fills:
         sim_fills_by_oid.setdefault(str(_g(f, "broker_order_id")), set()).add(
@@ -278,15 +296,62 @@ async def reconcile_live_state(
                     recommendedAction="Adopt broker fill as truth; recompute P&L from fill price."))
                 break  # one representative orphan-fill flag is enough
 
-    # ── 4) Broker positions with no DB ownership ─────────────────────────────
+    # ── 4) Position reconciliation (LIVE-7C net-qty / sign matrix) ───────────
+    # Compare each broker net position against the local fills-derived net per
+    # symbol. Severity per the PositionReconciliationAdapter model, with one
+    # deliberate strengthening: a broker position whose symbol has NO DB
+    # ownership at all stays BLOCKING (a true orphan / unmanaged exposure — never
+    # downgraded to a warning).
+    broker_pos_symbols: set[str] = set()
     for p in simulated_positions:
         psym = str(_g(p, "broker_symbol"))
+        broker_pos_symbols.add(psym)
+        broker_net = int(_g(p, "net_qty") or 0)
+        if broker_net == 0:
+            continue  # flat broker position — nothing to reconcile
+        local_net = int(db_net_by_symbol.get(psym, 0))
         if psym not in db_symbols:
             add_mismatch(ReconciliationMismatch(
                 "BROKER_POSITION_DB_MISSING", BLOCKING, brokerSymbol=psym,
-                brokerQty=_g(p, "net_qty"),
+                brokerQty=broker_net,
                 reason="Broker position exists with no matching DB order/fill ownership",
                 recommendedAction="Manual: adopt or flatten; never ignore a live position."))
+            continue
+        if local_net == 0:
+            add_mismatch(ReconciliationMismatch(
+                "POSITION_BROKER_ORPHAN", WARN, brokerSymbol=psym,
+                expectedQty=0, brokerQty=broker_net,
+                reason="Broker shows a net position but local fills net to flat",
+                recommendedAction="Operator ack: adopt broker position or flatten."))
+            continue
+        if (local_net > 0) != (broker_net > 0):
+            add_mismatch(ReconciliationMismatch(
+                "POSITION_SIGN_MISMATCH", BLOCKING, brokerSymbol=psym,
+                expectedQty=local_net, brokerQty=broker_net,
+                reason=f"Local net {local_net} and broker net {broker_net} have opposite sign",
+                recommendedAction="Manual: adopt broker truth after review; never auto-resolve."))
+            continue
+        if abs(local_net) != abs(broker_net):
+            add_mismatch(ReconciliationMismatch(
+                "POSITION_QTY_MISMATCH", WARN, brokerSymbol=psym,
+                expectedQty=local_net, brokerQty=broker_net,
+                reason=f"Local net {local_net} vs broker net {broker_net} (same sign, magnitude differs)",
+                recommendedAction="Operator ack: adopt broker qty as truth."))
+            continue
+        report.matches.append({"brokerSymbol": psym, "type": "MATCHED_POSITION",
+                               "netQty": broker_net})
+
+    # ── 4b) Local net positions with no matching broker position (orphan-local) ─
+    # Only meaningful when positions were actually fetched (positions_checked):
+    # an empty/partial position book otherwise must not be read as "broker flat".
+    if positions_checked:
+        for psym, local_net in db_net_by_symbol.items():
+            if local_net != 0 and psym not in broker_pos_symbols:
+                add_mismatch(ReconciliationMismatch(
+                    "POSITION_LOCAL_ORPHAN", BLOCKING, brokerSymbol=psym,
+                    expectedQty=local_net, brokerQty=0,
+                    reason="Local fills net to a position but broker reports no position",
+                    recommendedAction="Manual: query broker; do NOT auto-close. Resolve before LIVE."))
 
     # ── Overall status ───────────────────────────────────────────────────────
     if report.blockingReasons:
@@ -387,14 +452,44 @@ async def get_reconciliation_state(
     return await load_reconciliation_state(broker, execution_account_id)
 
 
+def _recon_is_same_ist_session(checked_at_iso: str | None) -> bool:
+    """Session-based freshness (LIVE-7C): a reconciliation verdict is fresh only if
+    it was recorded on the CURRENT IST trading date. ``checked_at`` is stored as a
+    UTC ISO string; its IST calendar date must equal now's IST date. Missing or
+    unparseable → NOT fresh (caller fails closed)."""
+    if not checked_at_iso:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo("Asia/Kolkata")
+        dt = datetime.fromisoformat(checked_at_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ist).date() == datetime.now(ist).date()
+    except Exception:
+        return False
+
+
 async def is_live_entry_blocked_by_reconciliation(
     broker: str = "ZERODHA", execution_account_id: str | None = None
 ) -> bool:
-    """Read-only gate for FUTURE LIVE entries. True when a blocking reconciliation
-    state is persisted. Default (no state recorded) → False (not blocked) — callers
-    that require an explicit clean check should treat 'no state' per their policy.
-    Makes no broker call and does not touch the StrategyRunner."""
+    """Read-only FAIL-CLOSED gate for FUTURE LIVE entries (LIVE-7C hardened).
+
+    Truth table:
+      no row (NOT_RUN / MISSING)            → BLOCK
+      stale row (not current IST session)   → BLOCK
+      RECONCILIATION_REQUIRED               → BLOCK
+      BLOCKING_MISMATCH                     → BLOCK
+      MANUAL_INTERVENTION_REQUIRED          → BLOCK
+      fresh CLEAN                           → ALLOW
+
+    Only a CLEAN verdict recorded in the current IST session unblocks. Makes no
+    broker call and does not touch the StrategyRunner."""
     state = await get_reconciliation_state(broker, execution_account_id)
     if state is None:
-        return False
-    return state.get("status") in _BLOCKING_RECON_STATES
+        return True  # NOT_RUN / MISSING — never assume safe
+    if state.get("status") != RECON_CLEAN:
+        return True  # REQUIRED / MANUAL / BLOCKING_MISMATCH / unknown → block
+    if not _recon_is_same_ist_session(state.get("checked_at")):
+        return True  # stale CLEAN from a prior session → block
+    return False  # fresh CLEAN → allow

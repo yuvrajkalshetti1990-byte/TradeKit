@@ -48,6 +48,39 @@ class ConfigUpdateRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# LIVE-10E — Strategy configuration ownership + merge-only persistence
+# ---------------------------------------------------------------------------
+# Strategy Settings owns ONLY these top-level config keys. MTM (mtm.*), Broker
+# (broker / executionMode / tradingMode), Risk (risk.*), and simulation
+# (slippage.*) are owned by other surfaces and MUST be preserved byte-for-byte
+# across a Strategy Settings save. A PUT /config payload may therefore only
+# modify the keys below; every other section is carried over from disk.
+_STRATEGY_OWNED_KEYS = frozenset({
+    "index",
+    "expiry_dd", "expiry_mm", "expiry_yy",
+    "start_dd", "start_mm", "start_yy", "end_dd", "end_mm", "end_yy",
+    "strikes", "logic", "short", "long", "visuals",
+    "strategyTag", "timeframeMinutes", "initialCapital",
+})
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``override`` into a copy of ``base``.
+
+    Dicts merge key-wise; lists and scalars replace. Used to apply a partial,
+    Strategy-owned config payload onto the existing saved config without
+    dropping unrelated (MTM / broker / risk) sections.
+    """
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
@@ -264,8 +297,15 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
             ),
         }
 
-    # Parse the incoming config — do NOT save yet.
-    new_config = StrategyConfig.from_dict(request.config)
+    # ── LIVE-10E: merge-only persistence (configuration integrity) ──────────
+    # Strategy Settings may modify ONLY Strategy-owned sections. Load the
+    # existing saved config and overlay ONLY the owned keys from the payload, so
+    # MTM, broker, execution mode, and risk configuration are preserved exactly.
+    # Do NOT save yet.
+    existing_cfg = StrategyConfig.load_from_disk(idx)
+    owned_payload = {k: v for k, v in request.config.items() if k in _STRATEGY_OWNED_KEYS}
+    merged_cfg = _deep_merge(existing_cfg.to_dict(), owned_payload)
+    new_config = StrategyConfig.from_dict(merged_cfg)
 
     runner = get_runner(idx)
     runner_running = bool(runner and runner.state.engine_running)
@@ -516,81 +556,8 @@ async def get_trades(
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
 
-    runner = get_runner(idx)
-    if runner is None:
-        return {"status": "success", "data": {"trades": []}}
-
-    trades = []
-    
-    # We are moving away from in-memory arrays as the source of truth for the API.
-    # The database will be queried directly for both ACTIVE and CLOSED trades.
-    from db.models import load_trade_history
-    db_trades = await load_trade_history()
-    
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    today_str = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
-
-    active_count = 0
-    closed_count = 0
-
-    for row in db_trades:
-        # Check index match
-        if row["index_name"] != idx.value:
-            continue
-            
-        # Enforce LIVE filtering
-        if row.get("source") != "LIVE":
-            continue
-            
-        # Enforce TODAY filtering (must match entry_time or exit_time)
-        entry_t = row.get("entry_time", "")
-        if not entry_t.startswith(today_str):
-            continue
-            
-        # Include both ACTIVE and CLOSED trades from DB
-        is_active = (row["status"] == "ACTIVE")
-        if is_active:
-            active_count += 1
-        else:
-            closed_count += 1
-
-        trades.append({
-            "tradeId": row["trade_id"],
-            "index": row["index_name"],
-            "strikeLabel": row["strike_label"],
-            "strikePrice": row["strike_price"],
-            "direction": row["direction"],
-            "optionType": row["option_type"],
-            "signalType": row.get("signal_type", "TREND"),
-            "entryPrice": round(row["entry_price"] or 0, 2),
-            "currentPrice": round(row["current_price"] or 0, 2),
-            "exitPrice": round(row["exit_price"], 2) if row["exit_price"] is not None else None,
-            "lots": row["lots"],
-            "floatingPnl": round(row["floating_pnl"] or 0, 2),
-            "realizedPnl": round(row["realized_pnl"] or 0, 2),
-            "entryTime": row["entry_time"],
-            "exitTime": row["exit_time"],
-            "exitReason": row["exit_reason"],
-            "active": is_active,
-            "slSafe": bool(row["sl_safe"]),
-            "trailingSLActive": bool(row["trailing_sl_active"]),
-            "trailingSLLevel": round(row["trailing_sl_level"] or 0, 2),
-            # BA-3: broker/data ownership metadata (additive; null on pre-BA-3 rows)
-            "marketDataProvider": row.get("market_data_provider"),
-            "historicalDataProvider": row.get("historical_data_provider"),
-            "executionBroker": row.get("execution_broker"),
-            "executionAccountId": row.get("execution_account_id"),
-            "executionMode": row.get("execution_mode"),
-            "executionRole": row.get("execution_role"),
-        })
-
-    import logging
-    logger = logging.getLogger(__name__)
-    memory_active = len([t for t in runner.state.active_trades if t.is_active])
-    logger.info(f"API /trades | DB Active: {active_count} | Memory Active: {memory_active} | DB Closed: {closed_count} | Response Total: {len(trades)}")
-
-    return {"status": "success", "data": {"trades": trades}}
+    from app.services.pnl_view import get_trades_view
+    return {"status": "success", "data": await get_trades_view(idx, active)}
 
 
 @router.get("/pnl")
@@ -601,35 +568,8 @@ async def get_pnl(index: str = "NIFTY") -> dict[str, Any]:
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid index: {index}")
 
-    runner = get_runner(idx)
-    if runner is None:
-        return {
-            "status": "success",
-            "data": {
-                "realizedPnl": 0,
-                "floatingPnl": 0,
-                "totalPnl": 0,
-                "tradeCount": 0,
-            },
-        }
-
-    return {
-        "status": "success",
-        "data": {
-            "realizedPnl": round(runner.state.account.realized_pnl, 2),
-            "floatingPnl": round(runner.state.account.floating_pnl, 2),
-            "totalPnl": round(runner.state.account.total_pnl, 2),
-            "tradeCount": len(runner.state.closed_trades),
-            "activeTrades": len([t for t in runner.state.active_trades if t.is_active]),
-            "daily": {
-                "date": runner.state.daily.date,
-                "shortTrades": runner.state.daily.short_trades,
-                "longTrades": runner.state.daily.long_trades,
-                "realizedPnl": round(runner.state.daily.realized_pnl, 2),
-                "floatingPnl": round(runner.state.daily.floating_pnl, 2),
-            },
-        },
-    }
+    from app.services.pnl_view import get_pnl_view
+    return {"status": "success", "data": get_pnl_view(idx)}
 
 class TimeframeRequest(BaseModel):
     index: str = "NIFTY"
@@ -871,32 +811,6 @@ async def get_performance(index: str = "NIFTY") -> dict[str, Any]:
         "data": metrics
     }
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _trade_to_dict(trade: Any) -> dict[str, Any]:
-    return {
-        "tradeId": trade.trade_id,
-        "index": trade.index.value if hasattr(trade.index, "value") else trade.index,
-        "strikeLabel": trade.strike_label.value if hasattr(trade.strike_label, "value") else trade.strike_label,
-        "strikePrice": trade.strike_price,
-        "direction": trade.direction.value if hasattr(trade.direction, "value") else trade.direction,
-        "optionType": trade.option_type.value if hasattr(trade.option_type, "value") else trade.option_type,
-        "signalType": trade.signal_type.value if hasattr(trade, "signal_type") and hasattr(trade.signal_type, "value") else getattr(trade, "signal_type", "base"),
-        "entryPrice": round(trade.entry_price, 2),
-        "currentPrice": round(trade.current_price, 2),
-        "lots": trade.lots,
-        "floatingPnl": round(trade.floating_pnl, 2),
-        "realizedPnl": round(trade.realized_pnl, 2),
-        "entryTime": trade.entry_time.isoformat() if hasattr(trade.entry_time, "isoformat") else trade.entry_time,
-        "exitTime": trade.exit_time.isoformat() if hasattr(trade.exit_time, "isoformat") else trade.exit_time,
-        "exitReason": trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
-        "active": trade.is_active,
-        "slSafe": trade.sl_safe,
-        "trailingSLActive": trade.trailing_sl_active,
-        "trailingSLLevel": round(trade.trailing_sl_level, 2),
-    }
 @router.get("/validation-summary")
 async def get_validation_summary(index: str = "NIFTY") -> dict[str, Any]:
     """Get operational validation metrics for the dashboard."""
@@ -922,6 +836,7 @@ async def get_table_snapshot(index: str = "NIFTY"):
     from datetime import datetime
     from zoneinfo import ZoneInfo
     import asyncio
+    from app.services.trade_dto import build_strike_row_live, build_strike_row_last_session
     _now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
     runner = get_runner(IndexType[index])
@@ -975,39 +890,27 @@ async def get_table_snapshot(index: str = "NIFTY"):
                 lead_str = f"{_dom} {_sig} {_dir}".strip()
                 regime_val  = classify_price_regime(ltp_val, day_open_val, ce_gain, pe_gain).value
                 ttype_str   = classify_trade_type(ind_regime, ind.get("chop"), ltp_val, day_open_val, ce_gain, pe_gain, chop_threshold=runner.config.logic.chop_threshold if runner else 61.8)
-                rows.append({
-                    "label":        label,
-                    "strike":       r["strike_price"],
-                    "ltp":          _r(ltp_val),
-                    "ce":           _r(ce_close),
-                    "pe":           _r(pe_close),
-                    "open":             _r(day_open_val) if day_open_val else None,
-                    "openReliable":     open_reliable,
-                    "dayOpenSource":    d.get("dayOpenSource"),
-                    "dayOpenTimestamp": d.get("dayOpenTimestamp"),
-                    "dayOpenConfirmed": d.get("dayOpenConfirmed", False),
-                    "dayOpenMismatch":  d.get("dayOpenMismatch", False),
-                    "change":           round(ltp_val - day_open_val, 2) if (ltp_val and day_open_val) else None,
-                    "lead":    lead_str,
-                    "regime":  regime_val,
-                    "indReg":  ind_reg_str,
-                    "tMode":   tmode_str,
-                    "tType":   ttype_str,
-                    "isATM":   label == "S3",
-                    "indicators": {
-                        "rsi":           ind.get("rsi"),
-                        "roc":           ind.get("roc"),
-                        "plusDI":        ind.get("plusDI"),
-                        "minusDI":       ind.get("minusDI"),
-                        "adx":           ind.get("adx"),
-                        "chop":          ind.get("chop"),
-                        "ema":           ind.get("ema"),
-                        "vwap":          ind.get("vwap"),
-                        "vwma":          ind.get("vwma"),
-                        "supertrend":    ind.get("supertrend"),
-                        "supertrendDir": ind.get("supertrendDir"),
-                    },
-                })
+                rows.append(build_strike_row_last_session(
+                    label=label,
+                    strike=r["strike_price"],
+                    ltp_val=ltp_val,
+                    ce_close=ce_close,
+                    pe_close=pe_close,
+                    day_open_val=day_open_val,
+                    open_reliable=open_reliable,
+                    day_open_source=d.get("dayOpenSource"),
+                    day_open_timestamp=d.get("dayOpenTimestamp"),
+                    day_open_confirmed=d.get("dayOpenConfirmed", False),
+                    day_open_mismatch=d.get("dayOpenMismatch", False),
+                    change=round(ltp_val - day_open_val, 2) if (ltp_val and day_open_val) else None,
+                    lead=lead_str,
+                    regime=regime_val,
+                    ind_reg=ind_reg_str,
+                    t_mode=tmode_str,
+                    t_type=ttype_str,
+                    is_atm=label == "S3",
+                    ind=ind,
+                ))
             return {
                 "status":            "last_session",
                 "last_session_date": last_date,
@@ -1054,43 +957,29 @@ async def get_table_snapshot(index: str = "NIFTY"):
         lead_str = f"{_dom} {_sig} {_dir}".strip()
         is_atm = (label.value == "S3")
 
-        rows.append({
-            "label":        label.value,
-            "strike":       sp,
-            "ltp":          _r(ltp),
-            "ce":           _r(ce_ltp),
-            "pe":           _r(pe_ltp),
-            "open":              _r(strike.day_open) if _has_open else None,
-            "openReliable":      open_reliable,
-            "dayOpenSource":     strike.day_open_source,
-            "dayOpenTimestamp":  strike.day_open_timestamp,
-            "dayOpenConfirmed":  strike.day_open_confirmed,
-            "dayOpenMismatch":   strike.day_open_mismatch,
-            "change":            change,
-            "lead":     lead_str,
-            "regime":   regime_state.value,
-            "indReg":   ind_reg_str,
-            "tMode":    tmode_str,
-            "tType":    ttype_str,
-            "isATM":    is_atm,
-            # Phase 1 tick-freshness gate: True when this strike's CE/PE ticks are stale
-            # (older than the trade-block threshold) → LTP/P&L below are NOT trusted and
-            # the UI should render a pending/STALE state instead of the numeric value.
-            "tickStale":         bool(getattr(strike, "tick_stale", False)),
-            "indicators": {
-                "rsi":           _r(ind.rsi),
-                "roc":           _r(ind.roc),
-                "plusDI":        _r(ind.plus_di),
-                "minusDI":       _r(ind.minus_di),
-                "adx":           _r(ind.adx),
-                "chop":          _r(ind.chop),
-                "ema":           _r(ind.ema),
-                "vwap":          _r(ind.vwap),
-                "vwma":          _r(ind.vwma),
-                "supertrend":    _r(ind.supertrend),
-                "supertrendDir": ind.supertrend_direction,
-            },
-        })
+        rows.append(build_strike_row_live(
+            label=label.value,
+            strike=sp,
+            ltp=ltp,
+            ce_ltp=ce_ltp,
+            pe_ltp=pe_ltp,
+            has_open=_has_open,
+            day_open_raw=strike.day_open,
+            open_reliable=open_reliable,
+            day_open_source=strike.day_open_source,
+            day_open_timestamp=strike.day_open_timestamp,
+            day_open_confirmed=strike.day_open_confirmed,
+            day_open_mismatch=strike.day_open_mismatch,
+            change=change,
+            lead=lead_str,
+            regime=regime_state.value,
+            ind_reg=ind_reg_str,
+            t_mode=tmode_str,
+            t_type=ttype_str,
+            is_atm=is_atm,
+            tick_stale=bool(getattr(strike, "tick_stale", False)),
+            ind=ind,
+        ))
 
     last_bar_ts = runner.state.current_time
     last_recv = runner.state.last_data_received_at
@@ -1787,3 +1676,99 @@ def _r(v: float | None, digits: int = 4) -> float | None:
         return round(float(v), digits)
     except (TypeError, ValueError):
         return None
+
+
+# ── LIVE-11A — Zerodha Strategy Order Dry-Run Certification ──────────────────
+class _CertRequest(BaseModel):
+    label: str | None = None        # None = use config scope; set = single-label override
+    strategyAction: str = "ENTRY"   # ENTRY | EXIT  (used only when allScenarios=False)
+    strategySide: str = "SHORT"     # SHORT | LONG  (used only when allScenarios=False)
+    allScenarios: bool = False      # True → cert ALL scope-enabled (label, action, side)
+                                    #         combinations from trade settings config
+
+
+@router.get("/zerodha-cert-scope")
+async def zerodha_cert_scope() -> dict[str, Any]:
+    """LIVE-11A — Return which strike labels will be certified for SHORT and LONG,
+    derived directly from the live runner's trade-settings scope config.
+
+    Read-only. No cert runs. Useful to confirm what the trade settings page has
+    enabled before running the full cert.
+    """
+    runner = get_runner("NIFTY")
+    if runner is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "RUNNER_NOT_FOUND", "sendOrder": False},
+        )
+    from app.adapters.zerodha_strategy_cert import _resolve_scope_labels
+    scope = _resolve_scope_labels(runner)
+    return {
+        "configScope": scope,
+        "description": (
+            "SHORT labels come from config.short.scope; "
+            "LONG labels come from config.long.scope — same values as trade settings page."
+        ),
+    }
+
+
+@router.post("/zerodha-cert-dry-run")
+async def zerodha_strategy_cert_dry_run(req: _CertRequest) -> dict[str, Any]:
+    """LIVE-11A — Strategy order dry-run certification (read-only, NO-SEND).
+
+    Drives the EXACT production execution path:
+        ExecutionService._build_live_legs()
+          → _canonical() → resolve_zerodha_instrument() → BrokerInstrumentRef
+          → Kite-identical order payload builder
+          → STOP (no broker order transmitted)
+
+    allScenarios=false (default):
+        Certifies the single (label, strategyAction, strategySide) you specify.
+
+    allScenarios=true:
+        Reads runner.config.short.scope and runner.config.long.scope — exactly
+        the same fields as the trade settings page — and certs every enabled
+        (label, action, side) combination automatically. label is ignored.
+
+    sendOrder is always False. LIVE stays blocked. PAPER is untouched.
+    """
+    runner = get_runner("NIFTY")
+    if runner is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "RUNNER_NOT_FOUND",
+                "message": "No NIFTY runner is loaded — start the engine first.",
+                "sendOrder": False,
+            },
+        )
+
+    from app.adapters.zerodha_strategy_cert import (
+        run_strategy_cert_dry_run,
+        run_all_scenario_cert,
+    )
+
+    if req.allScenarios:
+        # Config-driven: reads scope from runner config, not from request body.
+        # label=None means "use all scope-enabled labels"; label=X restricts to X.
+        report = await run_all_scenario_cert(runner=runner, label=req.label)
+    else:
+        # Single-scenario cert: label defaults to S3 if not provided.
+        label = req.label or "S3"
+        report = await run_strategy_cert_dry_run(
+            label=label,
+            strategy_action=req.strategyAction,
+            strategy_side=req.strategySide,
+            runner=runner,
+        )
+
+    # Hard guard: if cert harness ever returns sendOrder=True, abort with 500.
+    if report.get("sendOrder") is True:
+        logger.critical("LIVE_11A_CERT_INVARIANT_VIOLATION sendOrder=True — cert harness bug")
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "CERT_INVARIANT_VIOLATION", "sendOrder": True},
+        )
+
+    return report
+

@@ -108,6 +108,30 @@ async def _run_report(persist: bool, mark_clean: bool) -> int:
     return 0 if report.overallStatus == "OK" else 1
 
 
+async def _run_positions(persist: bool) -> int:
+    """LIVE-7C — orderbook + tradebook + NET POSITION reconciliation via the runtime
+    reconciler (read-only). With --persist, records the verdict the submit gate
+    consumes. Fail-closed: missing creds / fetch failure persist
+    MANUAL_INTERVENTION_REQUIRED."""
+    from app.services.live_lifecycle_runtime import run_position_reconciliation
+    from db.database import init_db
+    await init_db()
+
+    out = await run_position_reconciliation(persist=persist)
+    print(json.dumps(out, indent=2, default=str))
+    if not out.get("ok"):
+        print(f"\n  RECON FAILED (fail-closed): {out.get('error')}")
+        return 1
+    print(f"\n  overallStatus : {out.get('overallStatus')}")
+    for r in out.get("blockingReasons", []):
+        print(f"  BLOCKING      : {r}")
+    if persist and out.get("state"):
+        print(f"  persisted     : {out['state'].get('status')}")
+    elif not persist:
+        print("\n  (read-only run — nothing persisted; use --persist to record)")
+    return 0 if out.get("overallStatus") == "OK" else 1
+
+
 async def _run_sync(live_order_id: str, poll: bool, attempts: int) -> int:
     from app.services.live_order_sync import (
         poll_order_status, sync_order_status_from_broker,
@@ -174,6 +198,8 @@ def main() -> int:
                    help="bounded polling sync until terminal state")
     p.add_argument("--attempts", type=int, default=5,
                    help="poll attempts (default 5)")
+    p.add_argument("--positions", action="store_true",
+                   help="LIVE-7C: orderbook+tradebook+NET POSITION reconciliation")
     p.add_argument("--restart-recovery", action="store_true",
                    help="list in-flight orders (+ --apply to resolve)")
     p.add_argument("--apply", action="store_true",
@@ -184,6 +210,8 @@ def main() -> int:
         return asyncio.run(_run_sync(args.sync_order, poll=False, attempts=1))
     if args.poll:
         return asyncio.run(_run_sync(args.poll, poll=True, attempts=args.attempts))
+    if args.positions:
+        return asyncio.run(_run_positions(persist=args.persist))
     if args.restart_recovery:
         return asyncio.run(_run_recovery(apply=args.apply))
     return asyncio.run(_run_report(persist=args.persist, mark_clean=args.mark_clean))

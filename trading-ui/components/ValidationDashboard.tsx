@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { 
-  Activity, 
+import React, { useState } from 'react';
+import { usePolling } from '@/hooks/usePolling';
+import {
+  Activity,
   ShieldCheck, 
   AlertTriangle, 
   Zap, 
@@ -99,11 +100,7 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
     }
   };
 
-  useEffect(() => {
-    fetchMetrics();
-    const interval = setInterval(fetchMetrics, 30000); // Polling every 30s
-    return () => clearInterval(interval);
-  }, [indexName]);
+  usePolling(fetchMetrics, 30000, { deps: [indexName] }); // Polling every 30s
 
   if (loading && !data) {
     return (

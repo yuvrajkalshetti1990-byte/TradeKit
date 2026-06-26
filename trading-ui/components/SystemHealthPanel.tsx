@@ -11,7 +11,8 @@
  * separate truth-of-feed signal and is rendered as its own card/row.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 
 interface AnchorRow {
   label: string;
@@ -199,41 +200,35 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
     // Never switch UI mode optimistically — the badge re-reads backend on its poll.
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    const tick = async () => {
+  usePolling(async (isCancelled) => {
       try {
         const res = await fetch(`/api/v1/market-data/health?index=${indexName}`);
         const json = await res.json();
-        if (!cancelled) {
+        if (!isCancelled()) {
           if (res.ok && json?.data) { setHealth(json.data); setHealthError(null); }
           else { setHealthError(json?.detail || `HTTP ${res.status}`); }
         }
       } catch (e) {
-        if (!cancelled) setHealthError(e instanceof Error ? e.message : 'fetch failed');
+        if (!isCancelled()) setHealthError(e instanceof Error ? e.message : 'fetch failed');
       }
       try {
         const res = await fetch(`/api/v1/broker/readiness?index=${indexName}`);
         const json = await res.json();
-        if (!cancelled) {
+        if (!isCancelled()) {
           if (res.ok && json?.data) { setReadiness(json.data); setReadinessError(null); }
           else { setReadinessError(json?.detail || `HTTP ${res.status}`); }
         }
       } catch (e) {
-        if (!cancelled) setReadinessError(e instanceof Error ? e.message : 'fetch failed');
+        if (!isCancelled()) setReadinessError(e instanceof Error ? e.message : 'fetch failed');
       }
       // LIVE readiness (read-only; default NO-GO). Never mutates anything.
       try {
         const res = await fetch('/api/v1/live/readiness');
         const json = await res.json();
-        if (!cancelled && res.ok && json?.data) setLiveReadiness(json.data);
+        if (!isCancelled() && res.ok && json?.data) setLiveReadiness(json.data);
       } catch { /* read-only; ignore */ }
-      if (!cancelled) setLastFetch(new Date());
-    };
-    tick();
-    const id = setInterval(tick, pollMs);
-    return () => { cancelled = true; clearInterval(id); };
-  }, [indexName, pollMs]);
+      if (!isCancelled()) setLastFetch(new Date());
+  }, pollMs, { deps: [indexName, pollMs] });
 
   // ── Derived statuses for the 8 top-level cards ───────────────────────────
   const sessionOpen = !!health?.marketCalendar?.isSessionOpen;

@@ -36,6 +36,9 @@ async def evaluate_live_readiness(
     max_lots_per_order_configured: bool | None = None,
     max_open_live_orders_configured: bool | None = None,
     daily_loss_limit_configured: bool | None = None,
+    # LIVE-8C P1 — instrument master operational readiness (None = auto-source from
+    # the real resolver_readiness() file check; fail-closed).
+    instrument_master_ready: bool | None = None,
 ) -> dict[str, Any]:
     """Return the structured readiness verdict. Default (no args) = NO-GO."""
     blockers: list[str] = []
@@ -98,6 +101,20 @@ async def evaluate_live_readiness(
     if not exit_ok:
         blockers.append("MISSING_exitPathImplemented")
 
+    # ── Risk ENFORCEMENT wired (LIVE-9A) — proof distinct from "configured".
+    # "configured" = riskLimitsConfigured (values present). "enforced" = the runtime
+    # gate is actually wired into the submit boundary (source-verified), so configured
+    # limits are applied before a broker send.
+    try:
+        from app.services import live_risk_enforcement as _lre  # noqa: F401
+        _exec_src = (_BACKEND / "app/services/live_execution_service.py").read_text()
+        risk_enforced = "evaluate_runtime_risk" in _exec_src
+    except Exception:
+        risk_enforced = False
+    evidence["riskEnforced"] = bool(risk_enforced)
+    if not risk_enforced:
+        blockers.append("MISSING_riskEnforced")
+
     # ── StrategyRunner must NOT import a broker mutation path directly ────────
     sr_clean = _strategy_runner_has_no_direct_broker_send()
     evidence["strategyRunnerNoDirectBrokerSend"] = sr_clean
@@ -128,23 +145,39 @@ async def evaluate_live_readiness(
             evidence["riskConfigValues"] = rc.get("values")
         except Exception as exc:
             evidence["riskConfigError"] = type(exc).__name__
-    if any(v is None for v in (token_valid, broker_session_ready, static_ipv4_ok,
-                               broker_validation_recent)):
+    # LIVE-8C P2 — session truth from the LIVE registry (output of the real
+    # validate_zerodha_profile broker call), NOT a cached proof artifact. Offline
+    # file read; fail-closed (any error leaves the fields None = blocker).
+    if any(v is None for v in (token_valid, broker_session_ready, broker_validation_recent)):
         try:
-            from app.services.m2_proof import load_fresh_proof, proof_status
-            evidence["m2ProofStatus"] = proof_status()
-            fp = load_fresh_proof()
-            if fp:
-                if token_valid is None:
-                    token_valid = bool(fp.get("tokenValid"))
-                if broker_session_ready is None:
-                    broker_session_ready = bool(fp.get("brokerSessionReady"))
-                if static_ipv4_ok is None:
-                    static_ipv4_ok = bool(fp.get("staticIpv4Ok"))
-                if broker_validation_recent is None:
-                    broker_validation_recent = bool(fp.get("brokerValidationRecent"))
+            from app.services.broker_registry import get_strategy_execution_session_status
+            ss = get_strategy_execution_session_status()
+            evidence["sessionStatus"] = ss
+            if token_valid is None:
+                token_valid = (ss.get("tokenStatus") == "VALID")
+            if broker_session_ready is None:
+                broker_session_ready = bool(ss.get("connected"))
+            if broker_validation_recent is None:
+                broker_validation_recent = bool(ss.get("validationFresh"))
         except Exception as exc:
-            evidence["m2ProofError"] = type(exc).__name__
+            evidence["sessionStatusError"] = type(exc).__name__
+    # static_ipv4_ok is injected by the readiness route from a REAL egress check
+    # (m2_preflight.egress_ip_proof). Not auto-sourced here so no network call runs
+    # in this pure gate; if the route did not inject it, it stays None = blocker.
+    # LIVE-8C P1 — instrument master operational readiness from the real resolver.
+    if instrument_master_ready is None:
+        try:
+            from app.adapters.zerodha_resolver import resolver_readiness
+            rr = resolver_readiness()
+            evidence["instrumentMaster"] = {
+                "status": rr.get("status"), "masterPresent": rr.get("masterPresent"),
+                "rowCount": rr.get("rowCount"), "ageHours": rr.get("ageHours"),
+                "stale": rr.get("stale"), "reason": rr.get("reason"),
+            }
+            instrument_master_ready = (rr.get("status") == "READY"
+                                       and not rr.get("stale"))
+        except Exception as exc:
+            evidence["instrumentMasterError"] = type(exc).__name__
     if recon_loop_healthy_or_off is None or poller_healthy is None:
         try:
             from app.services.live_lifecycle_runtime import is_runtime_reconciliation_enabled
@@ -170,6 +203,8 @@ async def evaluate_live_readiness(
         "maxLotsPerOrderConfigured": max_lots_per_order_configured,
         "maxOpenLiveOrdersConfigured": max_open_live_orders_configured,
         "dailyLossLimitConfigured": daily_loss_limit_configured,
+        # LIVE-8C P1 — instrument master operational readiness (fail-closed).
+        "instrumentMasterReady": instrument_master_ready,
     }
     for k, v in external.items():
         evidence[k] = v

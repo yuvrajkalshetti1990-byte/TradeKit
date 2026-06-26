@@ -94,6 +94,21 @@ class _FakePaperAdapter:
         return SimpleNamespace(accepted=self._accepted, error_code=self._error_code, message=None)
 
 
+class _FakeExecutionService:
+    """Stub ExecutionService — close_strategy_trade_by_id now routes the exit
+    through execution_service.execute_exit() (which in production drives the paper
+    adapter). Records the exit call into the adapter's call list so the existing
+    `adapter.calls` assertions still verify the exit mechanism fired."""
+
+    def __init__(self, adapter: "_FakePaperAdapter"):
+        self._adapter = adapter
+
+    async def execute_exit(self, **kwargs):
+        self._adapter.calls.append(kwargs)
+        return SimpleNamespace(accepted=self._adapter._accepted,
+                               error_code=self._adapter._error_code, message=None)
+
+
 def _runner_for_close(
     trade: SimpleNamespace,
     strike: SimpleNamespace,
@@ -108,6 +123,7 @@ def _runner_for_close(
         state=SimpleNamespace(active_trades=[trade]),
         strikes={trade.strike_label: strike},
         paper_execution_adapter=adapter,
+        execution_service=_FakeExecutionService(adapter),
         _index_config=SimpleNamespace(lot_size=25),
     )
     return runner, adapter

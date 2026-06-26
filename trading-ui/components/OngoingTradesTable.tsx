@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 
 interface MtmSavedConfig {
   enabled: boolean;
@@ -99,23 +100,18 @@ const OngoingTradesTable = ({
     setMounted(true);
   }, []);
 
-  useEffect(() => {
-    const fetchManualTrades = async () => {
-      try {
-        const res = await fetch(`/api/v1/manual-trades?index=${index}`);
-        const data = await res.json();
-        if (data.status === 'success') {
-          setTrades(data.data.trades ?? []);
-          setClosedTrades(data.data.closed_trades ?? []);
-        }
-      } catch {
-        // preserve last known state on transient errors
+  usePolling(async () => {
+    try {
+      const res = await fetch(`/api/v1/manual-trades?index=${index}`);
+      const data = await res.json();
+      if (data.status === 'success') {
+        setTrades(data.data.trades ?? []);
+        setClosedTrades(data.data.closed_trades ?? []);
       }
-    };
-    fetchManualTrades();
-    const interval = setInterval(fetchManualTrades, 2000);
-    return () => clearInterval(interval);
-  }, [index]);
+    } catch {
+      // preserve last known state on transient errors
+    }
+  }, 2000, { deps: [index] });
 
   // Hydrate all manual MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {

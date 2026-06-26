@@ -23,6 +23,8 @@ async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "rt.db")
     await dbase.init_db()
+    from app.adapters.live_reconciliation import mark_reconciliation_clean
+    await mark_reconciliation_clean()
     return dbase
 
 

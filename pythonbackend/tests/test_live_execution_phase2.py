@@ -26,6 +26,14 @@ async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "ex.db")
     await dbase.init_db()
+    # LIVE-7C: seed a fresh CLEAN reconciliation verdict so the hardened submit
+    # gate allows; these tests exercise the OTHER gates (duplicate/shape/send).
+    from app.adapters.live_reconciliation import mark_reconciliation_clean
+    await mark_reconciliation_clean()
+    # LIVE-9A: safe risk limits so the runtime risk gate passes for ENTRY submits.
+    for _v, _x in (("LIVE_DAILY_MTM_LIMIT", "100000"), ("LIVE_DAILY_LOSS_LIMIT", "100000"),
+                   ("LIVE_MAX_LOTS_PER_ORDER", "10"), ("LIVE_MAX_OPEN_LIVE_ORDERS", "10")):
+        monkeypatch.setenv(_v, _x)
     return dbase
 
 
@@ -311,9 +319,16 @@ async def test_readiness_stale_market_data_blocks(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_readiness_missing_broker_validation_blocks(db_ready):
+async def test_readiness_missing_broker_validation_blocks(db_ready, monkeypatch):
+    # LIVE-8C P2: broker_validation_recent now auto-sources from the registry session
+    # (validate output). No valid+fresh session → it blocks (fail-closed).
+    from app.services import broker_registry as _br
+    monkeypatch.setattr(_br, "get_strategy_execution_session_status",
+                        lambda: {"present": False, "connected": False, "tokenStatus": "MISSING",
+                                 "lastValidatedAt": None, "validationStaleHours": None,
+                                 "validationFresh": False, "clientId": None})
     r = await rd.evaluate_live_readiness(broker_validation_recent=None)
-    assert any("UNKNOWN_brokerValidationRecent" in b for b in r["blockers"])
+    assert any("brokerValidationRecent" in b for b in r["blockers"])
 
 
 @pytest.mark.asyncio
@@ -328,7 +343,8 @@ async def test_readiness_all_clean_ready_in_mock_only(db_ready, monkeypatch):
         poller_healthy=True, ui_live_approved=True,
         # granular risk-limit readiness (added in the final pass) must all be green
         daily_mtm_limit_configured=True, max_lots_per_order_configured=True,
-        max_open_live_orders_configured=True, daily_loss_limit_configured=True)
+        max_open_live_orders_configured=True, daily_loss_limit_configured=True,
+        instrument_master_ready=True)
     assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
     # but the real capability constant is unchanged outside the patch
     import importlib

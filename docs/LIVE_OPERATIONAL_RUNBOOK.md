@@ -1,0 +1,206 @@
+# LIVE Operational Runbook (Zerodha)
+
+> Scope: operating the gated LIVE execution path. **LIVE is currently BLOCKED** by
+> three independent backstops — capability flag `False`, kill switch engaged,
+> readiness NO-GO. Nothing in this runbook enables LIVE; it documents the human
+> procedures required *before* and *around* a supervised first order.
+>
+> Status: LIVE-7C complete (position reconciliation + fail-closed gate + M2
+> lifecycle proof). Prerequisites in §0 are still open and are operational, not code.
+> Last updated: 2026-06-24.
+
+---
+
+## 0. Pre-LIVE prerequisites (must all be GREEN before §1)
+
+| # | Prerequisite | Check | Owner |
+|---|---|---|---|
+| P1 | Zerodha instruments master present | `data/zerodha/instruments.csv` exists; `resolver_readiness()` = READY | Ops |
+| P2 | Broker registry auth/session | `/auth/status` `connected=true`, `broker=ZERODHA`; registry strategyExecution account has stored token | Ops |
+| P3 | Static egress IP whitelisted | `python3 scripts/m2_preflight.py --write-proof` → `staticIpv4Ok=true` (expects `72.60.202.180`) | Ops |
+| P4 | Risk limits configured | dailyMtm / dailyLoss / maxLots / maxOpenOrders all non-null in readiness | Ops |
+| P5 | M2 read-only broker proof FRESH | `python3 -c "from app.services.m2_proof import proof_status; print(proof_status())"` → `state=FRESH` | Ops |
+| P6 | M2 lifecycle proof PASS | `python3 scripts/m2_lifecycle_proof.py` → `result=PASS` (artifact `data/m2_lifecycle_proof.json`) | Eng |
+| P7 | Position reconciliation CLEAN this session | `python3 scripts/live_reconcile.py --positions` (see §6) → overallStatus OK, then `--persist` | Ops+Eng |
+
+> Capability flip (`LIVE_SEND_CAPABILITY_IMPLEMENTED`) and kill-switch disengage are
+> **out of scope of this runbook** and require a separate, explicitly-approved change.
+
+### 0a. Instrument master bootstrap (satisfies P1)
+
+P1 (`data/zerodha/instruments.csv` present, `resolver_readiness()` = READY) cannot be
+satisfied in isolation: refreshing the master needs a valid Zerodha session, and the
+session is configured through the same Broker Routing UI as P2. Order matters — run
+this sequence (it resolves the circular dependency P2 → master → P1):
+
+1. **Configure the Zerodha account** in Trading Settings → Broker Routing (api_key +
+   secret on the `strategyExecution` account).
+2. **Login via Kite OAuth** from that account card → the access token is stored in the
+   broker registry (`data/broker_registry.json`).
+3. **Refresh the master** using the stored token:
+   ```bash
+   cd pythonbackend && python3 scripts/refresh_zerodha_instruments.py --refresh
+   ```
+   (downloads → validates → atomic-writes `data/zerodha/instruments.csv`).
+4. **Verify READY** (read-only, no network mutation):
+   ```bash
+   cd pythonbackend && python3 scripts/refresh_zerodha_instruments.py --status
+   ```
+   Expect `resolver_readiness()` = READY (master fresh < 25h, NIFTY CE probe resolves,
+   expected lot sizes NIFTY=65 / BANKNIFTY=30). BLOCKED/UNKNOWN → P1 stays RED.
+
+> The master is stale after ~25h (`STALE_THRESHOLD_HOURS`). Tokens expire daily ~6am
+> IST, so steps 2–4 are a **daily** operational task before §1.
+
+---
+
+## 1. First LIVE order checklist (supervised)
+
+1. Confirm all §0 prerequisites GREEN. If any is RED → **STOP**.
+2. Confirm market is open and within the strategy's configured entry window.
+3. Run a session-start reconciliation (§6) and `--persist`. Verify the persisted
+   state is `CLEAN` and dated **today (IST)** — the hardened gate (LIVE-7C) blocks
+   any submit unless a fresh CLEAN verdict exists for the current IST session.
+4. Two humans present (operator + engineer). Keep the Zerodha web/mobile terminal
+   open on the execution account for independent confirmation.
+5. Capability/kill-switch enablement is a separate approved step — perform it only
+   per that approval, then immediately watch the first order.
+6. On the first signal: confirm in logs `LIVE_EXEC_ALL_GATES_PASSED` →
+   `ACKNOWLEDGED`, and that the broker terminal shows the **two legs** (CE + PE).
+7. Confirm `live_orders` rows show `ACKNOWLEDGED` then `FILLED` (via order-status
+   sync), and the broker tradebook shows matching fills.
+8. If anything is ambiguous → engage the kill switch (§5) and reconcile (§3/§4).
+
+---
+
+## 2. Restart recovery procedure
+
+The FastAPI lifespan runs a **DB-read-only** startup scan (`startup_recovery_scan`);
+it blocks new submits if any in-flight / UNKNOWN / reconciliation-required
+`live_orders` row exists. It does **not** auto-flatten.
+
+1. On restart, check logs for `LIVE_RECOVERY_SCAN_CLEAN` (nothing to do) or
+   `LIVE_RECOVERY_IN_FLIGHT` / `LIVE_RECOVERY_BLOCK_NEW_SUBMIT`.
+2. If in-flight orders are listed:
+   - `python3 scripts/live_reconcile.py --restart-recovery` (report only).
+   - Resolve each via broker-confirmed status sync:
+     `python3 scripts/live_reconcile.py --restart-recovery --apply`.
+3. Run a position reconciliation (§6) and `--persist`. The gate stays BLOCKED until
+   a fresh CLEAN verdict is recorded.
+4. Do **not** place new orders until both the order scan and position reconciliation
+   are CLEAN. Never auto-close a position to "clear" a block — investigate first.
+
+> Note: the PAPER-mode crash-recovery path (`_reconcile_paper_active_trades_on_recovery`)
+> is separate and unaffected. (See the known STOP-2 advisory: the legacy Fyers
+> reconciliation block at `strategy_runner.py:444` is gated on `trading_mode`; it does
+> not delete trades or banked state but can transiently reset `lSig` on an
+> out-of-hours crash restart. Tracked separately; not part of LIVE-7C.)
+
+---
+
+## 3. Unknown-order recovery
+
+An `UNKNOWN` live order = an ambiguous submit (we do not know if the broker accepted
+it). It **always** blocks new submits (group-agnostic) and is never auto-resolved.
+
+1. Identify: `python3 scripts/live_reconcile.py` lists UNKNOWN / recon-required rows.
+2. Query the broker for the order's true state:
+   `python3 scripts/live_reconcile.py --sync-order <live_order_id>`
+   (or `--poll <id> --attempts N` to poll to a terminal state).
+3. The sync transitions the DB row to the broker-confirmed status (FILLED / REJECTED
+   / CANCELLED) and records any fill — read-only GET, no mutation.
+4. If the broker shows a **fill**, treat the position as real: reconcile (§6),
+   and if you must exit, do so **manually via the broker terminal** (§5/§6) — the
+   system's LIVE square-off is intentionally rejected.
+5. Re-run reconciliation (§6) and `--persist`. Only proceed when CLEAN.
+
+---
+
+## 4. Reconciliation-required recovery
+
+`RECONCILIATION_REQUIRED` / `BLOCKING_MISMATCH` means DB truth and broker state
+disagree (qty/sign/fill/position mismatch). New LIVE submits are BLOCKED.
+
+1. Inspect the report: `python3 scripts/live_reconcile.py` (read-only). Note each
+   `mismatch.type` and `recommendedAction`.
+2. Mismatch types and meaning:
+   - `POSITION_SIGN_MISMATCH` (BLOCKING) — local and broker net positions have
+     opposite sign. **Most dangerous.** Manual review mandatory.
+   - `POSITION_LOCAL_ORPHAN` (BLOCKING) — local fills imply a position the broker
+     does not show. Confirm via broker; do **not** auto-close.
+   - `BROKER_POSITION_DB_MISSING` (BLOCKING) — broker holds a position with no DB
+     ownership. Adopt into DB or flatten manually.
+   - `POSITION_QTY_MISMATCH` (WARN) — same sign, magnitude differs. Operator ack.
+   - `POSITION_BROKER_ORPHAN` (WARN) — broker shows a position; local nets flat.
+   - `QTY_MISMATCH` / `FILL_MISMATCH` / `PRICE_MISMATCH` (BLOCKING) — order-level.
+3. Resolve the underlying discrepancy at the broker (manual square-off / position
+   adoption) until the broker and DB agree.
+4. Re-run the reconciliation; once `overallStatus=OK`, record it:
+   `python3 scripts/live_reconcile.py --positions --persist`.
+5. If you have manually confirmed the system is consistent but the report cannot be
+   made OK automatically, an operator may force-clear with **explicit sign-off**:
+   `python3 scripts/live_reconcile.py --mark-clean` (refused while the live report is
+   RECONCILIATION_REQUIRED — resolve first).
+
+---
+
+## 5. Kill-switch procedure
+
+The kill switch is the master block on all broker mutations (place/cancel/modify).
+It is engaged by default.
+
+- **Engage immediately** if: any order looks wrong, positions diverge, a naked leg is
+  suspected, the feed is degraded, or anyone is unsure. When in doubt, engage.
+- Mechanism: the kill switch is controlled via `app/adapters/live_kill_switch.py`
+  (env `KILL_SWITCH_*`). Engaging it makes every `submit_live_order` / `cancel` return
+  `KILL_SWITCH:<reason>` before any broker call — confirmed by the gate chain.
+- Engaging the kill switch does **not** flatten existing positions. After engaging:
+  1. Square off any open positions **manually via the Zerodha terminal** (§6).
+  2. Run reconciliation (§6) and confirm DB ↔ broker agree.
+  3. Do not disengage until the cause is understood and reconciliation is CLEAN.
+- Disengaging the kill switch is a deliberate, approved action — never casual.
+
+---
+
+## 6. Manual broker reconciliation procedure
+
+The authoritative cross-check between system state and the broker.
+
+**Read-only report (safe, anytime):**
+```bash
+cd pythonbackend
+python3 scripts/live_reconcile.py               # orderbook + tradebook report
+python3 scripts/live_reconcile.py --positions   # + net position book (LIVE-7C)
+```
+The runtime reconciler (`run_position_reconciliation` in `live_lifecycle_runtime.py`)
+fetches orderbook + tradebook + **net positions** (GET only), derives local net per
+symbol from `broker_fills` (BUY=+qty, SELL=−qty), compares, and classifies per §4.
+
+**Record the verdict (so the gate can act on it):**
+```bash
+python3 scripts/live_reconcile.py --positions --persist   # persist CLEAN / REQUIRED
+```
+- A persisted `CLEAN` dated **today (IST)** is the *only* thing that unblocks LIVE
+  submits (LIVE-7C session-based freshness). A prior-session CLEAN does **not** count.
+- Any fetch failure or missing creds persists `MANUAL_INTERVENTION_REQUIRED`
+  (fail-closed) — the gate stays BLOCKED.
+
+**Manual square-off:** the system intentionally does **not** auto-square-off LIVE
+positions. To flatten: place the closing order **yourself in the Zerodha terminal**,
+then re-run reconciliation (§6) so DB and broker agree and the verdict is re-recorded.
+
+---
+
+## Quick reference — what blocks a LIVE submit
+
+A submit reaches the broker only if ALL pass (any one blocks, fail-closed):
+
+1. Kill switch disengaged (default: engaged → block)
+2. Capability flag `LIVE_SEND_CAPABILITY_IMPLEMENTED=True` (default: False → block)
+3. Rate limiter has budget
+4. **Submit gate**: no in-flight/UNKNOWN/recon-required order **and** a fresh CLEAN
+   reconciliation verdict for the current IST session (LIVE-7C). No row / stale /
+   REQUIRED / MANUAL / MISMATCH → block. Read error → block.
+5. No duplicate (per correlation/instrument)
+6. Valid order shape + correlation id
+7. Send adapter itself enabled (hard-disabled today)

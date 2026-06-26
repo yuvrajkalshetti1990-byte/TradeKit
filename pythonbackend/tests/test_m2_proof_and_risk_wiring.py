@@ -26,6 +26,10 @@ async def db_ready(tmp_path, monkeypatch):
 def _isolate_proof(tmp_path, monkeypatch):
     # isolate the proof artifact + clear all risk env so every test starts clean
     monkeypatch.setattr(m2_proof, "_proof_path", lambda: tmp_path / "m2_proof.json")
+    # Isolate the persisted risk-config store to an absent temp file so env is the
+    # authority (store > env otherwise lets a developer-machine config shadow these
+    # env-driven assertions).
+    monkeypatch.setattr(rc, "_store_path", lambda: tmp_path / "live_risk_config.json")
     for v in ("LIVE_DAILY_MTM_LIMIT", "LIVE_DAILY_LOSS_LIMIT",
               "LIVE_MAX_LOTS_PER_ORDER", "LIVE_MAX_OPEN_LIVE_ORDERS"):
         monkeypatch.delenv(v, raising=False)
@@ -109,18 +113,31 @@ def test_failed_proof_blocked():
 
 
 @pytest.mark.asyncio
-async def test_readiness_autosources_fresh_proof(db_ready):
-    m2_proof.write_proof(dict(_GOOD_PROOF))
+async def test_readiness_sources_session_from_registry(db_ready, monkeypatch):
+    # LIVE-8C P2: session truth now comes from the LIVE registry (output of the real
+    # validate_zerodha_profile call), NOT the M2 proof artifact. A VALID + fresh
+    # registry session clears the session blockers.
+    from app.services import broker_registry as br
+    monkeypatch.setattr(br, "get_strategy_execution_session_status",
+                        lambda: {"present": True, "connected": True, "tokenStatus": "VALID",
+                                 "lastValidatedAt": "x", "validationStaleHours": 0.0,
+                                 "validationFresh": True, "clientId": "C"})
     r = await rd.evaluate_live_readiness()
-    for k in ("tokenValid", "brokerSessionReady", "staticIpv4Ok", "brokerValidationRecent"):
+    for k in ("tokenValid", "brokerSessionReady", "brokerValidationRecent"):
         assert not any(f"UNKNOWN_{k}" in b or f"NOT_READY_{k}" in b for b in r["blockers"]), k
-    assert r["liveReady"] is False  # still NO-GO
+    assert r["liveReady"] is False  # still NO-GO (capability/kill-switch/IP/master/etc.)
 
 
 @pytest.mark.asyncio
-async def test_readiness_no_proof_blocks(db_ready):
+async def test_readiness_no_session_blocks(db_ready, monkeypatch):
+    # No registry session → tokenStatus MISSING → token blocker (fail-closed).
+    from app.services import broker_registry as br
+    monkeypatch.setattr(br, "get_strategy_execution_session_status",
+                        lambda: {"present": False, "connected": False, "tokenStatus": "MISSING",
+                                 "lastValidatedAt": None, "validationStaleHours": None,
+                                 "validationFresh": False, "clientId": None})
     r = await rd.evaluate_live_readiness()
-    assert any("UNKNOWN_tokenValid" in b for b in r["blockers"])
+    assert any("tokenValid" in b for b in r["blockers"])
 
 
 # ── recon/poller health ──────────────────────────────────────────────────────

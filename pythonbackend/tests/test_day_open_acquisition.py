@@ -1,17 +1,22 @@
 """Actual 09:15 Day Open ACQUISITION behavior (not just the reliability flag).
 
-Approved scope 2026-06-17 ("corroborated design"): make the live 09:15 tick the
-trusted PRIMARY anchor (per-leg, bounded 60s window) and demote broker open_price
-to a fallback that is only `confirmed` when corroborated by the finalized 09:15
-candle. These tests drive the REAL acquisition methods on the runner — they prove
-the VALUE/source/confirmation behavior, not only serialization.
+Session 20 scope ("day_open determinism fix"): the live 09:15 first-session tick is
+non-deterministic across environments (each env receives a different first print),
+so it is DEMOTED to provisional/display-only and is never authoritative. The Fyers
+exchange-published open_price (BROKER_OPTION_OPEN_0915) is deterministic across all
+subscribers and becomes the trusted PRIMARY anchor at ~09:15:00. These tests drive
+the REAL acquisition methods on the runner — they prove VALUE/source/confirmation
+behavior, not only serialization.
 
 Companion: tests/test_day_open_reliability.py (serialization-only, still valid).
 
-Source priority proven here:
-  1. LIVE_TICK_0915_CONFIRMED   — first valid in-window session tick (per-leg)
-  2. FINALIZED_CANDLE_0915      — finalized exact 09:15 candle (fallback)
-  3. BROKER_OPTION_OPEN_0915    — confirmed ONLY if it matches the finalized candle
+Authority order proven here (highest first):
+  1. BROKER_OPTION_OPEN_0915      — deterministic exchange open_price; confirmed at
+                                    ~09:15:00 (no finalized candle yet), or when it
+                                    corroborates the finalized candle within tolerance
+  2. FINALIZED_CANDLE_0915        — validates/corrects broker open (>1.0 divergence)
+  3. REST_CANDLE_0915             — fallback that confirms a provisional tick value
+  4. LIVE_TICK_0915_PROVISIONAL   — shown immediately, confirmed=False, NEVER authoritative
 """
 from __future__ import annotations
 
@@ -111,16 +116,20 @@ def _seed_tick(r: StrategyRunner, *, ce_off: float, pe_off: float,
 # ── LIVE TICK acquisition (req 1, 2, 3) ──────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_live_tick_both_legs_in_window_confirmed(monkeypatch):
-    """CE @2s + PE @8s — decoupled, both inside the 60s window. The OLD coupled-5s
-    rule rejected this (PE>5s); the relaxed per-leg window must CONFIRM it."""
+async def test_live_tick_both_legs_in_window_provisional_only(monkeypatch):
+    """Session 20 (day_open determinism fix): a live first-session tick is PROVISIONAL /
+    display-only and is NEVER authoritative — even with both legs inside the 60s window.
+    Each environment receives a different first tick, so a confirmed tick anchor made
+    day_open non-deterministic across environments. The tick now only seeds a SHOWN
+    value (confirmed=False) until the deterministic BROKER_OPTION_OPEN_0915 (or
+    REST/finalized) confirms it."""
     r = _bare_runner(monkeypatch)
     _seed_tick(r, ce_off=2, pe_off=8)
     await r._tick_update(r._ltp_cache)
     s = r.strikes[StrikeLabel.S3]
-    assert s.day_open == round(223.4 + 109.95, 2)
-    assert s.day_open_source == "LIVE_TICK_0915_CONFIRMED"
-    assert s.day_open_confirmed is True
+    assert s.day_open == round(223.4 + 109.95, 2)            # value shown immediately
+    assert s.day_open_source == "LIVE_TICK_0915_PROVISIONAL"  # never authoritative
+    assert s.day_open_confirmed is False
     assert s.ce_day_open == 223.4 and s.pe_day_open == 109.95
 
 
@@ -198,17 +207,20 @@ def _set_finalized(r: StrategyRunner, open_val: float, ce_open: float, pe_open: 
 
 
 @pytest.mark.asyncio
-async def test_broker_open_uncorroborated_not_confirmed(monkeypatch):
-    """No finalized 09:15 candle yet → broker open sets the VALUE but confirmed=False
-    (openReliable will be false — honest)."""
+async def test_broker_open_no_finalized_candle_yet_confirmed(monkeypatch):
+    """Session 20 (day_open determinism fix): with NO finalized 09:15 candle yet — the
+    normal ~09:15:00 case — the deterministic exchange open_price is trusted IMMEDIATELY
+    (confirmed=True), validated only by the per-leg open/volume/tt guards. This is what
+    makes day_open available-at-09:15 AND identical across environments (every subscriber
+    receives the same exchange open). The finalized candle validates/corrects later."""
     r = _bare_runner(monkeypatch)
     _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
     now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
     await r._acquire_broker_option_open(now)
     s = r.strikes[StrikeLabel.S3]
-    assert s.day_open == round(223.4 + 109.95, 2)      # VALUE present (shown, not hidden)
-    assert s.day_open_source == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
-    assert s.day_open_confirmed is False
+    assert s.day_open == round(223.4 + 109.95, 2)      # VALUE present
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
+    assert s.day_open_confirmed is True
 
 
 @pytest.mark.asyncio
@@ -251,3 +263,59 @@ async def test_broker_skips_confirmed_live_tick(monkeypatch):
     await r._acquire_broker_option_open(now)
     assert s.day_open == 333.35
     assert s.day_open_source == "LIVE_TICK_0915_CONFIRMED"
+
+
+# ── Session-21: early 09:15 1-min candle-open acquisition (PRIMARY) ──────────
+@pytest.mark.asyncio
+async def test_candle_0915_open_seeds_confirmed(monkeypatch):
+    """The 1-min 09:15 candle OPEN (CE+PE) seeds day_open as REST_CANDLE_0915,
+    confirmed=True, within the early window — the correct + deterministic source."""
+    r = _bare_runner(monkeypatch)
+
+    async def _mock_hist(sym, resolution="1", range_from=None, range_to=None):
+        leg = 182.0 if "CE" in sym else 155.0     # CE=182, PE=155 → straddle 337.0
+        return [{"date": f"{range_from}T09:15:00+05:30", "open": leg,
+                 "high": leg, "low": leg, "close": leg, "volume": 1000}]
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history", _mock_hist)
+
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=5, microsecond=0)
+    await r._acquire_candle_0915_open(now)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.ce_day_open == 182.0 and s.pe_day_open == 155.0
+    assert s.day_open == 337.0
+    assert s.day_open_source == "REST_CANDLE_0915"
+    assert s.day_open_confirmed is True
+    assert s.day_open_mismatch is False
+
+
+@pytest.mark.asyncio
+async def test_candle_0915_open_pending_when_bar_not_served(monkeypatch):
+    """If Fyers has not served the 09:15 bar yet (no 09:15:00 row), day_open stays
+    unconfirmed — fail-closed, retry next sweep (never seeds a wrong value)."""
+    r = _bare_runner(monkeypatch)
+
+    async def _mock_empty(sym, resolution="1", range_from=None, range_to=None):
+        return []   # bar not served yet
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history", _mock_empty)
+
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=5, microsecond=0)
+    await r._acquire_candle_0915_open(now)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open_confirmed is False
+    assert s.day_open is None or s.day_open_source != "REST_CANDLE_0915"
+
+
+@pytest.mark.asyncio
+async def test_candle_0915_open_skips_before_0915_03(monkeypatch):
+    """No fetch before 09:15:03 (avoids the erratic first-seconds window)."""
+    r = _bare_runner(monkeypatch)
+    called = {"n": 0}
+
+    async def _mock_hist(sym, resolution="1", range_from=None, range_to=None):
+        called["n"] += 1
+        return []
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history", _mock_hist)
+
+    now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=1, microsecond=0)
+    await r._acquire_candle_0915_open(now)
+    assert called["n"] == 0

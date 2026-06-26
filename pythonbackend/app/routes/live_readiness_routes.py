@@ -52,10 +52,24 @@ async def live_readiness() -> dict[str, Any]:
     except Exception:
         pass  # fail-closed: None = unknown = blocker
 
+    # LIVE-8C P3 — real egress-IP verification (env-configurable expected/allowlist).
+    # Fail-closed: any error → static_ipv4_ok stays None (= blocker). Read-only.
+    static_ipv4_ok: bool | None = None
+    egress: dict[str, Any] | None = None
+    try:
+        from app.services.m2_preflight import egress_ip_proof
+        egress = egress_ip_proof()
+        static_ipv4_ok = bool(egress.get("match")) if egress.get("error") is None else None
+    except Exception:
+        pass  # fail-closed
+
     verdict = await evaluate_live_readiness(
         market_data_fresh=market_data_fresh,
         day_open_ok=day_open_ok,
+        static_ipv4_ok=static_ipv4_ok,
     )
+    if egress is not None:
+        verdict["evidence"]["egressIp"] = egress  # current IP, expected, allowlist, match
     mutation_allowed, ks_reason = is_broker_mutation_allowed()
 
     # Top-level convenience flags for the read-only UI panel (also in evidence).
@@ -66,3 +80,44 @@ async def live_readiness() -> dict[str, Any]:
     # Execution mode is owned per-runner (/strategy/status); LIVE is gate-blocked.
     verdict["executionMode"] = "PAPER"
     return {"status": "success", "data": verdict}
+
+
+@router.get("/risk-config")
+async def risk_config() -> dict[str, Any]:
+    """LIVE-10A P2 — the SINGLE risk authority. Returns the exact values from
+    live_risk_config (env) that BOTH the runtime risk gate (LIVE-9A
+    evaluate_runtime_risk) enforces AND readiness reports — no second source. The UI
+    must display these (not a hardcoded default). Read-only.
+
+    `configured` mirrors readiness `riskLimitsConfigured`; `enforced` is source-
+    verified (the gate is wired into the submit boundary)."""
+    from app.services.live_risk_config import get_risk_config
+    rc = get_risk_config()
+    enforced = False
+    try:
+        import app.services.live_risk_enforcement  # noqa: F401
+        from pathlib import Path
+        _src = (Path(__file__).resolve().parents[1]
+                / "services" / "live_execution_service.py").read_text()
+        enforced = "evaluate_runtime_risk" in _src
+    except Exception:
+        enforced = False
+    return {"status": "success", "data": {
+        "authority": "live_risk_config",
+        "configured": rc.get("riskLimitsConfigured"),
+        "enforced": enforced,
+        "fields": {k: rc.get(k) for k in (
+            "dailyMtmLimitConfigured", "dailyLossLimitConfigured",
+            "maxLotsPerOrderConfigured", "maxOpenLiveOrdersConfigured")},
+        "values": rc.get("values"),
+    }}
+
+
+@router.get("/session-status")
+async def session_status() -> dict[str, Any]:
+    """LIVE-8C P2 — read-only persisted session truth for the strategyExecution
+    ZERODHA account (output of the last real broker validation). No network call.
+    To REFRESH it, call the existing real-validation endpoint
+    POST /api/v1/broker/accounts/{account_id}/validate (broker_account_routes)."""
+    from app.services.broker_registry import get_strategy_execution_session_status
+    return {"status": "success", "data": get_strategy_execution_session_status()}

@@ -75,6 +75,18 @@ pythonbackend/data/broker_registry.json.tmp
 pythonbackend/data/zerodha-token.json
 # Secret-free template stays tracked:
 !pythonbackend/data/broker_registry.sample.json
+# Runtime-generated settings store (written by app at runtime; not source).
+pythonbackend/data/automation_settings.json
+# Runtime risk-config store (written by the Risk UI/API; machine-specific, not
+# source — committing it re-bakes dev-machine limits and shadows env in tests).
+pythonbackend/data/live_risk_config.json
+# Runtime proof artifact (written by scripts/m2_lifecycle_proof.py; not source).
+pythonbackend/data/m2_lifecycle_proof.json
+# Local IDE launcher helper (personal, machine-specific).
+/open-personal.command
+
+# ── ForgeOS agent state (tooling, not source) ─────────────────
+.forgeos/
 
 # ── Blast Context (agent states) ──────────────────────────────
 .blast_context/
