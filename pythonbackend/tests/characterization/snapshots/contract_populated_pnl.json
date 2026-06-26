@@ -1,0 +1,1 @@
+{"shape":{"data":{"activeTrades":"int","daily":{"date":"str","floatingPnl":"float","longTrades":"int","realizedPnl":"float","shortTrades":"int"},"floatingPnl":"float","realizedPnl":"float","totalPnl":"float","tradeCount":"int"},"status":"str"},"status_code":200}

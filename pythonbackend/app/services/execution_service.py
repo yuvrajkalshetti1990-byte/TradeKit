@@ -64,64 +64,193 @@ class ExecutionService:
         return OrderResult(accepted=accepted, error_code=None if accepted else code,
                            message=message, raw=raw or {})
 
-    def _build_live_order(self, **kwargs: Any) -> dict[str, Any]:
-        label = kwargs.get("label")
-        strike = self._runner.strikes.get(label) if hasattr(self._runner, "strikes") else None
-        direction = kwargs.get("direction")
-        # Options straddle legs are BOUGHT/SOLD per strategy; default to BUY entry.
-        side = "BUY"
-        qty = int(getattr(getattr(self._runner, "config", None), "lot_size", 0) or 0) or 65
-        symbol = getattr(strike, "ce_symbol", None) or getattr(strike, "broker_symbol", None) or str(label)
-        price = kwargs.get("effective_price")
-        return {"broker_symbol": symbol, "side": side, "qty": qty,
-                "product": "MIS", "order_type": "LIMIT", "limit_price": price,
-                "direction": getattr(direction, "value", direction)}
+    # ── LIVE order construction (LIVE-7A T2B) ────────────────────────────────
+    # A straddle action is TWO legs (CE + PE). The order is built ONLY from the
+    # resolver-backed Zerodha tradingsymbol — never a string-concatenated or
+    # label fallback. Expiry has a SINGLE authority: runner config. If the
+    # resolver fails (incl. MASTER_MISSING) we fail closed — no order is built.
+    #
+    # SINGLE SYMBOL AUTHORITY (LIVE-7A precheck): the canonical instrument and its
+    # resolution use the SAME path a manual Zerodha order uses —
+    # CanonicalInstrument(segment=Segment.OPTIDX.value) + the shared _INDEX_EXCHANGE
+    # map (resolver.py) → resolve_zerodha_instrument() → the one instruments master.
+    # No private exchange map, no literal segment, no duplicate resolver flow.
+
+    def _expiry_date(self):
+        """Single expiry authority: runner config expiry_yy/mm/dd. No other source."""
+        from datetime import date
+        cfg = self._runner.config
+        yy = int(cfg.expiry_yy)
+        year = yy + 2000 if yy < 100 else yy
+        return date(year, int(cfg.expiry_mm), int(cfg.expiry_dd))
+
+    def _canonical(self, option_type: str, strike_price: float):
+        """Build the broker-neutral CanonicalInstrument the resolver expects, using
+        the SAME segment value + index→exchange authority as every other path
+        (manual order, dry-run, FYERS resolver). No duplicate mapping logic."""
+        from app.adapters.instruments import CanonicalInstrument, Segment
+        from app.adapters.resolver import _INDEX_EXCHANGE
+        idx = str(self._runner.config.index.value).upper()
+        return CanonicalInstrument(
+            exchange=_INDEX_EXCHANGE.get(idx, "NSE"),
+            underlying=idx, segment=Segment.OPTIDX.value,
+            expiry=self._expiry_date(), strike=strike_price,
+            option_type=option_type.upper(),
+        )
+
+    def _resolve_tradingsymbol(self, option_type: str, strike_price: float) -> str:
+        """Resolver-only Zerodha tradingsymbol — the SAME resolve_zerodha_instrument
+        used by manual orders. Raises ZerodhaResolutionError (MASTER_MISSING /
+        NOT_FOUND / AMBIGUOUS) — caller fails closed. Never guesses."""
+        from app.adapters.zerodha_resolver import resolve_zerodha_instrument
+        ref = resolve_zerodha_instrument(self._canonical(option_type, strike_price))
+        ts = getattr(ref, "tradingsymbol", None)
+        if not ts:
+            from app.adapters.zerodha_resolver import ZerodhaResolutionError
+            raise ZerodhaResolutionError("RESOLVER_RETURNED_NO_TRADINGSYMBOL")
+        return ts
+
+    def _leg_qty(self, is_long: bool) -> int:
+        """qty = lots × lot_size, using EXISTING strategy config only (no duplicate calc)."""
+        cfg = self._runner.config
+        lots = int(cfg.long.lots if is_long else cfg.short.lots)
+        lot_size = int(cfg.index_config.lot_size)
+        return lots * lot_size
+
+    def _build_live_legs(self, *, label, is_long: bool, intent: str,
+                         time_tag: Any) -> list[dict[str, Any]]:
+        """Two-leg (CE, PE) order list. ENTRY side = BUY(long)/SELL(short); EXIT
+        side = opposite. Per-leg LIMIT price = that leg's live LTP (ce_close /
+        pe_close) — NEVER the synthetic straddle close. Raises on resolver failure."""
+        strike = self._runner.strikes.get(label)
+        strike_price = float(getattr(strike, "strike_price", 0) or 0)
+        if strike_price <= 0:
+            from app.adapters.zerodha_resolver import ZerodhaResolutionError
+            raise ZerodhaResolutionError("STRIKE_PRICE_UNAVAILABLE")
+        entry_side = "BUY" if is_long else "SELL"
+        side = entry_side if intent == "ENTRY" else ("SELL" if is_long else "BUY")
+        qty = self._leg_qty(is_long)
+        # LIVE-10B — the strategy lot count (execution lot source); carried on the leg
+        # so the runtime risk gate can enforce the maxLotsPerOrder safety ceiling.
+        lots = int(self._runner.config.long.lots if is_long
+                   else self._runner.config.short.lots)
+        # LIVE-7A T2D — ONE deterministic straddle_group_id shared by BOTH legs of
+        # this single strategy action, so the group-aware submit gate treats CE+PE
+        # as one action (not two concurrent orders). Per-leg correlation_id stays
+        # unique (group_id + leg) so the duplicate guard remains per-leg.
+        direction = "LONG" if is_long else "SHORT"
+        group_id = f"SR_{direction}_{intent}_{getattr(label,'value',label)}_{time_tag}"
+        legs = []
+        for leg, price in (("CE", getattr(strike, "ce_close", None)),
+                           ("PE", getattr(strike, "pe_close", None))):
+            legs.append({
+                "broker_symbol": self._resolve_tradingsymbol(leg, strike_price),
+                "side": side, "qty": qty, "product": "MIS", "order_type": "LIMIT",
+                "limit_price": price, "leg": leg, "intent": intent,
+                "lots": lots,
+                "straddle_group_id": group_id,
+                "correlation_id": f"{group_id}_{leg}",
+            })
+        return legs
+
+    async def _submit_leg(self, leg: dict[str, Any]) -> dict[str, Any]:
+        from app.services.live_execution_service import submit_live_order
+        res = await submit_live_order(order=leg, correlation_id=leg["correlation_id"],
+                                      send_adapter=self._live_send_adapter)
+        res = dict(res or {})
+        res["leg"] = leg["leg"]
+        res["_order"] = leg
+        return res
+
+    async def _partial_fail_closed(self, *, intent: str, succeeded: dict, failed: dict) -> Any:
+        """AUTO-FLATTEN + HALT + ALERT, using existing primitives only.
+
+        Synchronously a leg is at most ACKNOWLEDGED (fills come later via recon),
+        so we: (1) best-effort CANCEL the acknowledged leg, (2) mark
+        reconciliationRequired=True so the EXISTING reconciliation/square-off path
+        flattens any confirmed fill (no new recon architecture), (3) ALERT, and
+        (4) return fail-closed — the position is NEVER marked open/closed here."""
+        from app.services.live_execution_service import cancel_live_order
+        boid = (succeeded.get("result") or {}).get("brokerOrderId") if isinstance(
+            succeeded.get("result"), dict) else succeeded.get("brokerOrderId")
+        cancel_res = None
+        if boid:
+            try:
+                cancel_res = await cancel_live_order(broker_order_id=str(boid),
+                                                     send_adapter=self._live_send_adapter)
+            except Exception as exc:  # noqa: BLE001 — flatten attempt must not raise
+                cancel_res = {"sent": False, "reason": f"CANCEL_ERROR:{type(exc).__name__}"}
+        logger.critical(
+            "LIVE_PARTIAL_LEG_FAILURE | intent=%s | succeededLeg=%s | failedLeg=%s | "
+            "action=AUTO_FLATTEN+HALT+ALERT | cancel=%s | reconciliationRequired=True",
+            intent, succeeded.get("leg"), failed.get("leg"), cancel_res,
+        )
+        code = "LIVE_PARTIAL_ENTRY_FLATTENED" if intent == "ENTRY" else "LIVE_PARTIAL_EXIT_UNRESOLVED"
+        return self._result(False, code,
+                            f"Partial {intent} leg failure — flatten+halt; reconciliation required.",
+                            {"reconciliationRequired": True, "halted": True,
+                             "succeededLeg": succeeded.get("leg"), "failedLeg": failed.get("leg"),
+                             "cancel": cancel_res, "blockFurtherSubmits": True})
+
+    async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any) -> Any:
+        """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
+        resolver error) → submit both → success only if BOTH sent; else fail-closed
+        partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon)."""
+        ok, blockers = await self._readiness_ok()
+        if not ok:
+            logger.warning("SR_LIVE_%s_BLOCKED | readiness NO-GO | blockers=%s", intent, blockers)
+            return self._result(False, "LIVE_NOT_READY",
+                                "StrategyRunner LIVE not ready: " + ",".join(blockers),
+                                {"blockers": blockers})
+        # Build (fail closed on any resolver failure — incl. MASTER_MISSING).
+        from app.adapters.zerodha_resolver import ZerodhaResolutionError
+        try:
+            legs = self._build_live_legs(label=label, is_long=is_long, intent=intent, time_tag=time_tag)
+        except ZerodhaResolutionError as exc:
+            logger.error("LIVE_%s_SYMBOL_UNRESOLVED | reason=%s — fail closed, no order built",
+                         intent, exc)
+            return self._result(False, "LIVE_SYMBOL_UNRESOLVED",
+                                f"Resolver failed ({exc}); no LIVE order constructed.",
+                                {"reason": str(exc)})
+        # Submit both legs. CE first, then PE.
+        results = []
+        for leg in legs:
+            results.append(await self._submit_leg(leg))
+        # A leg is ACCEPTED only when it both reached the broker AND was acknowledged.
+        # `sent` means "transmitted to the adapter" — a REJECTED / UNKNOWN / blocked
+        # leg is NOT accepted. (A submit is never a fill; fills arrive via recon.)
+        def _accepted(r: dict) -> bool:
+            return bool(r.get("sent")) and r.get("status") == "ACKNOWLEDGED"
+        accepted = [r for r in results if _accepted(r)]
+        failed = [r for r in results if not _accepted(r)]
+        if not accepted:
+            # No leg opened a position (all blocked / rejected / unknown). Nothing to
+            # flatten — fail-closed with the per-leg reasons.
+            return self._result(False, "LIVE_SEND_BLOCKED",
+                                "; ".join(f"{r['leg']}:{r.get('reason') or r.get('status')}"
+                                          for r in results),
+                                {"legs": results})
+        if failed:
+            # One leg acknowledged, the other failed → naked-leg risk → fail-closed
+            # flatten+halt+alert on the accepted leg.
+            return await self._partial_fail_closed(intent=intent, succeeded=accepted[0],
+                                                   failed=failed[0])
+        # Both legs acknowledged (broker-confirmed lifecycle: ACK now, fills via recon).
+        return self._result(True, "", f"LIVE {intent} both legs acknowledged (broker-confirmed lifecycle)",
+                            {"legs": results})
 
     async def _live_entry(self, **kwargs: Any) -> Any:
-        ok, blockers = await self._readiness_ok()
-        if not ok:
-            logger.warning("SR_LIVE_ENTRY_BLOCKED | readiness NO-GO | blockers=%s", blockers)
-            return self._result(False, "LIVE_NOT_READY", "StrategyRunner LIVE not ready: "
-                                + ",".join(blockers), {"blockers": blockers})
-        from app.services.live_execution_service import submit_live_order
-        order = self._build_live_order(**kwargs)
-        correlation_id = f"SR-{kwargs.get('label')}-{kwargs.get('current_time')}"
-        res = await submit_live_order(order=order, correlation_id=correlation_id,
-                                      send_adapter=self._live_send_adapter)
-        # LIVE is broker-confirmed: a submit is NOT a fill. Accepted here means the
-        # order was sent; fill state comes later from broker_fills (live_fill_pnl).
-        if not res.get("sent"):
-            return self._result(False, "LIVE_SEND_BLOCKED", res.get("reason", ""), res)
-        return self._result(True, "", "LIVE order sent (broker-confirmed lifecycle)", res)
+        return await self._live_two_leg(
+            label=kwargs.get("label"),
+            is_long=bool(kwargs.get("is_long",
+                         getattr(self._runner.strikes.get(kwargs.get("label")), "is_long", False))),
+            intent="ENTRY", time_tag=kwargs.get("current_time"))
 
     async def _live_exit(self, **kwargs: Any) -> Any:
-        """Close a FILLED/open position with an OPPOSITE broker order (BUY entry
-        exits with SELL and vice-versa) — NOT a cancel. Routed through the same
-        guarded submit path (readiness/kill/capability/rate-limit/duplicate/shape/
-        correlation). The position is NOT marked exited until a broker fill is
-        confirmed (via reconciliation); no auto-square-off. A pending-unfilled
-        cancel is a separate path (live_execution_service.cancel_live_order)."""
-        ok, blockers = await self._readiness_ok()
-        if not ok:
-            logger.warning("SR_LIVE_EXIT_BLOCKED | readiness NO-GO | blockers=%s", blockers)
-            return self._result(False, "LIVE_NOT_READY", "StrategyRunner LIVE not ready: "
-                                + ",".join(blockers), {"blockers": blockers})
+        """Two-leg opposite-side close (NOT a cancel). Position is NOT marked exited
+        until broker fills confirm via reconciliation; partial leg failure is
+        fail-closed (flatten + halt + recon-required)."""
         label = kwargs.get("label")
-        strike = self._runner.strikes.get(label) if hasattr(self._runner, "strikes") else None
-        # Opposite of the recorded entry direction. Long entry (BUY) → exit SELL;
-        # short entry (SELL) → exit BUY.
-        entry_is_long = bool(getattr(strike, "is_long", False))
-        exit_side = "SELL" if entry_is_long else "BUY"
-        qty = int(getattr(getattr(self._runner, "config", None), "lot_size", 0) or 0) or 65
-        symbol = getattr(strike, "ce_symbol", None) or getattr(strike, "broker_symbol", None) or str(label)
-        order = {"broker_symbol": symbol, "side": exit_side, "qty": qty,
-                 "product": "MIS", "order_type": "LIMIT",
-                 "limit_price": kwargs.get("exit_price"), "intent": "EXIT"}
-        correlation_id = f"SR-EXIT-{label}-{kwargs.get('exit_time')}"
-        from app.services.live_execution_service import submit_live_order
-        res = await submit_live_order(order=order, correlation_id=correlation_id,
-                                      send_adapter=self._live_send_adapter)
-        if not res.get("sent"):
-            return self._result(False, "LIVE_SEND_BLOCKED", res.get("reason", ""), res)
-        # Exit ACK only — position stays open until the exit fill is broker-confirmed.
-        return self._result(True, "", "LIVE opposite-side exit order sent (broker-confirmed lifecycle)", res)
+        entry_is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
+        return await self._live_two_leg(label=label, is_long=entry_is_long,
+                                        intent="EXIT", time_tag=kwargs.get("exit_time"))

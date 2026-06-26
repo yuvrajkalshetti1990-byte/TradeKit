@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useRef } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 import { Shield } from 'lucide-react';
 
 // Public, masked broker account shape from GET /api/v1/broker/accounts.
@@ -177,16 +178,35 @@ function formatPnlCurrency(value: string | number | null | undefined): string {
   return `₹${formatted}`;
 }
 
+// Minimal shape of /api/v1/strategy/status consumed for capital/day-P&L stats.
+// Provided by the parent (page.tsx) which already polls /strategy/status, so this
+// component no longer polls that endpoint itself (SPEC-5 Change B).
+interface StrategyStatusLite {
+  engineRunning?: boolean;
+  account?: {
+    initialCapital?: number;
+    totalPnl?: number;
+    currentCapital?: number;
+    historicalPnl?: string[];
+  };
+  daily?: {
+    realizedPnl?: number;
+    floatingPnl?: number;
+  };
+}
+
 const AccountSummary = ({
   className = "",
   index = "NIFTY",
   mtmSummary = null,
   refreshMtmSummary = () => {},
+  strategyStatus = null,
 }: {
   className?: string;
   index?: string;
   mtmSummary?: MtmSummary | null;
   refreshMtmSummary?: () => void;
+  strategyStatus?: StrategyStatusLite | null;
 }) => {
   const [mounted, setMounted] = useState(false);
   const [strategyCfg, setStrategyCfg] = useState<ScopedMtmCfg>(defaultScopeCfg());
@@ -354,7 +374,7 @@ const AccountSummary = ({
   const fetchLiveTrades = async () => {
     try {
       // 1. Fetch trades
-      const tradesRes = await fetch(`/api/v1/strategy/trades?index=NIFTY`);
+      const tradesRes = await fetch(`/api/v1/strategy/trades?index=${index}`);
       const tradesData = await tradesRes.json();
       if (tradesData.status === 'success') {
         const mapped = (tradesData.data.trades || []).map((t: RawTrade) => {
@@ -426,33 +446,29 @@ const AccountSummary = ({
           });
         }
       }
-
-      // 2. Fetch overall status for capital/summary
-      const statusRes = await fetch(`/api/v1/strategy/status?index=NIFTY`);
-      const statusData = await statusRes.json();
-      if (statusData.status === 'success' && statusData.data) {
-        const engine = statusData.data;
-        const acc = engine.account || {};
-        const daily = engine.daily || {};
-        setStats({
-          capital: String(acc.initialCapital || '0'),
-          dayPnl: String(((daily.realizedPnl || 0) + (daily.floatingPnl || 0)).toFixed(0)),
-          totalPnl: String((acc.totalPnl || 0).toFixed(0)),
-          margin: String(acc.currentCapital || acc.initialCapital || '0'),
-          hist: acc.historicalPnl || []
-        });
-        setEngineRunning(engine.engineRunning || false);
-      }
     } catch (err) {
       console.error('Error fetching trade data:', err);
     }
   };
 
+  usePolling(fetchLiveTrades, 5000);
+
+  // SPEC-5 Change B: capital/day-P&L stats + engineRunning are derived from the
+  // strategyStatus prop (page.tsx already polls /api/v1/strategy/status) instead
+  // of a second poll of the same endpoint here.
   useEffect(() => {
-    fetchLiveTrades();
-    const interval = setInterval(fetchLiveTrades, 5000);
-    return () => clearInterval(interval);
-  }, []);
+    if (!strategyStatus) return;
+    const acc = strategyStatus.account || {};
+    const daily = strategyStatus.daily || {};
+    setStats({
+      capital: String(acc.initialCapital || '0'),
+      dayPnl: String(((daily.realizedPnl || 0) + (daily.floatingPnl || 0)).toFixed(0)),
+      totalPnl: String((acc.totalPnl || 0).toFixed(0)),
+      margin: String(acc.currentCapital || acc.initialCapital || '0'),
+      hist: acc.historicalPnl || []
+    });
+    setEngineRunning(strategyStatus.engineRunning || false);
+  }, [strategyStatus]);
 
   // Read-only: load masked broker accounts from Broker Routing. No creation,
   // no secrets, no broker order calls. Falls back cleanly if the selected
@@ -651,7 +667,7 @@ const AccountSummary = ({
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: 'NIFTY' })
+        body: JSON.stringify({ index })
       });
       const data = await res.json();
       if (data.status === 'success') {

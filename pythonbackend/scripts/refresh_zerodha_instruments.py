@@ -183,10 +183,23 @@ def refresh_instruments(
             except OSError:
                 pass
 
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    # LIVE-10A P1 — provisioning metadata. ageHours is ~0 immediately after an
+    # atomic write; computed from the file mtime so it is the real value.
+    try:
+        age_hours = round(
+            (datetime.now(tz=timezone.utc).timestamp() - target.stat().st_mtime) / 3600.0, 4)
+    except OSError:
+        age_hours = 0.0
     return {
         "status": "OK",
         "path": str(target),
-        "downloadedAt": datetime.now(tz=timezone.utc).isoformat(),
+        "downloadedAt": now_iso,
+        # provisioning metadata (LIVE-10A)
+        "generatedAt": now_iso,
+        "rowCount": stats["totalRows"],
+        "ageHours": age_hours,
+        "source": INSTRUMENTS_URL,
         "totalRows": stats["totalRows"],
         "nfoOptionsCount": stats["nfoOptionsCount"],
         "niftyOptionsCount": stats["niftyOptionsCount"],
@@ -225,7 +238,35 @@ def load_zerodha_instrument_refresh_credentials() -> tuple[str, str, str]:
     )
 
 
+def _print_status() -> int:
+    """LIVE-8C P1 — read-only master status (no network). Sourced from the real
+    resolver_readiness() file check."""
+    from app.adapters.zerodha_resolver import resolver_readiness
+    rr = resolver_readiness()
+    print("\n--- Zerodha instrument master STATUS (read-only) ---")
+    print(json.dumps(rr, indent=2, default=str))
+    print(f"\n  status       : {rr.get('status')}")
+    print(f"  masterPresent: {rr.get('masterPresent')}")
+    print(f"  rowCount     : {rr.get('rowCount')}")
+    print(f"  ageHours     : {rr.get('ageHours')}")
+    print(f"  stale        : {rr.get('stale')}")
+    if rr.get("reason"):
+        print(f"  reason       : {rr.get('reason')}")
+    # Fail-closed exit code: 0 only when READY and not stale.
+    return 0 if (rr.get("status") == "READY" and not rr.get("stale")) else 1
+
+
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Zerodha instrument master refresh/status")
+    ap.add_argument("--status", action="store_true",
+                    help="read-only master status (resolver_readiness); no download")
+    ap.add_argument("--refresh", action="store_true",
+                    help="download + validate + atomically replace the master (default action)")
+    args = ap.parse_args()
+    if args.status:
+        return _print_status()
+    # --refresh is the default action; the flag is accepted explicitly for clarity.
     print("\n--- LIVE-6B-PRE1B: Zerodha instrument master refresh ---")
     print(f"  destination : {DEFAULT_DEST}")
     print(f"  source      : {INSTRUMENTS_URL}")

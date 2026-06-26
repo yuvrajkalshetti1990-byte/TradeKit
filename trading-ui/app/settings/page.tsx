@@ -1,6 +1,6 @@
 
 'use client';
-import { useState } from "react";
+import { useState, useEffect } from "react";
 
 interface StrikeRow {
   id: number;
@@ -36,10 +36,60 @@ export default function Settings() {
   // Strategy Tag Section
   const [strategyTag, setStrategyTag] = useState("DefaultStrategy");
   
-  // Capital Section  
+  // Capital Section
   const [totalCapital, setTotalCapital] = useState("500000");
   const [maxRiskPercent, setMaxRiskPercent] = useState("2");
-  const [dailyLossLimit, setDailyLossLimit] = useState("10000");
+
+  // LIVE Risk Limits — the single persisted authority (GET/PUT /api/v1/live/risk-config).
+  // These feed the LIVE-9A runtime enforcement gate and readiness. Lot ceiling is a
+  // safety cap only; the strategy lot dropdown remains the execution lot source.
+  const [dailyMtmLimit, setDailyMtmLimit] = useState("");
+  const [dailyLossLimit, setDailyLossLimit] = useState("");
+  const [maxOpenOrders, setMaxOpenOrders] = useState("");
+  const [maxLotsPerOrder, setMaxLotsPerOrder] = useState("");
+  const [riskSaveStatus, setRiskSaveStatus] = useState<string>("");
+
+  // Load the persisted risk authority on mount.
+  useEffect(() => {
+    fetch('/api/v1/live/risk-config')
+      .then((r) => r.json())
+      .then((j) => {
+        const v = j?.data?.values || {};
+        if (v.dailyMtmLimit != null) setDailyMtmLimit(String(v.dailyMtmLimit));
+        if (v.dailyLossLimit != null) setDailyLossLimit(String(v.dailyLossLimit));
+        if (v.maxOpenLiveOrders != null) setMaxOpenOrders(String(v.maxOpenLiveOrders));
+        if (v.maxLotsPerOrder != null) setMaxLotsPerOrder(String(v.maxLotsPerOrder));
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveRiskConfig = async () => {
+    setRiskSaveStatus("Saving…");
+    try {
+      const res = await fetch('/api/v1/live/risk-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          values: {
+            dailyMtmLimit: dailyMtmLimit,
+            dailyLossLimit: dailyLossLimit,
+            maxOpenLiveOrders: maxOpenOrders,
+            maxLotsPerOrder: maxLotsPerOrder,
+          },
+          updatedBy: 'UI',
+        }),
+      });
+      if (res.ok) {
+        const j = await res.json();
+        setRiskSaveStatus(`Saved ${j?.data?.saved?.updatedAt ? 'at ' + new Date(j.data.saved.updatedAt).toLocaleTimeString() : ''}`);
+      } else {
+        const j = await res.json().catch(() => ({}));
+        setRiskSaveStatus(`Error: ${j?.detail || res.status}`);
+      }
+    } catch (e) {
+      setRiskSaveStatus('Error: network');
+    }
+  };
 
   // Logic Settings
   const [calcMode, setCalcMode] = useState("Auto");
@@ -275,14 +325,60 @@ export default function Settings() {
                 </div>
                 
                 <div>
-                  <label className="block text-sm font-medium text-gray-300 mb-2">Daily Loss Limit</label>
-                  <input 
-                    type="text" 
+                  <label className="block text-sm font-medium text-gray-300 mb-2">Daily MTM Limit (₹)</label>
+                  <input
+                    type="text"
+                    value={dailyMtmLimit}
+                    onChange={(e) => setDailyMtmLimit(e.target.value)}
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="7500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-2">Daily Loss Limit (₹)</label>
+                  <input
+                    type="text"
                     value={dailyLossLimit}
                     onChange={(e) => setDailyLossLimit(e.target.value)}
-                    className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500" 
-                    placeholder="10000"
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="7500"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-2">Max Open Orders</label>
+                  <input
+                    type="text"
+                    value={maxOpenOrders}
+                    onChange={(e) => setMaxOpenOrders(e.target.value)}
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="1"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-300 mb-2">
+                    Max Lots Per Order <span className="text-xs text-gray-500">(safety ceiling — strategy lots are the execution source)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={maxLotsPerOrder}
+                    onChange={(e) => setMaxLotsPerOrder(e.target.value)}
+                    className="w-full bg-gray-700 border border-gray-600 rounded-md px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="1"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={saveRiskConfig}
+                    className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-md text-sm font-medium"
+                  >
+                    Save Risk Limits
+                  </button>
+                  {riskSaveStatus && <span className="text-sm text-gray-400">{riskSaveStatus}</span>}
                 </div>
               </div>
             </div>

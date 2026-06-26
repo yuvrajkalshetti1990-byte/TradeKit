@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useRef, useEffect } from "react";
+import { usePolling } from "@/hooks/usePolling";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -93,6 +94,14 @@ export default function Home() {
     // Backend-authoritative execution mode (default PAPER). LIVE is gate-blocked;
     // the badge reads this — the UI never infers or selects LIVE locally.
     executionMode?: string;
+    // Capital/day-P&L slice consumed by AccountSummary (SPEC-5 Change B) — the
+    // backend status response already includes these; declared here so the prop
+    // pass is type-checked.
+    account?: {
+      initialCapital?: number; totalPnl?: number; currentCapital?: number;
+      historicalPnl?: string[];
+    };
+    daily?: { realizedPnl?: number; floatingPnl?: number };
   } | null>(null);
   const [timeframe, setTimeframe] = useState('3');
 
@@ -183,21 +192,16 @@ export default function Home() {
   //  which forwards only an opaque ?zerodha_callback= id to this page.)
 
   // Check broker auth connection — single source of truth, 5s poll matches Navbar
-  useEffect(() => {
-    const checkAuthStatus = async () => {
-      try {
-        const res = await fetch('/auth/status');
-        const result = await res.json();
-        setConnected(result.connected ?? false);
-      } catch (error) {
-        console.error('Error checking auth status:', error);
-        setConnected(false);
-      }
-    };
-    checkAuthStatus();
-    const interval = setInterval(checkAuthStatus, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  usePolling(async () => {
+    try {
+      const res = await fetch('/auth/status');
+      const result = await res.json();
+      setConnected(result.connected ?? false);
+    } catch (error) {
+      console.error('Error checking auth status:', error);
+      setConnected(false);
+    }
+  }, 5000);
 
   // Single MTM summary fetch — shared by top bar, AccountSummary, OngoingTradesTable
   const refreshMtmSummary = async () => {
@@ -295,15 +299,9 @@ export default function Home() {
     }
   };
 
-  useEffect(() => {
-    const tick = () => {
-      loadIndexQuotes().catch((error) => console.error('Error fetching index quotes:', error));
-    };
-    tick();
-    const interval = setInterval(tick, 5000);
-    return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  usePolling(() => {
+    loadIndexQuotes().catch((error) => console.error('Error fetching index quotes:', error));
+  }, 5000);
 
   // Manual Refresh Market Data — read-only quote refresh. Enabled regardless of
   // market state / engineRunning / warmup / active trades. Disabled only while
@@ -321,26 +319,21 @@ export default function Home() {
   };
 
   // Fetch Strategy Status
-  useEffect(() => {
-    const fetchStatus = async () => {
-      try {
-        const res = await fetch(`/api/v1/strategy/status?index=${selectedIndex}`);
-        const result = await res.json();
-        if (result.status === 'success') {
-          setStrategyStatus(result.data);
-          setEngineRunning(result.data.engineRunning);
-          if (result.data.config?.timeframe_minutes) {
-            setTimeframe(result.data.config.timeframe_minutes.toString());
-          }
+  usePolling(async () => {
+    try {
+      const res = await fetch(`/api/v1/strategy/status?index=${selectedIndex}`);
+      const result = await res.json();
+      if (result.status === 'success') {
+        setStrategyStatus(result.data);
+        setEngineRunning(result.data.engineRunning);
+        if (result.data.config?.timeframe_minutes) {
+          setTimeframe(result.data.config.timeframe_minutes.toString());
         }
-      } catch (error) {
-        console.error('Error fetching strategy status:', error);
       }
-    };
-    fetchStatus();
-    const interval = setInterval(fetchStatus, 2000);
-    return () => clearInterval(interval);
-  }, [selectedIndex]);
+    } catch (error) {
+      console.error('Error fetching strategy status:', error);
+    }
+  }, 2000, { deps: [selectedIndex] });
 
   // QTP Draggable handlers
   const handleQtpMouseDown = (e: React.MouseEvent) => {
@@ -1004,6 +997,7 @@ export default function Home() {
                       index={selectedIndex}
                       mtmSummary={mtmSummary}
                       refreshMtmSummary={refreshMtmSummary}
+                      strategyStatus={strategyStatus}
                     />
                   </div>
                 </div>

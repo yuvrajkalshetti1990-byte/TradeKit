@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 import MainLayout from '@/components/layout/MainLayout';
 import PinePnLTable from '@/components/PinePnLTable';
 
@@ -32,29 +33,21 @@ const TradesPage = () => {
   const [allTrades, setAllTrades] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
 
-  useEffect(() => {
-    if (!mounted) return;
-    
-    const fetchAllTrades = async () => {
-      try {
-        setLoading(true);
-        // Fetch all trades (active + closed) from the engine
-        const res = await fetch('/api/v1/strategy/trades?index=NIFTY');
-        const result = await res.json();
-        if (result.status === 'success') {
-          setAllTrades(result.data.trades || []);
-        }
-      } catch (error) {
-        console.error('Error fetching all trades:', error);
-      } finally {
-        setLoading(false);
+  usePolling(async () => {
+    try {
+      setLoading(true);
+      // Fetch all trades (active + closed) from the engine
+      const res = await fetch('/api/v1/strategy/trades?index=NIFTY');
+      const result = await res.json();
+      if (result.status === 'success') {
+        setAllTrades(result.data.trades || []);
       }
-    };
-
-    fetchAllTrades();
-    const interval = setInterval(fetchAllTrades, 5000);
-    return () => clearInterval(interval);
-  }, [mounted]);
+    } catch (error) {
+      console.error('Error fetching all trades:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, 5000, { enabled: mounted, deps: [mounted] });
 
   const activeTrades: Trade[] = allTrades.filter(t => t.active).map(t => ({
     id: t.tradeId,

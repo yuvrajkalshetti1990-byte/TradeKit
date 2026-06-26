@@ -1,8 +1,9 @@
 'use client'
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import BrokerRoutingSettings from './BrokerRoutingSettings';
 import AutomationSettings from './AutomationSettings';
+import RiskLimitsSettings from './RiskLimitsSettings';
 
 interface TradingSettingsModalProps {
   isOpen: boolean;
@@ -10,7 +11,7 @@ interface TradingSettingsModalProps {
 }
 
 const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) => {
-  const [activeTab, setActiveTab] = useState<'broker' | 'routing' | 'chart' | 'trading' | 'automation' | 'notifications'>('broker');
+  const [activeTab, setActiveTab] = useState<'broker' | 'routing' | 'risk' | 'chart' | 'trading' | 'automation' | 'notifications'>('broker');
   const [settings, setSettings] = useState({
     // Broker API Settings
     brokerApiKey: '',
@@ -41,6 +42,46 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
     // Trading Mode
     tradingMode: 'paper' // 'paper' or 'live'
   });
+
+  // Real broker connection state — sourced from /auth/status (the single
+  // authority). NEVER hardcode "Connected": an expired/absent Zerodha token must
+  // surface honestly so the user does not believe the broker is live.
+  const [connStatus, setConnStatus] = useState<
+    { fyersConnected: boolean; zerodhaConnected: boolean; broker: string | null } | null
+  >(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+
+  const refreshAuthStatus = async () => {
+    setStatusLoading(true);
+    try {
+      const res = await fetch('/auth/status');
+      const data = await res.json();
+      setConnStatus({
+        fyersConnected: !!data.fyersConnected,
+        zerodhaConnected: !!data.zerodhaConnected,
+        broker: data.broker ?? null,
+      });
+      return data;
+    } catch {
+      setConnStatus(null);
+      return null;
+    } finally {
+      setStatusLoading(false);
+    }
+  };
+
+  // Refresh the real status whenever the modal opens.
+  useEffect(() => {
+    if (isOpen) void refreshAuthStatus();
+  }, [isOpen]);
+
+  // Connection state for the currently-selected broker (Zerodha / Fyers).
+  const selectedBrokerConnected =
+    settings.brokerName === 'Zerodha'
+      ? connStatus?.zerodhaConnected
+      : settings.brokerName === 'Fyers'
+        ? connStatus?.fyersConnected
+        : undefined;
 
   const handleInputChange = (field: string, value: string | number | boolean) => {
     setSettings(prev => ({
@@ -78,9 +119,20 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
     }
   };
 
-  const testBrokerConnection = () => {
-    // Simulate API test
-    alert('Testing broker connection... Status: Connected ✅');
+  const testBrokerConnection = async () => {
+    // Real check against /auth/status (the connection authority) — no simulation.
+    const data = await refreshAuthStatus();
+    if (!data) {
+      alert('❌ Could not reach backend /auth/status.');
+      return;
+    }
+    const connected =
+      settings.brokerName === 'Zerodha' ? data.zerodhaConnected : data.fyersConnected;
+    alert(
+      connected
+        ? `✅ ${settings.brokerName} is connected (per /auth/status).`
+        : `❌ ${settings.brokerName} is NOT connected. Use Broker Routing → Connect, then re-check.`
+    );
   };
 
   const testChartConnection = () => {
@@ -113,6 +165,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
               {[
                 { id: 'broker', label: '🏦 Broker API', icon: '🔗' },
                 { id: 'routing', label: '🔀 Broker Routing', icon: '🏦' },
+                { id: 'risk', label: '⚠️ Risk Limits', icon: '⚠️' },
                 { id: 'chart', label: '📈 Chart API', icon: '📊' },
                 { id: 'trading', label: '⚡ Trading Rules', icon: '🤖' },
                 { id: 'automation', label: '⏱️ Automation', icon: '⏱️' },
@@ -230,23 +283,40 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                     />
                   </div>
 
-                  <div className="flex gap-3">
+                  <div className="flex gap-3 items-center">
                     <button
                       onClick={testBrokerConnection}
-                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-md transition-colors"
+                      disabled={statusLoading}
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md transition-colors"
                     >
                       🔗 Test Connection
                     </button>
                     <div className="px-3 py-2 bg-gray-800 rounded-md text-sm text-gray-400">
-                      Status: <span className="text-green-400">●</span> Connected
+                      Status:{' '}
+                      {statusLoading ? (
+                        <span className="text-gray-400">checking…</span>
+                      ) : selectedBrokerConnected === undefined ? (
+                        <span><span className="text-gray-500">●</span> Unknown</span>
+                      ) : selectedBrokerConnected ? (
+                        <span className="text-green-400">● Connected</span>
+                      ) : (
+                        <span className="text-red-400">● Not connected</span>
+                      )}
                     </div>
                   </div>
+                  <p className="text-xs text-gray-500">
+                    Connection is read from <code>/auth/status</code>. To connect, use the
+                    <strong> 🔀 Broker Routing</strong> tab (per-account auth).
+                  </p>
                 </div>
               </div>
             )}
 
             {/* Broker Accounts & Routing Tab */}
             {activeTab === 'routing' && <BrokerRoutingSettings />}
+
+            {/* Risk Limits Tab — the single persisted LIVE risk authority */}
+            {activeTab === 'risk' && <RiskLimitsSettings />}
 
             {activeTab === 'automation' && <AutomationSettings />}
 
@@ -327,9 +397,20 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
               <div className="space-y-6">
                 <div>
                   <h3 className="text-lg font-semibold text-white mb-4">⚡ Auto Trading Rules</h3>
-                  <p className="text-gray-400 text-sm mb-6">
+                  <p className="text-gray-400 text-sm mb-4">
                     Configure your automated trading parameters and risk management.
                   </p>
+                  {/* Honesty banner (LIVE-11A R2): the risk fields below are local
+                      display preferences only — they POST to /auth/credentials +
+                      localStorage and are NOT enforced at runtime. The enforced LIVE
+                      risk limits live in the ⚠️ Risk Limits tab. */}
+                  <div className="p-3 mb-6 bg-yellow-900/20 border border-yellow-500/30 rounded-md">
+                    <p className="text-xs text-yellow-300">
+                      ⚠️ The risk fields on this tab are <strong>local display preferences only — not enforced</strong>.
+                      The enforced LIVE risk limits (Daily MTM / Daily Loss / Max Open Orders / Max Lots Per Order)
+                      are set in the <strong>⚠️ Risk Limits</strong> tab.
+                    </p>
+                  </div>
                 </div>
 
                 <div className="space-y-4">
@@ -352,38 +433,36 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                     <label className="block text-sm font-medium text-gray-400 mb-2">
                       Trading Mode
                     </label>
+                    {/* This toggle is NOT the real execution control. The engine's
+                        execution mode is gated by the capability flag + kill-switch and
+                        set via Broker Routing — this panel never flipped live trading
+                        (it only wrote localStorage). LIVE is shown locked to avoid
+                        implying control it does not have. */}
                     <div className="flex gap-2 p-1 bg-gray-800 rounded-lg w-fit">
                       <button
-                        onClick={() => handleInputChange('tradingMode', 'paper')}
-                        className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${
-                          settings.tradingMode === 'paper'
-                            ? 'bg-blue-600 text-white shadow-lg'
-                            : 'text-gray-400 hover:text-white'
-                        }`}
+                        disabled
+                        className="px-4 py-1.5 text-sm font-medium rounded-md bg-blue-600 text-white shadow-lg cursor-default"
                       >
                         📝 Paper Trade
                       </button>
                       <button
-                        onClick={() => handleInputChange('tradingMode', 'live')}
-                        className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${
-                          settings.tradingMode === 'live'
-                            ? 'bg-red-600 text-white shadow-lg'
-                            : 'text-gray-400 hover:text-white'
-                        }`}
+                        disabled
+                        title="LIVE execution is gated by the engine capability flag + kill-switch — not controlled from this panel."
+                        className="px-4 py-1.5 text-sm font-medium rounded-md text-gray-500 cursor-not-allowed"
                       >
-                        🔥 Live Trade
+                        🔒 Live Trade
                       </button>
                     </div>
                     <p className="text-xs text-gray-500 mt-2">
-                      {settings.tradingMode === 'paper' 
-                        ? 'Trades will be simulated without actual orders.' 
-                        : 'REAL orders will be fired to your broker account!'}
+                      Execution mode is controlled by the engine (capability flag +
+                      kill-switch) via <strong>🔀 Broker Routing</strong>, not from this
+                      panel. The platform runs PAPER / live-data by default.
                     </p>
                   </div>
 
                   <div>
                     <label className="block text-sm font-medium text-gray-400 mb-2">
-                      Max Risk Per Trade (₹)
+                      Max Risk Per Trade (₹) <span className="text-xs text-yellow-500/80">(local only — not enforced)</span>
                     </label>
                     <input
                       type="number"
@@ -396,7 +475,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
                       <label className="block text-sm font-medium text-gray-400 mb-2">
-                        Stop Loss (%)
+                        Stop Loss (%) <span className="text-xs text-yellow-500/80">(local only)</span>
                       </label>
                       <input
                         type="number"
@@ -407,7 +486,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-gray-400 mb-2">
-                        Take Profit (%)
+                        Take Profit (%) <span className="text-xs text-yellow-500/80">(local only)</span>
                       </label>
                       <input
                         type="number"
@@ -420,7 +499,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
 
                   <div>
                     <label className="block text-sm font-medium text-gray-400 mb-2">
-                      Risk Level
+                      Risk Level <span className="text-xs text-yellow-500/80">(local only — not enforced)</span>
                     </label>
                     <select
                       value={settings.riskLevel}

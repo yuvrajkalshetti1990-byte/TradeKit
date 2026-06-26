@@ -64,9 +64,12 @@ async def submit_live_order(
     broker: str = "ZERODHA",
     execution_account_id: str | None = None,
     send_adapter: Any = None,
+    risk_state_provider: Any = None,
 ) -> dict[str, Any]:
     """Guarded place. Returns {"sent": bool, "reason": str, "result": Any|None}.
-    The send adapter is reached ONLY if all 1-7 gates pass."""
+    The send adapter is reached ONLY if all gates pass.
+    ``risk_state_provider`` (LIVE-9A) is an injectable runtime-risk state source for
+    tests; production uses the default (real DB + runner MTM authority)."""
     from app.adapters.live_kill_switch import assert_broker_mutation_allowed, KillSwitchBlocked
 
     action = "PLACE_ORDER"
@@ -86,11 +89,28 @@ async def submit_live_order(
     if not get_rate_limiter(broker).allow():
         return _blocked(action, "RATE_LIMITED")
 
-    # 4) DB submit / in-flight gate
+    # 4) DB submit / in-flight gate (LIVE-7A T2D: straddle-group-aware — the sibling
+    # leg of the SAME straddle action does not count as a concurrent order).
     from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
-    gate = await is_new_live_submit_blocked(broker=broker, execution_account_id=execution_account_id)
+    gate = await is_new_live_submit_blocked(
+        broker=broker, execution_account_id=execution_account_id,
+        straddle_group_id=order.get("straddle_group_id"))
     if gate["blocked"]:
         return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
+
+    # 4b) Runtime risk enforcement (LIVE-9A) — fail-closed; before any broker send.
+    # Enforced for risk-INCREASING orders (ENTRY) only; an EXIT reduces exposure and
+    # must NEVER be risk-blocked. intent absent → treated as ENTRY (fail-closed).
+    if str(order.get("intent", "ENTRY")).upper() != "EXIT":
+        from app.services.live_risk_enforcement import evaluate_runtime_risk
+        risk = await evaluate_runtime_risk(
+            straddle_group_id=order.get("straddle_group_id"),
+            lots=order.get("lots"),
+            state_provider=risk_state_provider)
+        if risk["blocked"]:
+            logger.warning("LIVE_RISK_BLOCKED | action=%s | reason=%s | detail=%s",
+                           action, risk["reason"], risk.get("detail"))
+            return _blocked(action, risk["reason"])
 
     # 5) duplicate guard
     from app.adapters.live_duplicate_guard import assert_no_duplicate_live_order, DuplicateLiveOrder
@@ -141,6 +161,7 @@ async def _persist_place_result(order, correlation_id, broker, account, result) 
         "product_type": order.get("product"), "order_type": order.get("order_type"),
         "validity": order.get("validity"), "requested_qty": order.get("qty"),
         "pending_qty": order.get("qty"), "correlation_id": correlation_id,
+        "straddle_group_id": order.get("straddle_group_id"),
         "status": "CREATED",
     })
     if status == "ACKNOWLEDGED":

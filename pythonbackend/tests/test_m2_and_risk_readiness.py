@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,8 +14,19 @@ from app.services import live_readiness as rd
 from app.services import m2_preflight as m2
 from app.services.execution_service import ExecutionService
 from app.adapters import zerodha_live_adapter as zla
+from app.adapters import zerodha_resolver as zr
 from app.adapters import live_kill_switch as ks
 from app.adapters import broker_rate_limit as rl
+
+# Same resolver fixture + shape as test_live7a_t2b_order_builder.py (no second
+# mock contract): NIFTY CE+PE, strike 24000, expiry 2026-06-23.
+FIXTURE = Path(__file__).parent / "fixtures" / "zerodha_instruments_min.csv"
+
+
+def _wire_resolver(monkeypatch):
+    monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
+    if hasattr(zr, "_MASTER_CACHE"):
+        zr._MASTER_CACHE.clear()
 
 
 @pytest_asyncio.fixture
@@ -22,11 +34,18 @@ async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "m2.db")
     await dbase.init_db()
+    from app.adapters.live_reconciliation import mark_reconciliation_clean
+    await mark_reconciliation_clean()
     return dbase
 
 
 @pytest.fixture(autouse=True)
-def _reset(monkeypatch):
+def _reset(tmp_path, monkeypatch):
+    # Isolate the persisted risk-config store to an absent temp file so risk env
+    # (set/cleared per test) is the authority — otherwise a developer-machine
+    # data/live_risk_config.json (store > env) shadows the readiness assertions.
+    from app.services import live_risk_config as _lrc
+    monkeypatch.setattr(_lrc, "_store_path", lambda: tmp_path / "live_risk_config.json")
     monkeypatch.delenv(ks.KILL_SWITCH_ENV_VAR, raising=False)
     ks.reset_for_tests()
     rl.reset_all_limiters()
@@ -38,7 +57,11 @@ def _reset(monkeypatch):
 # ════════════ P5 — granular risk-limit readiness ════════════
 
 @pytest.mark.asyncio
-async def test_missing_risk_config_blocks(db_ready):
+async def test_missing_risk_config_blocks(db_ready, monkeypatch):
+    # Deterministic: ensure no risk env (other tests/the M2 proof may set it).
+    for _v in ("LIVE_DAILY_MTM_LIMIT", "LIVE_DAILY_LOSS_LIMIT",
+               "LIVE_MAX_LOTS_PER_ORDER", "LIVE_MAX_OPEN_LIVE_ORDERS"):
+        monkeypatch.delenv(_v, raising=False)
     r = await rd.evaluate_live_readiness()
     assert r["liveReady"] is False
     for b in ("UNKNOWN_dailyMtmLimitConfigured", "UNKNOWN_maxLotsPerOrderConfigured",
@@ -69,7 +92,7 @@ async def test_all_green_incl_risk_ready_mock_only(db_ready, monkeypatch):
         risk_limits_configured=True, recon_loop_healthy_or_off=True, poller_healthy=True,
         ui_live_approved=True, daily_mtm_limit_configured=True,
         max_lots_per_order_configured=True, max_open_live_orders_configured=True,
-        daily_loss_limit_configured=True)
+        daily_loss_limit_configured=True, instrument_master_ready=True)
     assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
     import importlib
     importlib.reload(zla)
@@ -85,13 +108,28 @@ class _RecPaper:
 
 class _LiveSend:
     def __init__(self): self.calls = []
-    async def place_order(self, req): self.calls.append(("place", req)); return {"brokerOrderId": "Z"}
+    # Current two-leg contract: a leg counts as accepted only when the adapter
+    # returns status=="ACKNOWLEDGED" (T2D). The old {"brokerOrderId": "Z"} shape
+    # (no status) is treated as not-accepted, so it must return ACKNOWLEDGED.
+    async def place_order(self, req): self.calls.append(("place", req)); return {"accepted": True, "status": "ACKNOWLEDGED", "brokerOrderId": "Z"}
     async def cancel_order(self, boid): self.calls.append(("cancel", boid)); return {"cancelled": True}
 
 
 def _runner(mode="LIVE"):
-    return SimpleNamespace(config=SimpleNamespace(execution_mode=mode, lot_size=65),
-                           paper_execution_adapter=_RecPaper(), strikes={})
+    # Two-leg builder contract (matches t2b _make_runner): populated S3 strike +
+    # cfg index/expiry/lots/index_config. Was strikes={} (pre-T2B) → STRIKE_PRICE_UNAVAILABLE.
+    cfg = SimpleNamespace(
+        execution_mode=mode,
+        index=SimpleNamespace(value="NIFTY"),
+        expiry_yy=26, expiry_mm=6, expiry_dd=23,          # → 2026-06-23 (fixture)
+        short=SimpleNamespace(lots=2),
+        long=SimpleNamespace(lots=6),
+        index_config=SimpleNamespace(lot_size=65),
+    )
+    strike = SimpleNamespace(strike_price=24000.0, ce_close=210.0, pe_close=190.0,
+                             is_long=False)
+    return SimpleNamespace(config=cfg, paper_execution_adapter=_RecPaper(),
+                           strikes={"S3": strike})
 
 
 _EXIT_KW = dict(trade_id="T1", label="S3", exit_price=72.0,
@@ -111,10 +149,14 @@ async def test_live_exit_blocked_by_readiness_default(db_ready):
 async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkeypatch):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
+    _wire_resolver(monkeypatch)
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)
-    assert r.accepted is False and "KILL_SWITCH" in r.raw.get("reason", "") and live.calls == []
+    # Two-leg path: both legs blocked at the kill-switch gate → LIVE_SEND_BLOCKED
+    # with the per-leg reason in the message (the old top-level raw["reason"] shape
+    # no longer applies). Adapter never reached → no calls.
+    assert r.accepted is False and "KILL_SWITCH" in r.message and live.calls == []
 
 
 @pytest.mark.asyncio
@@ -125,6 +167,7 @@ async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkey
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    _wire_resolver(monkeypatch)
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)

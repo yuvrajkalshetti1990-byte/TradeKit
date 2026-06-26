@@ -24,6 +24,7 @@ from typing import Any, Callable
 from app.adapters.live_reconciliation import (
     SimulatedBrokerFill,
     SimulatedBrokerOrder,
+    SimulatedBrokerPosition,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 KITE_ORDERS_URL = "https://api.kite.trade/orders"
 KITE_TRADES_URL = "https://api.kite.trade/trades"
 KITE_ORDER_HISTORY_URL_TPL = "https://api.kite.trade/orders/{order_id}"
+KITE_POSITIONS_URL = "https://api.kite.trade/portfolio/positions"
 _KITE_VERSION_HEADER = "3"
 
 # Injectable: (url, headers) -> (status_code, json_body)
@@ -99,6 +101,16 @@ def fetch_kite_order_history(order_id: str, *, api_key: str, access_token: str,
                   api_key, access_token, http_get)
 
 
+def fetch_kite_positions(*, api_key: str, access_token: str,
+                         http_get: HttpGet | None = None) -> dict[str, Any]:
+    """Read-only GET /portfolio/positions. Kite returns
+    ``data = {"net": [...], "day": [...]}`` — ``net`` is the day-end netted
+    position book this reconciler compares against. Returns the standard
+    ``{"ok", "data"|None, "error"|None}`` shape; ``data`` is the raw dict, so
+    callers pick ``data["net"]``. GET only — by construction no mutation."""
+    return _fetch(KITE_POSITIONS_URL, api_key, access_token, http_get)
+
+
 # ── Kite → reconciliation-shape translators ──────────────────────────────────
 
 # Kite order `status` → live_orders state. Anything unmapped (pending/
@@ -149,6 +161,20 @@ def kite_trade_to_simulated_fill(t: dict[str, Any]) -> SimulatedBrokerFill:
         fill_price=t.get("average_price"),
         fill_time=str(t.get("fill_timestamp") or t.get("exchange_timestamp") or ""),
         raw=t,
+    )
+
+
+def kite_position_to_simulated(p: dict[str, Any]) -> SimulatedBrokerPosition:
+    """Map a Kite ``net`` position row onto the LIVE-9 reconciliation input shape.
+    ``quantity`` is the signed net qty (positive=long, negative=short). Kite reports
+    ``average_price=0`` when flat — that is "no price", not a price of zero."""
+    avg = p.get("average_price")
+    return SimulatedBrokerPosition(
+        broker_symbol=str(p.get("tradingsymbol")),
+        net_qty=p.get("quantity"),
+        avg_price=avg if avg else None,
+        product_type=p.get("product"),
+        raw=p,
     )
 
 

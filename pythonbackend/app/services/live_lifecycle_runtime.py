@@ -58,6 +58,7 @@ async def scan_in_flight_live_orders() -> dict[str, Any]:
                 "broker_order_id": o.get("broker_order_id"),
                 "broker_symbol": o.get("broker_symbol"),
                 "reconciliation_status": recon_status,
+                "straddle_group_id": o.get("straddle_group_id"),
             })
             if status == "UNKNOWN":
                 unknown += 1
@@ -68,20 +69,36 @@ async def scan_in_flight_live_orders() -> dict[str, Any]:
 
 
 async def is_new_live_submit_blocked(
-    *, broker: str = "ZERODHA", execution_account_id: str | None = None
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    straddle_group_id: str | None = None,
 ) -> dict[str, Any]:
     """The single gate for a FUTURE live submit. Returns
     {"blocked": bool, "reasons": [...]} — blocked when any in-flight / UNKNOWN /
     reconciliation-required order exists, or a blocking reconciliation state is
-    persisted. Read-only; no broker call."""
+    persisted. Read-only; no broker call.
+
+    LIVE-7A T2D — straddle-group-aware: a clean-active order belonging to the SAME
+    ``straddle_group_id`` as the submission in progress (i.e. the sibling leg of the
+    same straddle action) does NOT count as a concurrent order, so both legs of one
+    straddle pass. UNKNOWN and reconciliation-required orders ALWAYS block,
+    regardless of group (ambiguity must never be waived)."""
     reasons: list[str] = []
     summary = await scan_in_flight_live_orders()
     if summary["unknown_count"] > 0:
         reasons.append(f"UNKNOWN_ORDER_PRESENT:{summary['unknown_count']}")
     if summary["recon_count"] > 0:
         reasons.append(f"RECONCILIATION_REQUIRED:{summary['recon_count']}")
-    # Any other active order also blocks a new send (no concurrent live orders).
-    other_active = summary["active_count"] - summary["unknown_count"] - summary["recon_count"]
+    # Same-straddle sibling legs (clean active: not UNKNOWN, not recon-required) are
+    # ONE action, not concurrent orders — exclude them from the concurrency block.
+    same_group_clean = sum(
+        1 for o in summary["active"]
+        if straddle_group_id and o.get("straddle_group_id") == straddle_group_id
+        and o.get("status") != "UNKNOWN"
+        and o.get("reconciliation_status") != "RECONCILIATION_REQUIRED"
+    ) if straddle_group_id else 0
+    # Any OTHER (unrelated) active order still blocks a new send.
+    other_active = (summary["active_count"] - summary["unknown_count"]
+                    - summary["recon_count"] - same_group_clean)
     if other_active > 0:
         reasons.append(f"ACTIVE_ORDER_PRESENT:{other_active}")
     try:
@@ -182,6 +199,81 @@ async def reconciliation_loop(
         raise
     logger.info("LIVE_RECON_LOOP_STOP | iterations=%d", iterations)
     return {"started": True, "iterations": iterations}
+
+
+async def run_position_reconciliation(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+    fetch_positions: Any = None, persist: bool = True,
+) -> dict[str, Any]:
+    """LIVE-7C — read-only position reconciliation.
+
+    Fetches the broker orderbook + tradebook + net position book (GET only),
+    reconciles them against DB truth (live_orders + broker_fills) via the existing
+    pure-report engine with ``positions_checked=True``, and persists the blocking
+    verdict through ``persist_reconciliation_state`` — the SAME state the submit gate
+    already consumes (``is_live_entry_blocked_by_reconciliation`` →
+    ``is_new_live_submit_blocked``). NEVER places / cancels / modifies / squares off.
+
+    Fail-closed: missing creds or ANY fetch failure persists
+    MANUAL_INTERVENTION_REQUIRED (blocks future LIVE submits) rather than leaving the
+    state clean. The ``fetch_*`` injectors keep it fully offline in tests; in
+    production they default to the rate-limited read-only Kite GET fetchers.
+    DORMANT by default — nothing calls this automatically; it is invoked by the
+    operator CLI / M2 proof / a future enable-gated scheduler."""
+    from app.adapters.zerodha_readonly import (
+        get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook,
+        fetch_kite_positions, kite_order_to_simulated, kite_trade_to_simulated_fill,
+        kite_position_to_simulated,
+    )
+    from app.adapters.live_reconciliation import (
+        reconcile_live_state, persist_reconciliation_state,
+        mark_manual_intervention_required,
+    )
+    _ob = fetch_orderbook or fetch_kite_orderbook
+    _tb = fetch_tradebook or fetch_kite_tradebook
+    _pos = fetch_positions or fetch_kite_positions
+
+    creds = get_readonly_zerodha_creds()
+    if not creds:
+        if persist:
+            await mark_manual_intervention_required(
+                "Position reconciliation could not run: no registry strategyExecution creds",
+                broker=broker, execution_account_id=execution_account_id,
+                source="KITE_READONLY", mode="RUNTIME")
+        return {"ok": False, "error": "NO_REGISTRY_CREDS", "blocked": True}
+    api_key, access_token = creds
+    ob = _ob(api_key=api_key, access_token=access_token)
+    tb = _tb(api_key=api_key, access_token=access_token)
+    pos = _pos(api_key=api_key, access_token=access_token)
+    if not ob.get("ok") or not tb.get("ok") or not pos.get("ok"):
+        if persist:
+            await mark_manual_intervention_required(
+                f"Position reconciliation fetch failed: ob={ob.get('error')} "
+                f"tb={tb.get('error')} pos={pos.get('error')}",
+                broker=broker, execution_account_id=execution_account_id,
+                source="KITE_READONLY", mode="RUNTIME")
+        return {"ok": False, "error": "FETCH_FAILED", "blocked": True,
+                "detail": {"ob": ob.get("error"), "tb": tb.get("error"),
+                           "pos": pos.get("error")}}
+    orders = [kite_order_to_simulated(o) for o in (ob.get("data") or [])]
+    fills = [kite_trade_to_simulated_fill(t) for t in (tb.get("data") or [])]
+    pdata = pos.get("data") or {}
+    net = pdata.get("net") if isinstance(pdata, dict) else (pdata or [])
+    positions = [kite_position_to_simulated(p) for p in (net or [])
+                 if (p.get("quantity") or 0) != 0]
+    report = await reconcile_live_state(orders, fills, positions, positions_checked=True)
+    state = None
+    if persist:
+        state = await persist_reconciliation_state(
+            report, broker=broker, execution_account_id=execution_account_id,
+            source="KITE_READONLY", mode="RUNTIME")
+    blocked = report.overallStatus == "RECONCILIATION_REQUIRED"
+    logger.info("LIVE_POSITION_RECON | overall=%s blocking=%s positions=%d",
+                report.overallStatus, report.blockingReasons, len(positions))
+    return {"ok": True, "overallStatus": report.overallStatus,
+            "blockingReasons": report.blockingReasons, "blocked": blocked,
+            "report": report.to_dict(), "state": state}
 
 
 def validate_readonly_broker_access(

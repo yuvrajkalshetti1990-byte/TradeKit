@@ -225,6 +225,28 @@ async def test_block_manual_intervention_and_clear(db_ready):
     assert (await rec.is_live_entry_blocked_by_reconciliation()) is False
 
 
+# ── LIVE-7C gate hardening: fail-closed on absent / stale; allow only fresh CLEAN ─
 @pytest.mark.asyncio
-async def test_block_default_no_state_not_blocked(db_ready):
-    assert (await rec.is_live_entry_blocked_by_reconciliation()) is False
+async def test_block_no_state_is_blocked(db_ready):
+    # No reconciliation row (NOT_RUN / MISSING) → BLOCK. (distinct broker → no leak)
+    assert (await rec.is_live_entry_blocked_by_reconciliation(broker="ZZ_NO_RECON")) is True
+
+
+@pytest.mark.asyncio
+async def test_block_stale_clean_is_blocked(db_ready):
+    # A CLEAN verdict from a prior IST session must NOT unblock.
+    from db.live_models import save_reconciliation_state
+    await save_reconciliation_state({
+        "broker": "ZZ_STALE", "execution_account_id": None,
+        "status": "CLEAN", "blocking_reasons": [], "reason": "CLEAN",
+        "source": "TEST", "mode": "TEST",
+        "checked_at": "2000-01-01T00:00:00+00:00",
+    })
+    assert (await rec.is_live_entry_blocked_by_reconciliation(broker="ZZ_STALE")) is True
+
+
+@pytest.mark.asyncio
+async def test_allow_fresh_clean(db_ready):
+    # CLEAN recorded this session (mark_reconciliation_clean stamps current time) → ALLOW.
+    await rec.mark_reconciliation_clean(broker="ZZ_FRESH")
+    assert (await rec.is_live_entry_blocked_by_reconciliation(broker="ZZ_FRESH")) is False

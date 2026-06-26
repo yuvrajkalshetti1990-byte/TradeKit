@@ -107,6 +107,8 @@ def test_route_guard_precedes_from_dict_call():
         / "strategy_routes.py"
     ).read_text()
     guard_pos = src.find("LIVE_MODE_BLOCKED_BY_BROKER_REGISTRY")
-    parse_pos = src.find("new_config = StrategyConfig.from_dict(request.config)")
+    # LIVE-10E changed parsing to merge-only persistence; the guard must still
+    # precede the (now merge-based) config construction.
+    parse_pos = src.find("new_config = StrategyConfig.from_dict(merged_cfg)")
     assert guard_pos != -1 and parse_pos != -1
     assert guard_pos < parse_pos

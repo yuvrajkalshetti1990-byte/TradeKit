@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS live_orders (
     broker_exchange_order_id  TEXT,
     client_order_id           TEXT,
     correlation_id            TEXT,
+    straddle_group_id         TEXT,
     order_side                TEXT,
     transaction_type          TEXT,
     order_type                TEXT,
@@ -170,9 +171,12 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("payload_json", "TEXT"),
     ],
     # LIVE-7: reconciliation flags on live_orders (UNKNOWN / ambiguous submit).
+    # LIVE-7A T2D: straddle_group_id so the submit gate can treat a straddle's two
+    # legs as ONE action (group-aware), not two concurrent orders.
     "live_orders": [
         ("reconciliation_status", "TEXT"),
         ("reconciliation_reason", "TEXT"),
+        ("straddle_group_id", "TEXT"),
     ],
 }
 
@@ -474,12 +478,12 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                (id, trade_id, execution_broker, execution_account_id,
                 canonical_instrument_json, broker_symbol, broker_instrument_token,
                 broker_order_id, broker_exchange_order_id, client_order_id,
-                correlation_id, order_side, transaction_type, order_type,
+                correlation_id, straddle_group_id, order_side, transaction_type, order_type,
                 product_type, validity, requested_qty, filled_qty, pending_qty,
                 avg_fill_price, last_fill_price, status, broker_status,
                 broker_rejection_reason, submitted_at, acknowledged_at, filled_at,
                 cancelled_at, created_at, updated_at, raw_request_json, raw_response_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 row_id,
                 order.get("trade_id"),
@@ -492,6 +496,7 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                 order.get("broker_exchange_order_id"),
                 order.get("client_order_id"),
                 order.get("correlation_id"),
+                order.get("straddle_group_id"),
                 order.get("order_side"),
                 order.get("transaction_type"),
                 order.get("order_type"),

@@ -8,13 +8,6 @@ interface StrategySettingsModalProps {
   defaultTab?: 'inputs' | 'style' | 'visibility' | 'trading';
 }
 
-interface TradeExecutionPopupProps {
-  isOpen: boolean;
-  onClose: () => void;
-  tradeType: 'BUY' | 'SELL' | null;
-  selectedStrike?: string;
-}
-
 /* ===================== Auto Strike Preview (S3) — read-only types ===================== */
 // Mirrors the S1/S2 backend resolver. PREVIEW ONLY — never applied to config/engine.
 
@@ -101,191 +94,6 @@ type AutoStrikePreviewResponse =
   | { status: 'success'; data: AutoStrikePreviewData }
   | { status: 'error'; errorCode: string; message: string; sessionEligibility?: SessionEligibility };
 
-const TradeExecutionPopup = ({ isOpen, onClose, tradeType, selectedStrike }: TradeExecutionPopupProps) => {
-  const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT' | 'SL' | 'SL-M'>('MARKET');
-  const [quantity, setQuantity] = useState('1');
-  const [price, setPrice] = useState('');
-  const [stopLoss, setStopLoss] = useState('');
-  const [target, setTarget] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-
-  const executeTradeOrder = async () => {
-    setIsLoading(true);
-    
-    // Simulate trade execution
-    setTimeout(() => {
-      const orderDetails = {
-        type: tradeType,
-        strike: selectedStrike || '25850',
-        orderType,
-        quantity: parseInt(quantity),
-        price: orderType === 'MARKET' ? 'Market Price' : price,
-        stopLoss,
-        target,
-        timestamp: new Date().toLocaleTimeString()
-      };
-      
-      // Show success message
-      alert(`✅ ${tradeType} Order Placed Successfully!\n\nStrike: ${selectedStrike}\nQuantity: ${quantity} lots\nOrder Type: ${orderType}\nTime: ${orderDetails.timestamp}`);
-      
-      setIsLoading(false);
-      onClose();
-    }, 2000);
-  };
-
-  if (!isOpen) return null;
-
-  return (
-    <div className="fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center z-[60] p-4">
-      <div className="bg-[#1e293b] rounded-lg border border-gray-700 w-full max-w-md shadow-2xl">
-        {/* Header */}
-        <div className="flex items-center justify-between p-4 border-b border-gray-700">
-          <h3 className="text-lg font-bold text-white flex items-center gap-2">
-            {tradeType === 'BUY' ? '🟢 BUY' : '🔴 SELL'} Order
-          </h3>
-          <button
-            onClick={onClose}
-            className="text-gray-400 hover:text-white transition-colors text-xl"
-          >
-            ✕
-          </button>
-        </div>
-
-        {/* Order Details */}
-        <div className="p-4 space-y-4">
-          <div className="bg-gray-800 rounded-lg p-3">
-            <div className="text-sm text-gray-400">Strike Price</div>
-            <div className="text-lg font-bold text-white">{selectedStrike || '25850'} CE</div>
-            <div className="text-sm text-gray-400">LTP: ₹210.60</div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">
-                Order Type
-              </label>
-              <select
-                value={orderType}
-                onChange={(e) => setOrderType(e.target.value as any)}
-                className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white text-sm focus:outline-none focus:border-blue-500"
-              >
-                <option value="MARKET">MARKET</option>
-                <option value="LIMIT">LIMIT</option>
-                <option value="SL">SL</option>
-                <option value="SL-M">SL-M</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">
-                Quantity (Lots)
-              </label>
-              <input
-                type="number"
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
-                min="1"
-                max="10"
-                className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white text-sm focus:outline-none focus:border-blue-500"
-              />
-            </div>
-          </div>
-
-          {orderType === 'LIMIT' && (
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">
-                Limit Price
-              </label>
-              <input
-                type="number"
-                value={price}
-                onChange={(e) => setPrice(e.target.value)}
-                placeholder="Enter price"
-                step="0.05"
-                className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white text-sm focus:outline-none focus:border-blue-500"
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">
-                Stop Loss
-              </label>
-              <input
-                type="number"
-                value={stopLoss}
-                onChange={(e) => setStopLoss(e.target.value)}
-                placeholder="Optional"
-                step="0.05"
-                className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white text-sm focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">
-                Target
-              </label>
-              <input
-                type="number"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                placeholder="Optional"
-                step="0.05"
-                className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-md text-white text-sm focus:outline-none focus:border-blue-500"
-              />
-            </div>
-          </div>
-
-          {/* Order Summary */}
-          <div className="bg-gray-900 rounded-lg p-3 text-sm">
-            <div className="flex justify-between mb-1">
-              <span className="text-gray-400">Order Value:</span>
-              <span className="text-white">₹{(210.60 * parseInt(quantity) * 50).toLocaleString()}</span>
-            </div>
-            <div className="flex justify-between mb-1">
-              <span className="text-gray-400">Margin Required:</span>
-              <span className="text-white">₹{(75000 * parseInt(quantity)).toLocaleString()}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-gray-400">Brokerage:</span>
-              <span className="text-white">₹40</span>
-            </div>
-          </div>
-
-          {/* Action Buttons */}
-          <div className="flex gap-3 pt-2">
-            <button
-              onClick={onClose}
-              className="flex-1 px-4 py-2 bg-gray-600 hover:bg-gray-700 text-white rounded-md transition-colors text-sm"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={executeTradeOrder}
-              disabled={isLoading}
-              className={`flex-1 px-4 py-2 rounded-md text-white text-sm transition-colors ${
-                tradeType === 'BUY' 
-                  ? 'bg-green-600 hover:bg-green-700' 
-                  : 'bg-red-600 hover:bg-red-700'
-              } ${isLoading ? 'opacity-50 cursor-not-allowed' : ''}`}
-            >
-              {isLoading ? (
-                <div className="flex items-center justify-center">
-                  <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white mr-2"></div>
-                  Placing...
-                </div>
-              ) : (
-                `${tradeType} Order`
-              )}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 export default function StrategySettingsModal({
   isOpen,
   onClose,
@@ -295,13 +103,6 @@ export default function StrategySettingsModal({
   const [activeTab, setActiveTab] = useState<'inputs' | 'style' | 'visibility' | 'trading'>(
     defaultTab
   );
-
-  // Trading Popup State
-  const [tradePopup, setTradePopup] = useState<{
-    isOpen: boolean;
-    type: 'BUY' | 'SELL' | null;
-    strike?: string;
-  }>({ isOpen: false, type: null });
 
   /* ================= FORM STATE ================= */
   // Setup: Index & Time
@@ -565,6 +366,7 @@ export default function StrategySettingsModal({
           setIgnoreLogicShort(config.short.ignoreLogic ?? false);
           setRestrictShortScope(config.short.restrictScope ?? true);
           if (config.short.scope) setShortScope(config.short.scope);
+          if (config.short.days) setShortDays(config.short.days);
           setShortFixedSl(String(config.short.fixedSL || '0'));
           setShortFixedTgt(String(config.short.fixedTarget || '0'));
           setSmartSlDisable(config.short.smartSlDisable ?? true);
@@ -593,6 +395,7 @@ export default function StrategySettingsModal({
           setLongAdx(String(config.long.adxThreshold || '20'));
           setRestrictLongScope(config.long.restrictScope ?? true);
           if (config.long.scope) setLongScope(config.long.scope);
+          if (config.long.days) setLongDays(config.long.days);
           setLongFixedSl(String(config.long.fixedSL || '0'));
           setLongFixedTgt(String(config.long.fixedTarget || '0'));
           if (config.long.trailingSL) {
@@ -617,6 +420,14 @@ export default function StrategySettingsModal({
           setShowVwap(config.visuals.showVwap ?? true);
           setShowVwma(config.visuals.showVwma ?? true);
           setVwmaLength(String(config.visuals.vwmaLength ?? 35));
+        }
+
+        // Capital — reload the persisted Initial Capital baseline.
+        // maxCapitalPerTrade / riskPercentage are intentionally NOT loaded:
+        // they are not consumed by the engine (position size is by Lots) and
+        // are shown disabled, so loading them would imply functionality.
+        if (config.initialCapital !== undefined && config.initialCapital !== null) {
+          setInitialCapital(String(config.initialCapital));
         }
       }
     } catch (err) {
@@ -663,8 +474,10 @@ export default function StrategySettingsModal({
 
   // Capital
   const [initialCapital, setInitialCapital] = useState('100000');
-  const [maxCapitalPerTrade, setMaxCapitalPerTrade] = useState('10000');
-  const [riskPercentage, setRiskPercentage] = useState('2');
+  // maxCapitalPerTrade / riskPercentage are display-only (disabled): the engine
+  // does not consume them (position size is by Lots), so no setters are wired.
+  const [maxCapitalPerTrade] = useState('10000');
+  const [riskPercentage] = useState('2');
 
   const [isSaving, setIsSaving] = useState(false);
 
@@ -708,6 +521,7 @@ export default function StrategySettingsModal({
         ignoreLogic: ignoreLogicShort,
         restrictScope: restrictShortScope,
         scope: shortScope,
+        days: shortDays,
         fixedSL: parseFloat(shortFixedSl) || 0,
         fixedTarget: parseFloat(shortFixedTgt) || 0,
         smartSlDisable: smartSlDisable,
@@ -733,6 +547,7 @@ export default function StrategySettingsModal({
         strictEntry: true,
         restrictScope: restrictLongScope,
         scope: longScope,
+        days: longDays,
         fixedSL: parseFloat(longFixedSl) || 0,
         fixedTarget: parseFloat(longFixedTgt) || 0,
         trailingSL: {
@@ -2076,24 +1891,30 @@ export default function StrategySettingsModal({
                     />
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[150px]">Max Capital Per Trade (₹)</label>
-                    <input 
-                      type="text" 
+                  <div className="flex items-center gap-3 opacity-60">
+                    <label className="text-[#787b86] min-w-[150px]">Max Capital Per Trade (₹)</label>
+                    <input
+                      type="text"
                       value={maxCapitalPerTrade}
-                      onChange={(e) => setMaxCapitalPerTrade(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-32"
+                      disabled
+                      title="Not currently used. Position sizing is controlled by Lots."
+                      className="bg-[#23262f] border border-[#3a3e49] rounded px-3 py-1 text-[#787b86] w-32 cursor-not-allowed"
                     />
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <label className="text-[#d1d4dc] min-w-[150px]">Risk per Trade (%)</label>
-                    <input 
-                      type="text" 
+                  <div className="flex items-center gap-3 opacity-60">
+                    <label className="text-[#787b86] min-w-[150px]">Risk per Trade (%)</label>
+                    <input
+                      type="text"
                       value={riskPercentage}
-                      onChange={(e) => setRiskPercentage(e.target.value)}
-                      className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-28"
+                      disabled
+                      title="Not currently used. Position sizing is controlled by Lots."
+                      className="bg-[#23262f] border border-[#3a3e49] rounded px-3 py-1 text-[#787b86] w-28 cursor-not-allowed"
                     />
+                  </div>
+
+                  <div className="text-[11px] text-[#787b86] italic">
+                    Not currently used. Position sizing is controlled by Lots.
                   </div>
                 </div>
               </div>
@@ -2113,100 +1934,15 @@ export default function StrategySettingsModal({
           {activeTab === 'trading' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-white font-semibold">⚡ Quick Trading Panel</h3>
-                <div className="text-xs text-gray-400">Live Market</div>
+                <h3 className="text-white font-semibold">⚡ Trading</h3>
               </div>
-
-              {/* Strike Prices with Trading Actions */}
-              <div className="space-y-2">
-                <h4 className="text-sm text-gray-400 mb-3">Available Strikes</h4>
-                
-                {strikes.filter(strike => strike.enabled).map((strike) => (
-                  <div key={strike.id} className="bg-[#2a2e39] rounded-lg p-3 flex items-center justify-between">
-                    <div className="flex items-center space-x-3">
-                      <div className="text-white font-medium">
-                        {strike.price} {strike.atm ? '(ATM)' : ''}
-                      </div>
-                      <div className="text-green-400 text-sm">CE: ₹210.60</div>
-                      <div className="text-red-400 text-sm">PE: ₹89.45</div>
-                    </div>
-                    
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => setTradePopup({ isOpen: true, type: 'BUY', strike: strike.price })}
-                        className="px-3 py-1 bg-green-600 hover:bg-green-700 text-white text-xs rounded transition-colors"
-                      >
-                        🟢 BUY
-                      </button>
-                      <button
-                        onClick={() => setTradePopup({ isOpen: true, type: 'SELL', strike: strike.price })}
-                        className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs rounded transition-colors"
-                      >
-                        🔴 SELL
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Quick Action Buttons */}
-              <div className="grid grid-cols-2 gap-3 mt-6">
-                <button
-                  onClick={() => setTradePopup({ isOpen: true, type: 'BUY', strike: '25850' })}
-                  className="px-4 py-3 bg-green-600 hover:bg-green-700 text-white rounded-lg transition-colors flex items-center justify-center gap-2"
-                >
-                  <span>🤖</span>
-                  <span>Auto Buy ATM</span>
-                </button>
-                <button
-                  onClick={() => setTradePopup({ isOpen: true, type: 'SELL', strike: '25850' })}
-                  className="px-4 py-3 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors flex items-center justify-center gap-2"
-                >
-                  <span>🤖</span>
-                  <span>Auto Sell ATM</span>
-                </button>
-              </div>
-
-              {/* Market Status */}
-              <div className="bg-[#2a2e39] rounded-lg p-3 mt-4">
-                <h4 className="text-sm text-gray-400 mb-2">Market Status</h4>
-                <div className="grid grid-cols-2 gap-4 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-gray-400">NIFTY:</span>
-                    <span className="text-green-400 font-semibold">25,850 (+0.8%)</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-400">VIX:</span>
-                    <span className="text-orange-400 font-semibold">14.2</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-400">Time:</span>
-                    <span className="text-blue-400 font-semibold">{new Date().toLocaleTimeString()}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-400">Status:</span>
-                    <span className="text-green-400 font-semibold">● OPEN</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Recent Orders */}
-              <div className="bg-[#2a2e39] rounded-lg p-3">
-                <h4 className="text-sm text-gray-400 mb-2">Recent Orders</h4>
-                <div className="space-y-1 text-xs">
-                  <div className="flex justify-between items-center">
-                    <span className="text-white">25850 CE BUY × 2</span>
-                    <span className="text-green-400">COMPLETED</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-white">25800 PE SELL × 1</span>
-                    <span className="text-green-400">COMPLETED</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-white">25900 CE BUY × 3</span>
-                    <span className="text-yellow-400">PENDING</span>
-                  </div>
-                </div>
+              <div className="bg-[#2a2e39] border border-[#3a3e49] rounded-lg p-4 text-sm text-[#d1d4dc]">
+                <p className="mb-2 font-medium">Order placement is not available from Strategy Settings.</p>
+                <p className="text-[#787b86]">
+                  This window only configures strategy parameters. Place PAPER trades from the
+                  dashboard Quick Trade (QTP) / Manual Trades panel, and manage strategy
+                  entries/exits from the engine. No live or simulated orders are sent from here.
+                </p>
               </div>
             </div>
           )}
@@ -2241,14 +1977,6 @@ export default function StrategySettingsModal({
           </div>
         </div>
       </div>
-
-      {/* Trade Execution Popup */}
-      <TradeExecutionPopup
-        isOpen={tradePopup.isOpen}
-        onClose={() => setTradePopup({ isOpen: false, type: null })}
-        tradeType={tradePopup.type}
-        selectedStrike={tradePopup.strike}
-      />
     </>
   );
 }

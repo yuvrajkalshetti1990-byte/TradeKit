@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useRef } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 
 // Manual Trade Popup Component
 interface ManualTradePopupProps {
@@ -477,8 +478,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
     setMounted(true);
   }, []);
 
-  useEffect(() => {
-    const fetchEngineSnapshot = async () => {
+  usePolling(async () => {
       try {
         const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
         const data = await res.json();
@@ -584,32 +584,22 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
       } catch (err) {
         // Preserve last known state on transient errors; stale banner catches data age
       }
-    };
-    fetchEngineSnapshot();
-    const interval = setInterval(fetchEngineSnapshot, 3000);
-    return () => clearInterval(interval);
-  }, []);
+  }, 3000);
 
   // Narrow read-only poll of backend market-data health for tick-feed status only.
   // Separate from candle freshness; never blocks table rendering and tolerates the
   // pre-honest-fields backend shape (tickFeed simply absent → no tick-feed banner).
-  useEffect(() => {
-    let cancelled = false;
-    const fetchTickHealth = async () => {
-      try {
-        const res = await fetch('/api/v1/market-data/health?index=NIFTY');
-        const data = await res.json();
-        if (!cancelled && data && data.data) {
-          setTickHealth({ tickFeed: data.data.tickFeed, ws: data.data.ws });
-        }
-      } catch {
-        // ignore — keep last known tick-feed state; table rendering is unaffected
+  usePolling(async (isCancelled) => {
+    try {
+      const res = await fetch('/api/v1/market-data/health?index=NIFTY');
+      const data = await res.json();
+      if (!isCancelled() && data && data.data) {
+        setTickHealth({ tickFeed: data.data.tickFeed, ws: data.data.ws });
       }
-    };
-    fetchTickHealth();
-    const hInterval = setInterval(fetchTickHealth, 5000);
-    return () => { cancelled = true; clearInterval(hInterval); };
-  }, []);
+    } catch {
+      // ignore — keep last known tick-feed state; table rendering is unaffected
+    }
+  }, 5000);
 
   if (!mounted) {
 

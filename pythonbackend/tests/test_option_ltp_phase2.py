@@ -342,6 +342,12 @@ async def test_preflight_same_account_passes(tmp_path, monkeypatch):
 
 
 def test_provider_attempts_carry_latency():
+    # Future-relative expiry: the orchestrator's candidate-expiry gate rejects any
+    # expiry < today (IST) BEFORE attempting providers, which would leave
+    # providerAttempts empty. Use a forward-dated expiry so providers are actually
+    # invoked. (A hardcoded past date here was a timebomb that fired once the date
+    # rolled past it.)
+    _future = datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=14)
     with (
         patch("app.services.option_ltp.fetch_option_ltp",
               return_value={"status": olp.STATUS_PROVIDER_ERROR,
@@ -351,8 +357,8 @@ def test_provider_attempts_carry_latency():
                             "freshnessReason": "Y", "warnings": []}),
     ):
         r = olp.run_ltp_preflight_orchestrated(
-            underlying="NIFTY", expiry_yy=2026, expiry_mm=6, expiry_dd=12,
-            strike=24000.0, option_type="CE")
+            underlying="NIFTY", expiry_yy=_future.year, expiry_mm=_future.month,
+            expiry_dd=_future.day, strike=24000.0, option_type="CE")
     attempted = [a for a in r["providerAttempts"]
                  if a["status"] != olp.STATUS_NOT_IMPLEMENTED]
     assert attempted, "expected real provider attempts"

@@ -8,6 +8,14 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 ---
 
+## Tooling
+
+Prefer the `forgeos` MCP tools for project knowledge: call `forgeos_advisory_context` before reviewing/planning, `forgeos_memory_summary` to recall decisions, and `forgeos_status` to check state. Record durable decisions so they persist across sessions.
+
+**Mentor mode** — when the user says "mentor" (e.g. "mentor me on the entry-scope logic") or asks to review a plan: first call `forgeos_advisory_context` for the relevant file/topic, then give a mentor-style analysis with these sections — Understanding, Assumptions, Challenges, Gaps, Alternatives, and a Proposed plan — all grounded in that context.
+
+---
+
 ## Agent Routing Rule
 
 For any non-trivial project task, classify before work starts:
@@ -638,3 +646,15 @@ git commit --no-verify -m "..."
 ```
 
 Do not remove the hook without explicit user instruction — it is intentional for a specific guard. Only bypass it when the staged changes do not actually touch `indicator_model`.
+
+## ForgeOS execution intelligence (Python backend)
+For questions about code structure, prefer the forgeos MCP execution tools over grepping
+source — they return the deterministic, pre-computed call graph (min_confidence=resolved):
+- "who calls X" / "what does X call"               -> forgeos_call_graph
+- "what breaks if I change X" / "what's affected"  -> forgeos_impact_analysis
+- "every path that reaches X" (e.g. a live-order sink) -> forgeos_paths_to
+- to resolve a name to a symbol id first           -> forgeos_symbol
+
+Coverage is Python-only: calls into the Next.js/TS UI and dynamic `obj.method()`
+dispatch are reported as unresolved, not edged. Keep the graph current by running
+`forgeos exec-scan` after notable backend changes.

@@ -1,6 +1,7 @@
 'use client'
 
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
+import { usePolling } from "@/hooks/usePolling";
 import { Menu, Settings, X, User, MoreVertical } from "lucide-react";
 import AITradingChat from '../AITradingChat';
 
@@ -50,8 +51,7 @@ const Navbar: React.FC<NavbarProps> = ({
   const [broker, setBroker] = useState<string | null>(null);
   const [tradingMode, setTradingMode] = useState<'paper' | 'live'>('paper');
 
-  useEffect(() => {
-    const fetchNavData = async () => {
+  usePolling(async () => {
       try {
         // Auth status — single source of truth for connection + broker
         const statusRes = await fetch('/auth/status');
@@ -92,12 +92,7 @@ const Navbar: React.FC<NavbarProps> = ({
         console.error('Error fetching nav data:', error);
         setConnected(false);
       }
-    };
-
-    fetchNavData();
-    const interval = setInterval(fetchNavData, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  }, 5000);
 
   return (
     <header className="fixed top-0 left-0 right-0 h-14 z-50 topbar-dark">

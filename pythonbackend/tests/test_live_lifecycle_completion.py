@@ -3,6 +3,7 @@ opposite-side exit, readiness exit/fill evidence. Offline; no real broker call.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,8 +14,13 @@ from app.services import live_execution_service as les
 from app.services import live_readiness as rd
 from app.services.execution_service import ExecutionService
 from app.adapters import zerodha_live_adapter as zla
+from app.adapters import zerodha_resolver as zr
 from app.adapters import live_kill_switch as ks
 from app.adapters import broker_rate_limit as rl
+
+# Same resolver fixture + shape as test_live7a_t2b_order_builder.py (do not invent
+# a second mock contract): NIFTY/BANKNIFTY CE+PE, strike 24000, expiry 2026-06-23.
+FIXTURE = Path(__file__).parent / "fixtures" / "zerodha_instruments_min.csv"
 
 
 @pytest_asyncio.fixture
@@ -22,6 +28,12 @@ async def db_ready(tmp_path, monkeypatch):
     import db.database as dbase
     monkeypatch.setattr(dbase, "DB_PATH", tmp_path / "llc.db")
     await dbase.init_db()
+    from app.adapters.live_reconciliation import mark_reconciliation_clean
+    await mark_reconciliation_clean()
+    # LIVE-9A: safe risk limits so the runtime risk gate passes for ENTRY submits.
+    for _v, _x in (("LIVE_DAILY_MTM_LIMIT", "100000"), ("LIVE_DAILY_LOSS_LIMIT", "100000"),
+                   ("LIVE_MAX_LOTS_PER_ORDER", "10"), ("LIVE_MAX_OPEN_LIVE_ORDERS", "10")):
+        monkeypatch.setenv(_v, _x)
     return dbase
 
 
@@ -38,6 +50,11 @@ def _reset(monkeypatch):
 def _open(monkeypatch):
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # Point the resolver at the shared fixture master so the two-leg builder can
+    # resolve CE/PE tradingsymbols (same wiring as t2b's _svc).
+    monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
+    if hasattr(zr, "_MASTER_CACHE"):
+        zr._MASTER_CACHE.clear()
 
 
 class _Adapter:
@@ -133,8 +150,20 @@ class _LiveSend:
 
 
 def _runner(is_long):
-    strike = SimpleNamespace(ce_symbol="NIFTY2660923300CE", broker_symbol="NIFTY2660923300CE", is_long=is_long)
-    return SimpleNamespace(config=SimpleNamespace(execution_mode="LIVE", lot_size=65), strikes={"S3": strike})
+    # Current two-leg builder contract (matches test_live7a_t2b_order_builder._make_runner):
+    # strike needs strike_price + ce_close + pe_close + is_long; cfg needs index.value,
+    # expiry_yy/mm/dd, short.lots, long.lots, index_config.lot_size.
+    cfg = SimpleNamespace(
+        execution_mode="LIVE",
+        index=SimpleNamespace(value="NIFTY"),
+        expiry_yy=26, expiry_mm=6, expiry_dd=23,          # → 2026-06-23 (fixture)
+        short=SimpleNamespace(lots=2),
+        long=SimpleNamespace(lots=6),
+        index_config=SimpleNamespace(lot_size=65),
+    )
+    strike = SimpleNamespace(strike_price=24000.0, ce_close=210.0, pe_close=190.0,
+                             is_long=is_long)
+    return SimpleNamespace(config=cfg, strikes={"S3": strike})
 
 
 _EXIT = dict(trade_id="T1", label="S3", exit_price=72.0, exit_time="2026-06-18T10:05", exit_reason="SIGNAL", source=None)

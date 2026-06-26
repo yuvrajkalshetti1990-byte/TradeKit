@@ -536,8 +536,25 @@ class ZerodhaSendCapableAdapter:
         return {"ok": True, "fills": fills, "count": len(fills)}
 
     async def get_positions(self) -> dict[str, Any]:
-        # Not part of this phase — read NOT_IMPLEMENTED (no mutation, no broker call).
-        return {"ok": False, "error": "NOT_IMPLEMENTED"}
+        # LIVE-7C — read-only net position book (GET /portfolio/positions). No
+        # mutation; creds-gated like get_trades(). Returns normalized non-zero net
+        # positions as SimulatedBrokerPosition for the reconciliation engine.
+        from app.adapters.zerodha_readonly import (
+            fetch_kite_positions, kite_position_to_simulated,
+        )
+        creds = self._creds()
+        if not creds:
+            return {"ok": False, "error": "NO_REGISTRY_CREDS"}
+        api_key, access_token = creds
+        r = fetch_kite_positions(api_key=api_key, access_token=access_token,
+                                 http_get=self._http_get)
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error")}
+        data = r.get("data") or {}
+        net = data.get("net") if isinstance(data, dict) else (data or [])
+        positions = [kite_position_to_simulated(p) for p in (net or [])
+                     if (p.get("quantity") or 0) != 0]
+        return {"ok": True, "positions": positions, "count": len(positions)}
 
 
 # ════════════════════════════════════════════════════════════════════════════
