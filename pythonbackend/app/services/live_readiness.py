@@ -253,6 +253,41 @@ async def evaluate_live_readiness(
     }
 
 
+async def evaluate_exit_readiness(**kwargs: Any) -> dict[str, Any]:
+    """Minimal LIVE EXIT readiness (LIVE-13 P0). An exit REDUCES exposure and must
+    depend ONLY on the minimal conditions required to TRANSMIT a broker order, so an
+    SL/Target / square-off exit is never trapped mid-session.
+
+    Required (mirror submit_live_order's hard send gates + broker auth):
+      - mutationAllowed         (kill switch disengaged AND runtime capability)
+      - operatorCapabilityEnabled (LIVE-11B operator authorization)
+      - executionArmed          (server arm state)
+      - tokenValid + brokerSessionReady (broker session can authenticate the order)
+
+    NEVER blocks on entry-grade conditions: market-data freshness, day-open, risk
+    limits, static IP, instrument-master staleness, reconciliation, or in-flight
+    orders. Fail-closed: any required transmit condition unknown/false → not ready.
+    Reuses evaluate_live_readiness() evidence — entry readiness logic is unchanged."""
+    verdict = await evaluate_live_readiness(**kwargs)
+    ev = verdict.get("evidence", {})
+    blockers: list[str] = []
+    if ev.get("mutationAllowed") is not True:
+        blockers.append("EXIT_SEND_GATE_BLOCKED")        # kill switch / capability
+    if ev.get("operatorCapabilityEnabled") is not True:
+        blockers.append("EXIT_AUTHORIZATION_DISABLED")
+    if ev.get("executionArmed") is not True:
+        blockers.append("EXIT_NOT_ARMED")
+    if ev.get("tokenValid") is not True or ev.get("brokerSessionReady") is not True:
+        blockers.append("EXIT_BROKER_SESSION_INVALID")
+    return {
+        "exitReady": len(blockers) == 0,
+        "blockers": blockers,
+        "evidence": {k: ev.get(k) for k in (
+            "mutationAllowed", "operatorCapabilityEnabled", "executionArmed",
+            "tokenValid", "brokerSessionReady")},
+    }
+
+
 def _strategy_runner_has_no_direct_broker_send() -> bool:
     """True if strategy_runner.py does not import/reference a broker mutation
     path directly (it must go through the execution-service boundary)."""

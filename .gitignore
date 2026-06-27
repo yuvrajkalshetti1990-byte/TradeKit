@@ -80,10 +80,14 @@ pythonbackend/data/automation_settings.json
 # Runtime risk-config store (written by the Risk UI/API; machine-specific, not
 # source — committing it re-bakes dev-machine limits and shadows env in tests).
 pythonbackend/data/live_risk_config.json
-# Runtime LIVE operator-state stores (authorization + server arm; machine/operator
-# state written by the operator console — never source, never commit an armed/enabled state).
+# Runtime LIVE operator-state stores (authorization + server arm + selected execution
+# mode; machine/operator state written by the operator console — never source, never
+# commit an armed/enabled/LIVE-selected state; orchestrator defaults to PAPER when absent).
 pythonbackend/data/live_capability.json
 pythonbackend/data/live_execution_arm.json
+pythonbackend/data/execution_orchestrator.json
+# Local diagnostic dumps (day-open probes etc.) — runtime artifacts, not source.
+pythonbackend/scratch/logs/
 # Runtime proof artifact (written by scripts/m2_lifecycle_proof.py; not source).
 pythonbackend/data/m2_lifecycle_proof.json
 # Local IDE launcher helper (personal, machine-specific).

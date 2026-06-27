@@ -47,6 +47,12 @@ def _reset(monkeypatch):
     rl.reset_all_limiters()
 
 
+# LIVE-13: EXIT readiness reads transmit-evidence; an all-green readiness mock must
+# include it so evaluate_exit_readiness sees the send gates + broker session satisfied.
+_ALL_GREEN_EVIDENCE = {"mutationAllowed": True, "operatorCapabilityEnabled": True,
+                       "executionArmed": True, "tokenValid": True, "brokerSessionReady": True}
+
+
 def _open(monkeypatch):
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
@@ -188,7 +194,7 @@ async def test_exit_blocked_by_readiness_default(db_ready, force_live):
 
 @pytest.mark.asyncio
 async def test_exit_short_entry_uses_buy(db_ready, monkeypatch, force_live):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": [], "evidence": _ALL_GREEN_EVIDENCE}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _open(monkeypatch)
     live = _LiveSend()
@@ -199,7 +205,7 @@ async def test_exit_short_entry_uses_buy(db_ready, monkeypatch, force_live):
 
 @pytest.mark.asyncio
 async def test_exit_long_entry_uses_sell(db_ready, monkeypatch, force_live):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": [], "evidence": _ALL_GREEN_EVIDENCE}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _open(monkeypatch)
     live = _LiveSend()

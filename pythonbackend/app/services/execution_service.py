@@ -61,9 +61,18 @@ class ExecutionService:
 
     # ── LIVE (dormant / fail-closed) ─────────────────────────────────────────
     async def _readiness_ok(self) -> tuple[bool, list[str]]:
+        """ENTRY readiness — the full entry-grade gate (unchanged)."""
         from app.services.live_readiness import evaluate_live_readiness
         verdict = await evaluate_live_readiness()
         return bool(verdict.get("strategyRunnerLiveAllowed")), list(verdict.get("blockers", []))
+
+    async def _exit_readiness_ok(self) -> tuple[bool, list[str]]:
+        """EXIT readiness — minimal transmit conditions only (LIVE-13 P0). Never
+        blocked by entry-grade conditions, so an open position can always be closed
+        as long as the broker order can be transmitted."""
+        from app.services.live_readiness import evaluate_exit_readiness
+        verdict = await evaluate_exit_readiness()
+        return bool(verdict.get("exitReady")), list(verdict.get("blockers", []))
 
     def _result(self, accepted: bool, code: str, message: str, raw: dict | None = None) -> Any:
         # Same OrderResult type the PaperExecutionAdapter returns (models, not
@@ -203,8 +212,15 @@ class ExecutionService:
     async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
-        partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon)."""
-        ok, blockers = await self._readiness_ok()
+        partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
+
+        ENTRY uses the full entry-grade readiness gate; EXIT uses the minimal
+        transmit-only readiness (LIVE-13 P0) so an open position is never trapped by
+        entry-grade conditions (stale market data, day-open, risk, in-flight, ...)."""
+        if str(intent).upper() == "EXIT":
+            ok, blockers = await self._exit_readiness_ok()
+        else:
+            ok, blockers = await self._readiness_ok()
         if not ok:
             logger.warning("SR_LIVE_%s_BLOCKED | readiness NO-GO | blockers=%s", intent, blockers)
             return self._result(False, "LIVE_NOT_READY",

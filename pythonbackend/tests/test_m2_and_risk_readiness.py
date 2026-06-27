@@ -154,15 +154,15 @@ async def test_live_exit_blocked_by_readiness_default(db_ready, force_live):
 
 @pytest.mark.asyncio
 async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkeypatch, force_live):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
-    monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
+    # Defense-in-depth: even if EXIT readiness is bypassed/green, the submit-boundary
+    # kill switch (engaged by default here) remains the hard backstop — the exit legs
+    # are blocked at gate 1 and the adapter is never reached.
+    async def _exit_ready(**k): return {"exitReady": True, "blockers": []}
+    monkeypatch.setattr("app.services.live_readiness.evaluate_exit_readiness", _exit_ready)
     _wire_resolver(monkeypatch)
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)
-    # Two-leg path: both legs blocked at the kill-switch gate → LIVE_SEND_BLOCKED
-    # with the per-leg reason in the message (the old top-level raw["reason"] shape
-    # no longer applies). Adapter never reached → no calls.
     assert r.accepted is False and "KILL_SWITCH" in r.message and live.calls == []
 
 
@@ -170,11 +170,12 @@ async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkey
 async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkeypatch, force_live):
     # Exit is now an OPPOSITE-SIDE order (place), not a cancel (LIVE lifecycle
     # completion). Short entry (is_long False) exits with a BUY place.
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
-    monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
+    # EXIT readiness is transmit-minimal (LIVE-13); mock it green and open the submit
+    # gates so the exit reaches the opposite-side place.
+    async def _exit_ready(**k): return {"exitReady": True, "blockers": []}
+    monkeypatch.setattr("app.services.live_readiness.evaluate_exit_readiness", _exit_ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
-    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
     monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _wire_resolver(monkeypatch)
     live = _LiveSend()

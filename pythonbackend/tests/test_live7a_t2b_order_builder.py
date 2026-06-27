@@ -155,6 +155,7 @@ async def test_partial_exit_fail_closed(monkeypatch):
     async def _ok(self=None):
         return True, []
     monkeypatch.setattr(svc, "_readiness_ok", _ok)
+    monkeypatch.setattr(svc, "_exit_readiness_ok", _ok)   # LIVE-13: exit uses minimal readiness
 
     async def _fake_submit(leg):
         if leg["leg"] == "CE":

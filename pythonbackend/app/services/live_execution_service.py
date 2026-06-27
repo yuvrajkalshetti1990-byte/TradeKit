@@ -97,19 +97,28 @@ async def submit_live_order(
     if not get_rate_limiter(broker).allow():
         return _blocked(action, "RATE_LIMITED")
 
+    # Intent drives the risk-INCREASING vs risk-REDUCING gating below. Absent →
+    # ENTRY (fail-closed). An EXIT reduces exposure and must NEVER be trapped by a
+    # concurrency/in-flight state or a risk limit; the duplicate guard (gate 5) still
+    # applies so a re-sent identical exit is suppressed.
+    intent = str(order.get("intent", "ENTRY")).upper()
+
     # 4) DB submit / in-flight gate (LIVE-7A T2D: straddle-group-aware — the sibling
-    # leg of the SAME straddle action does not count as a concurrent order).
-    from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
-    gate = await is_new_live_submit_blocked(
-        broker=broker, execution_account_id=execution_account_id,
-        straddle_group_id=order.get("straddle_group_id"))
-    if gate["blocked"]:
-        return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
+    # leg of the SAME straddle action does not count as a concurrent order). ENTRY
+    # only — an EXIT must transmit even while another order is in-flight or
+    # reconciliation is required, or an open position could not be closed (LIVE-13 P0).
+    if intent != "EXIT":
+        from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
+        gate = await is_new_live_submit_blocked(
+            broker=broker, execution_account_id=execution_account_id,
+            straddle_group_id=order.get("straddle_group_id"))
+        if gate["blocked"]:
+            return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
 
     # 4b) Runtime risk enforcement (LIVE-9A) — fail-closed; before any broker send.
     # Enforced for risk-INCREASING orders (ENTRY) only; an EXIT reduces exposure and
-    # must NEVER be risk-blocked. intent absent → treated as ENTRY (fail-closed).
-    if str(order.get("intent", "ENTRY")).upper() != "EXIT":
+    # must NEVER be risk-blocked.
+    if intent != "EXIT":
         from app.services.live_risk_enforcement import evaluate_runtime_risk
         risk = await evaluate_runtime_risk(
             straddle_group_id=order.get("straddle_group_id"),
