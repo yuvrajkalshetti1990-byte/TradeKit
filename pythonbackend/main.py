@@ -16,6 +16,10 @@ from app.routes.market_data_health_routes import router as market_data_health_ro
 from app.routes.broker_readiness_routes import router as broker_readiness_router
 from app.routes.live_readiness_routes import router as live_readiness_router
 from app.routes.live_risk_routes import router as live_risk_router
+from app.routes.live_capability_routes import router as live_capability_router
+from app.routes.system_info_routes import router as system_info_router
+from app.routes.live_execution_arm_routes import router as live_execution_arm_router
+from app.routes.live_execution_mode_routes import router as live_execution_mode_router
 from app.routes.broker_account_routes import router as broker_account_router
 from app.routes.symbol_validate_routes import router as symbol_validate_router
 from app.routes.auto_strike_routes import router as auto_strike_router
@@ -105,6 +109,10 @@ app.include_router(market_data_health_router)
 app.include_router(broker_readiness_router)
 app.include_router(live_readiness_router)
 app.include_router(live_risk_router)
+app.include_router(live_capability_router)
+app.include_router(system_info_router)
+app.include_router(live_execution_arm_router)
+app.include_router(live_execution_mode_router)
 app.include_router(broker_account_router)
 app.include_router(symbol_validate_router)
 app.include_router(auto_strike_router)

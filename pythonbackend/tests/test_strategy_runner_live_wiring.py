@@ -141,6 +141,8 @@ async def test_live_entry_blocked_duplicate(db_ready, monkeypatch):
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _use_fixture_master(monkeypatch)
     import db.live_models as lm
     # Two-leg: seed a terminal duplicate for BOTH legs' correlation ids so BOTH legs
@@ -167,6 +169,8 @@ async def test_live_entry_all_green_reaches_mock_send_only(db_ready, monkeypatch
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _use_fixture_master(monkeypatch)
     live = _LiveSendAdapter()
     svc = ExecutionService(_runner("LIVE", live_send=live), live_send_adapter=live)
@@ -183,21 +187,21 @@ def test_capability_helper_prod_false():
 
 
 def test_capability_helper_env_false_blocks(monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
     # env not enabled → still false
     assert zla.is_live_send_capability_available(kill_switch_disengaged=True) is False
 
 
 def test_capability_helper_all_green_true(monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
-    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
     assert zla.is_live_send_capability_available(kill_switch_disengaged=True) is True
 
 
 def test_capability_constant_remains_false_after_reload():
     import importlib
     importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 # ── Invariants ───────────────────────────────────────────────────────────────

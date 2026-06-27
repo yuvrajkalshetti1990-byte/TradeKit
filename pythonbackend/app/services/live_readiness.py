@@ -46,24 +46,39 @@ async def evaluate_live_readiness(
     evidence: dict[str, Any] = {}
 
     # ── Hard internal gates (read from code/runtime state) ───────────────────
-    from app.adapters.zerodha_live_adapter import (
-        LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled,
-    )
+    from app.adapters.zerodha_live_adapter import is_live_execution_available
+    from app.services.live_execution_arm import is_execution_armed
     from app.adapters.live_kill_switch import is_broker_mutation_allowed, is_engaged
 
-    evidence["liveSendCapabilityImplemented"] = LIVE_SEND_CAPABILITY_IMPLEMENTED
-    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+    # Runtime Technical Capability (LIVE-12) — derived from execution-pipeline health.
+    cap_available = is_live_execution_available()
+    evidence["liveSendCapabilityImplemented"] = cap_available
+    if not cap_available:
         blockers.append("CAPABILITY_NOT_IMPLEMENTED")
 
-    evidence["zerodhaLiveExecutionEnabled"] = _zerodha_live_execution_enabled()
-    if not _zerodha_live_execution_enabled():
-        blockers.append("LIVE_ENV_GATE_OFF")
+    # Server arm state (LIVE-12) — replaces the old env gate; persisted + UI-controlled.
+    armed = is_execution_armed()
+    evidence["executionArmed"] = armed
+    if not armed:
+        blockers.append("EXECUTION_NOT_ARMED")
 
     mutation_allowed, ks_reason = is_broker_mutation_allowed()
     evidence["killSwitchEngaged"] = is_engaged()
     evidence["mutationAllowed"] = mutation_allowed
     if not mutation_allowed:
         blockers.append(f"KILL_SWITCH:{ks_reason}")
+
+    # ── Operator-controlled capability (LIVE-11B) — operational evidence only ──
+    # Readiness reflects only TECHNICAL readiness. The operator capability switch is
+    # an authorization concern, NOT a technical gate, so it is surfaced as evidence
+    # (and displayed in Broker Readiness) but does NOT add a readiness blocker. The
+    # submit boundary is where it is enforced. Fail-closed read: error → disabled.
+    try:
+        from app.services.live_capability import is_capability_enabled
+        operator_capability = is_capability_enabled()
+    except Exception:
+        operator_capability = False
+    evidence["operatorCapabilityEnabled"] = operator_capability
 
     # ── DB clean (no active / UNKNOWN / recon live orders) ───────────────────
     from app.services.live_lifecycle_runtime import scan_in_flight_live_orders

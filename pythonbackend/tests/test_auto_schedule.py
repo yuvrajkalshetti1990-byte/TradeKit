@@ -341,7 +341,7 @@ async def test_active_trade_blocks_apply(monkeypatch):
 
 def test_capability_unchanged():
     from app.adapters import zerodha_live_adapter as zla
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────

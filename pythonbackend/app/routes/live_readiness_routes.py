@@ -23,9 +23,8 @@ async def live_readiness() -> dict[str, Any]:
     """Structured LIVE readiness for display. Default NO-GO. Read-only."""
     from app.services.live_readiness import evaluate_live_readiness
     from app.adapters.live_kill_switch import is_engaged, is_broker_mutation_allowed
-    from app.adapters.zerodha_live_adapter import (
-        LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled,
-    )
+    from app.adapters.zerodha_live_adapter import is_live_execution_available
+    from app.services.live_execution_arm import is_execution_armed
 
     # Source live-engine facts (fail-closed: any exception leaves None = blocker).
     # market_data_fresh: last_data_received_at within 360s of now.
@@ -75,8 +74,17 @@ async def live_readiness() -> dict[str, Any]:
     # Top-level convenience flags for the read-only UI panel (also in evidence).
     verdict["killSwitchEngaged"] = is_engaged()
     verdict["killSwitchReason"] = ks_reason
-    verdict["capabilityImplemented"] = LIVE_SEND_CAPABILITY_IMPLEMENTED
-    verdict["liveEnvEnabled"] = _zerodha_live_execution_enabled()
+    verdict["capabilityImplemented"] = is_live_execution_available()
+    # executionArmed is the persisted server arm state (LIVE-12). liveEnvEnabled is
+    # kept as a back-compat alias (now means "armed") for existing UI consumers.
+    _armed = is_execution_armed()
+    verdict["executionArmed"] = _armed
+    verdict["liveEnvEnabled"] = _armed
+    # LIVE-11B — operator capability record (read-only display for the UI panel).
+    from app.services.live_capability import load_capability
+    cap = load_capability()
+    verdict["operatorCapabilityEnabled"] = cap["enabled"]
+    verdict["operatorCapability"] = cap
     # Execution mode is owned per-runner (/strategy/status); LIVE is gate-blocked.
     verdict["executionMode"] = "PAPER"
     return {"status": "success", "data": verdict}

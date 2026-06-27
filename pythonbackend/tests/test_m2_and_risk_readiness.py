@@ -83,8 +83,8 @@ async def test_risk_evidence_present(db_ready):
 
 @pytest.mark.asyncio
 async def test_all_green_incl_risk_ready_mock_only(db_ready, monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
-    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
     ks.disengage_kill_switch(operator="yuvi", reason="mock")
     r = await rd.evaluate_live_readiness(
         token_valid=True, broker_session_ready=True, static_ipv4_ok=True,
@@ -94,9 +94,9 @@ async def test_all_green_incl_risk_ready_mock_only(db_ready, monkeypatch):
         max_lots_per_order_configured=True, max_open_live_orders_configured=True,
         daily_loss_limit_configured=True, instrument_master_ready=True)
     assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
-    import importlib
-    importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    # the REAL persisted arm state is unchanged outside the patch (prod stays disarmed)
+    from app.services.live_execution_arm import load_arm_state
+    assert load_arm_state()["armed"] is False
 
 
 # ════════════ P3 — LIVE exit path ════════════
@@ -167,6 +167,8 @@ async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkey
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _wire_resolver(monkeypatch)
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)

@@ -704,6 +704,23 @@ def update_routing(payload: dict[str, Any]) -> dict[str, Any]:
         return merged
 
 
+def set_strategy_execution_mode(mode: str) -> dict[str, Any]:
+    """LIVE-12 — set ONLY strategyExecutionMode (PAPER or LIVE). The general
+    update_routing keeps blocking LIVE for QTP/Manual; the strategy mode is the
+    operator-orchestrated LIVE switch and is allowed here. Single state — writes the
+    same routing store. Does NOT enable any gate by itself; the full LIVE chain
+    (capability, arm, kill switch, readiness, …) still applies before any order."""
+    m = str(mode).strip().upper()
+    if m not in EXECUTION_MODES:
+        raise RegistryError("strategyExecutionMode must be PAPER or LIVE.")
+    with _lock:
+        data = _load()
+        data["routing"]["strategyExecutionMode"] = m
+        _save(data)
+        logger.warning("STRATEGY_EXECUTION_MODE_SET mode=%s", m)
+        return data["routing"]
+
+
 # ── Public API: PAPER ownership propagation (BA-3, read-only) ───────────────
 # Maps a trade-origin role to the routing keys + account role flag it owns.
 _ROLE_TO_BROKER_KEY = {

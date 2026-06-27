@@ -178,4 +178,4 @@ def test_capability_still_false():
     import importlib
     from app.adapters import zerodha_live_adapter as zla
     importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False

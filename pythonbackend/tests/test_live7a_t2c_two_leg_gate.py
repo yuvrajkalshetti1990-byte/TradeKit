@@ -141,6 +141,8 @@ async def test_two_leg_entry_both_legs_pass_after_t2d(db_ready, monkeypatch):
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", _FIXTURE)
 
     adapter = _AckAdapter()

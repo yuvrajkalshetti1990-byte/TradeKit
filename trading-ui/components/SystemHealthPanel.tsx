@@ -108,6 +108,7 @@ interface LiveReadiness {
   manualCliAllowed?: boolean;
   killSwitchEngaged?: boolean;
   capabilityImplemented?: boolean;
+  operatorCapabilityEnabled?: boolean;
   liveEnvEnabled?: boolean;
   executionMode?: string;
   blockers?: string[];
@@ -560,6 +561,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
             config keys: {Object.keys(readiness.config).join(', ') || '—'}
           </div>
         )}
+
       </section>
 
       {/* LIVE Readiness — backend (GET /api/v1/live/readiness) is the single
@@ -599,6 +601,8 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
               <KV k="strategyRunnerLiveAllowed" v={fmtBool(liveReadiness.strategyRunnerLiveAllowed)} />
               <KV k="manualCliAllowed" v={fmtBool(liveReadiness.manualCliAllowed)} />
               <KV k="capabilityImplemented" v={fmtBool(liveReadiness.capabilityImplemented)} />
+              <KV k="operatorCapabilityEnabled" v={fmtBool(liveReadiness.operatorCapabilityEnabled)}
+                  tone={liveReadiness.operatorCapabilityEnabled ? 'bad' : undefined} />
               <KV k="liveEnvEnabled" v={fmtBool(liveReadiness.liveEnvEnabled)} />
               <KV k="killSwitchEngaged" v={fmtBool(liveReadiness.killSwitchEngaged)} />
               <KV k="liveReady" v={fmtBool(liveReadiness.liveReady)} />

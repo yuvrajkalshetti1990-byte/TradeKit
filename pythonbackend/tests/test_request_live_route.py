@@ -105,7 +105,7 @@ async def test_mocked_all_green_approves_mode_no_order():
 
 def test_production_capability_false_blocks():
     from app.adapters import zerodha_live_adapter as zla
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 def test_config_and_routing_still_block_live():

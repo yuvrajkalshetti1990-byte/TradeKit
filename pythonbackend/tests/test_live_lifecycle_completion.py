@@ -50,6 +50,8 @@ def _reset(monkeypatch):
 def _open(monkeypatch):
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     # Point the resolver at the shared fixture master so the two-leg builder can
     # resolve CE/PE tradingsymbols (same wiring as t2b's _svc).
     monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", FIXTURE)
@@ -223,4 +225,4 @@ async def test_readiness_exposes_exit_and_fill_evidence(db_ready):
 def test_capability_still_false():
     import importlib
     importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
