@@ -151,6 +151,13 @@ class _LiveSend:
     async def cancel_order(self, boid): self.calls.append(("cancel", boid)); return {"cancelled": True}
 
 
+@pytest.fixture
+def force_live(monkeypatch):
+    """LIVE-13 — routing now reads the orchestrator's EFFECTIVE mode (single source of
+    truth). Force it LIVE so the ExecutionService LIVE exit branch is exercised."""
+    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+
+
 def _runner(is_long):
     # Current two-leg builder contract (matches test_live7a_t2b_order_builder._make_runner):
     # strike needs strike_price + ce_close + pe_close + is_long; cfg needs index.value,
@@ -172,7 +179,7 @@ _EXIT = dict(trade_id="T1", label="S3", exit_price=72.0, exit_time="2026-06-18T1
 
 
 @pytest.mark.asyncio
-async def test_exit_blocked_by_readiness_default(db_ready):
+async def test_exit_blocked_by_readiness_default(db_ready, force_live):
     live = _LiveSend()
     svc = ExecutionService(_runner(False), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT)
@@ -180,7 +187,7 @@ async def test_exit_blocked_by_readiness_default(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_exit_short_entry_uses_buy(db_ready, monkeypatch):
+async def test_exit_short_entry_uses_buy(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _open(monkeypatch)
@@ -191,7 +198,7 @@ async def test_exit_short_entry_uses_buy(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_exit_long_entry_uses_sell(db_ready, monkeypatch):
+async def test_exit_long_entry_uses_sell(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _open(monkeypatch)
@@ -202,7 +209,7 @@ async def test_exit_long_entry_uses_sell(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_exit_ack_no_fill(db_ready, monkeypatch):
+async def test_exit_ack_no_fill(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _open(monkeypatch)

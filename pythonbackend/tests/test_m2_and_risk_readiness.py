@@ -115,6 +115,13 @@ class _LiveSend:
     async def cancel_order(self, boid): self.calls.append(("cancel", boid)); return {"cancelled": True}
 
 
+@pytest.fixture
+def force_live(monkeypatch):
+    """LIVE-13 — routing now reads the orchestrator's EFFECTIVE mode (single source of
+    truth). Force it LIVE so the ExecutionService LIVE branch is exercised."""
+    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+
+
 def _runner(mode="LIVE"):
     # Two-leg builder contract (matches t2b _make_runner): populated S3 strike +
     # cfg index/expiry/lots/index_config. Was strikes={} (pre-T2B) → STRIKE_PRICE_UNAVAILABLE.
@@ -138,7 +145,7 @@ _EXIT_KW = dict(trade_id="T1", label="S3", exit_price=72.0,
 
 
 @pytest.mark.asyncio
-async def test_live_exit_blocked_by_readiness_default(db_ready):
+async def test_live_exit_blocked_by_readiness_default(db_ready, force_live):
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)
@@ -146,7 +153,7 @@ async def test_live_exit_blocked_by_readiness_default(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkeypatch):
+async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _wire_resolver(monkeypatch)
@@ -160,7 +167,7 @@ async def test_live_exit_blocked_by_kill_switch_after_readiness(db_ready, monkey
 
 
 @pytest.mark.asyncio
-async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkeypatch):
+async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkeypatch, force_live):
     # Exit is now an OPPOSITE-SIDE order (place), not a cancel (LIVE lifecycle
     # completion). Short entry (is_long False) exits with a BUY place.
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}

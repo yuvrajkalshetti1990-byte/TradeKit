@@ -802,8 +802,9 @@ def _broker_has_token(broker: str) -> bool:
             import app.models.fyers_model as fm
             return fm._access_token is not None
         if broker == "ZERODHA":
-            import app.models.zerodha_model as zm
-            return getattr(zm, "_access_token", None) is not None
+            # LIVE-13 — Zerodha token presence comes from the registry (single source
+            # of truth); the legacy file token (zerodha_model._access_token) was removed.
+            return zerodha_connected()
     except Exception:
         return False
     return False  # DHAN has no runtime model yet

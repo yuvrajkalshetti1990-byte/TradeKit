@@ -171,7 +171,14 @@ async def test_partial_exit_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_both_legs_sent_success(monkeypatch):
-    svc = _svc(monkeypatch, _make_runner())
+    runner = _make_runner()
+    # LIVE-13: after both legs ACK, _live_entry creates the strategy trade row via the
+    # SAME PAPER persistence path and returns THAT trade result. Provide a paper adapter.
+    class _PaperOk:
+        async def open_strategy_trade(self, **kw):
+            return SimpleNamespace(accepted=True, order_id="TID-1", raw={"trade_id": "TID-1"})
+    runner.paper_execution_adapter = _PaperOk()
+    svc = _svc(monkeypatch, runner)
 
     async def _ok(self=None):
         return True, []
@@ -183,8 +190,8 @@ async def test_both_legs_sent_success(monkeypatch):
     monkeypatch.setattr(svc, "_submit_leg", _fake_submit)
 
     res = await svc._live_entry(label="S3", current_time="T")
-    assert res.accepted is True
-    assert len(res.raw.get("legs", [])) == 2
+    # New contract: _live_entry returns the strategy trade result (row created after ACK).
+    assert res.accepted is True and res.order_id == "TID-1"
 
 
 # ── LIVE-still-blocked proof (real readiness NO-GO, no monkeypatch) ──────────

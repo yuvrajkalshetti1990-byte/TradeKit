@@ -639,6 +639,22 @@ async def get_live_orders_for_trade(trade_id: str) -> list[dict[str, Any]]:
             return [dict(r) for r in await cursor.fetchall()]
 
 
+async def set_live_order_trade_id(live_order_id: str, trade_id: str) -> bool:
+    """LIVE-13 — attach a live_orders row to its strategy trade (storage-only join).
+    Deliberately does NOT go through the status-transition guard (it changes no
+    status), so it can be called after the trade row is created post-ACK. Returns
+    True when a row was updated."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            "UPDATE live_orders SET trade_id = ?, updated_at = ? WHERE id = ?",
+            (trade_id, _now_iso(), live_order_id),
+        )
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
 async def get_open_live_orders() -> list[dict[str, Any]]:
     """Return live_orders that are not in a terminal state."""
     from db.database import get_db_connection

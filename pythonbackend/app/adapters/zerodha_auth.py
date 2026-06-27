@@ -92,19 +92,19 @@ def _default_http_get(url: str, headers: dict[str, str]) -> tuple[int, dict[str,
 
 
 def _extract_creds(account: dict[str, Any]) -> tuple[str | None, str | None]:
-    """api_key + access_token from the account, with safe fallbacks.
+    """api_key + access_token from the Broker Registry account ONLY.
 
-    access_token may be stored on the account (tokenRef/accessToken) or, if the
-    account is the live-connected Zerodha account, available in zerodha_model.
+    LIVE-13 (Finding 5) — token-source convergence. The legacy fallback to
+    ``zerodha_model._access_token`` (the ``zerodha-token.json`` file) was REMOVED:
+    it allowed the preflight/readiness validator to certify a session on the legacy
+    file token while the order-submit path (``ZerodhaSendCapableAdapter`` →
+    ``get_readonly_zerodha_creds`` → the registry account's stored token) would NOT
+    use that token — a token-source divergence (preflight VALID, order would not run
+    on the same credential). Preflight now validates ONLY the registry account's own
+    token, so preflight and order share a single source of truth (the registry).
     """
     api_key = account.get("apiKey")
     access_token = account.get("accessToken") or account.get("tokenRef")
-    if not access_token:
-        try:
-            import app.models.zerodha_model as zm
-            access_token = getattr(zm, "_access_token", None)
-        except Exception:
-            access_token = None
     return api_key, access_token
 
 

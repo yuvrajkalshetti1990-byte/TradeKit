@@ -1,0 +1,205 @@
+"""LIVE-13 — Fill → strategy-trade → P&L bridge.
+
+The execution path creates a strategy ``trades`` row at entry ACK and the broker's
+real fills arrive asynchronously (ingested into ``broker_fills`` by the order poller).
+This module is the ONLY place that turns confirmed fills into strategy-position truth:
+
+  * ENTRY confirmation — when BOTH entry legs are FILLED, set the trade's entry price
+    to the combined broker fill average (never the LTP estimate used at ACK time).
+  * EXIT booking      — when BOTH exit legs are FILLED, compute realized P&L from the
+    actual entry vs exit fills (``live_fill_pnl.compute_gross_pnl``), book it into
+    ``trade.realized_pnl`` + ``strike.banked`` + ``record_trade_exit``, and clear
+    ``strike.current_trade_id``.
+
+``broker_fills`` is the sole source of fill qty/price — the LTP-based ``close_trade``
+formula is NOT used for LIVE. Entry vs exit legs are distinguished by the
+``straddle_group_id`` ("…_ENTRY_…" / "…_EXIT_…"); CE/PE legs by the ``correlation_id``
+suffix. Idempotent: a trade is booked at most once (``record_trade_exit`` removes it
+from ``active_trades``). Read-only against the broker — fills are already in the DB.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _leg_of(order: dict[str, Any]) -> str:
+    """CE / PE for a live_orders row (from correlation_id suffix, then broker_symbol)."""
+    corr = str(order.get("correlation_id") or "")
+    if corr.endswith("_CE"):
+        return "CE"
+    if corr.endswith("_PE"):
+        return "PE"
+    sym = str(order.get("broker_symbol") or "").upper()
+    if sym.endswith("CE"):
+        return "CE"
+    if sym.endswith("PE"):
+        return "PE"
+    return order.get("id", "")  # unique fallback so legs never collide
+
+
+def _intent_of(order: dict[str, Any]) -> str:
+    gid = str(order.get("straddle_group_id") or "")
+    if "_EXIT_" in gid:
+        return "EXIT"
+    if "_ENTRY_" in gid:
+        return "ENTRY"
+    return "UNKNOWN"
+
+
+async def _all_filled(orders: list[dict[str, Any]]) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """(both legs FILLED?, {leg: fill_summary}). Status derived from broker_fills."""
+    from app.services.live_fill_pnl import live_order_fill_summary
+    summaries: dict[str, dict[str, Any]] = {}
+    for o in orders:
+        summaries[_leg_of(o)] = await live_order_fill_summary(o["id"])
+    ok = bool(summaries) and all(s.get("status") == "FILLED" for s in summaries.values())
+    return ok, summaries
+
+
+def _strike_for(runner: Any, trade: Any):
+    try:
+        from app.strategy.types import StrikeLabel
+        return runner.strikes.get(StrikeLabel(trade.strike_label))
+    except Exception:
+        return None
+
+
+async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
+    """Reconcile one LIVE strategy trade against its broker fills. Idempotent; returns
+    a small action summary. Never raises."""
+    try:
+        from app.strategy.types import TradeSource
+        if getattr(trade, "source", None) != TradeSource.LIVE:
+            return {"action": "skip", "reason": "not_live"}
+    except Exception:
+        return {"action": "skip", "reason": "type_error"}
+
+    from db.live_models import get_live_orders_for_trade
+    orders = await get_live_orders_for_trade(trade.trade_id)
+    if not orders:
+        return {"action": "skip", "reason": "no_live_orders"}
+
+    entry = [o for o in orders if _intent_of(o) == "ENTRY"]
+    exits = [o for o in orders if _intent_of(o) == "EXIT"]
+    actions: list[str] = []
+
+    # ── ENTRY confirmation: lock entry price to combined broker fill average ──────
+    if entry and not getattr(trade, "_live_entry_confirmed", False):
+        filled, summaries = await _all_filled(entry)
+        if filled:
+            combined = round(sum(float(s.get("avg_fill_price") or 0) for s in summaries.values()), 2)
+            if combined > 0:
+                trade.entry_price = combined
+            trade._live_entry_confirmed = True
+            await _persist_trade(trade, status="ACTIVE")
+            logger.warning("LIVE_ENTRY_FILL_CONFIRMED | trade=%s | entryPrice=%s", trade.trade_id, combined)
+            actions.append("entry_confirmed")
+
+    # ── EXIT booking: realized P&L from actual fills, then close the trade row ─────
+    if exits and trade in getattr(runner.state, "active_trades", []):
+        filled, exit_summaries = await _all_filled(exits)
+        if filled:
+            await _book_live_close(runner, trade, entry, exits, exit_summaries)
+            actions.append("exit_booked")
+
+    return {"action": "reconciled", "trade_id": trade.trade_id, "did": actions} if actions \
+        else {"action": "noop", "trade_id": trade.trade_id}
+
+
+async def _book_live_close(runner: Any, trade: Any, entry: list[dict[str, Any]],
+                           exits: list[dict[str, Any]],
+                           exit_summaries: dict[str, dict[str, Any]]) -> None:
+    """Close a LIVE trade using fill-based realized P&L (per-leg, summed CE+PE)."""
+    from app.services.live_fill_pnl import compute_gross_pnl, fills_for_order
+    from app.strategy.trade_state import record_trade_exit
+
+    entry_by_leg = {_leg_of(o): o for o in entry}
+    exit_by_leg = {_leg_of(o): o for o in exits}
+    entry_side = "SELL" if getattr(trade, "is_short", not getattr(trade, "is_long", False)) else "BUY"
+
+    total_pnl = 0.0
+    for leg, exit_o in exit_by_leg.items():
+        ent_o = entry_by_leg.get(leg)
+        if ent_o is None:
+            logger.error("LIVE_EXIT_BOOK_LEG_UNMATCHED | trade=%s | leg=%s — skipping leg P&L",
+                         trade.trade_id, leg)
+            continue
+        ent_fills = await fills_for_order(ent_o["id"])
+        ext_fills = await fills_for_order(exit_o["id"])
+        try:
+            res = compute_gross_pnl(ent_fills, ext_fills, entry_side=entry_side)
+            total_pnl += float(res.get("gross_pnl") or 0.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("LIVE_EXIT_BOOK_PNL_ERROR | trade=%s | leg=%s | %s",
+                         trade.trade_id, leg, type(exc).__name__)
+
+    exit_combined = round(sum(float(s.get("avg_fill_price") or 0) for s in exit_summaries.values()), 2)
+    now = datetime.now(_IST)
+    lot_size = getattr(getattr(runner, "_index_config", None), "lot_size", 0) or 25
+
+    trade.exit_price = exit_combined
+    trade.exit_time = now
+    trade.exit_reason = getattr(trade, "_live_exit_reason", None) or "LIVE_EXIT"
+    trade.realized_pnl = round(total_pnl, 2)
+    trade.floating_pnl = 0.0
+
+    strike = _strike_for(runner, trade)
+    if strike is not None:
+        strike.banked += (trade.realized_pnl or 0.0) / ((trade.lots or 1) * lot_size)
+
+    await record_trade_exit(runner.state, trade, now.strftime("%Y-%m-%d"),
+                            session_id=getattr(runner, "session_id", None))
+    if strike is not None:
+        strike.current_trade_id = None
+
+    logger.warning("LIVE_EXIT_FILL_BOOKED | trade=%s | exitPrice=%s | realizedPnl=%s (from broker fills)",
+                   trade.trade_id, exit_combined, trade.realized_pnl)
+
+
+async def _persist_trade(trade: Any, *, status: str) -> None:
+    try:
+        from db.models import save_trade
+        date_str = ""
+        if getattr(trade, "entry_time", None) is not None:
+            try:
+                date_str = trade.entry_time.strftime("%Y-%m-%d")
+            except Exception:
+                date_str = ""
+        await save_trade(trade, status=status, date_str=date_str)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("LIVE_TRADE_PERSIST_FAILED | trade=%s | %s",
+                       getattr(trade, "trade_id", "?"), type(exc).__name__)
+
+
+async def reconcile_all_pending(runner: Any = None) -> dict[str, Any]:
+    """Reconcile every LIVE trade currently tracked by the runner. Safe to call
+    repeatedly (idempotent per trade). Returns counts. Never raises."""
+    if runner is None:
+        try:
+            from app.strategy.strategy_runner import get_runner
+            from app.services import automation_settings as au
+            from app.strategy.types import IndexType
+            idx = IndexType(str(au.load_settings().get("defaultIndex", "NIFTY")))
+            runner = get_runner(idx)
+        except Exception:
+            runner = None
+    if runner is None:
+        return {"reconciled": 0, "reason": "no_runner"}
+
+    reconciled = 0
+    for trade in list(getattr(runner.state, "active_trades", [])):
+        try:
+            res = await reconcile_trade(runner, trade)
+            if res.get("action") == "reconciled":
+                reconciled += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LIVE_RECONCILE_TRADE_ERROR | trade=%s | %s",
+                           getattr(trade, "trade_id", "?"), type(exc).__name__)
+    return {"reconciled": reconciled}

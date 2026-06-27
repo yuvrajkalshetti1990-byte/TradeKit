@@ -42,13 +42,17 @@ async def test_registry_not_connected_when_no_valid_account(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_registry_read_failure_falls_back_to_legacy(monkeypatch):
+async def test_registry_read_failure_fails_closed(monkeypatch):
+    """LIVE-13 (Finding 5) — the legacy file-token fallback was REMOVED. A registry
+    read error now fails CLOSED (zerodhaConnected=False); a legacy token is never
+    trusted (there is no longer a legacy file token to trust)."""
     def _boom():
         raise RuntimeError("registry unreadable")
     monkeypatch.setattr(reg, "zerodha_connected", _boom)
-    monkeypatch.setattr(zerodha_model, "_access_token", "legacy-token", raising=False)
     monkeypatch.setattr(fyers_model, "_access_token", None, raising=False)
 
     out = await ar.status_payload()
-    # Fail-safe: a registry read error degrades to the legacy token presence.
-    assert out["zerodhaConnected"] is True
+    assert out["zerodhaConnected"] is False          # fail-closed, not legacy fallback
+    assert out["connected"] is False
+    assert out["broker"] is None
+    assert out["zerodhaLegacyTokenPresent"] is False  # legacy diagnostic permanently False

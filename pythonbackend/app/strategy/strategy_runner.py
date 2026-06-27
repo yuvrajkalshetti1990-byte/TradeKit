@@ -401,7 +401,15 @@ class StrategyRunner:
             #    fill ownership exists, replace the PAPER block below with
             #    LIVE_RECONCILIATION_REQUIRED logic that blocks new entries instead of
             #    auto-cancelling.
-            _execution_is_paper = (self.config.execution_mode != "LIVE")
+            # LIVE-13 — base LIVE/PAPER recovery intent on the orchestrator's SELECTED
+            # mode (operator intent), not the demoted config field. Effective mode is
+            # PAPER until the first orchestrator tick, so SELECTED is the correct signal
+            # for "should startup run LIVE reconciliation".
+            try:
+                from app.services.execution_orchestrator import get_selected_mode as _get_sel
+                _execution_is_paper = (_get_sel() != "LIVE")
+            except Exception:
+                _execution_is_paper = (self.config.execution_mode != "LIVE")
             from db.models import cancel_stale_prior_day_active_trades as _cancel_stale
 
             if self.startup_classification == "CRASH_RECOVERY":
@@ -518,7 +526,13 @@ class StrategyRunner:
         except Exception as e:
             logger.error(f"Failed to reconcile with broker: {e}", exc_info=True)
 
-
+        # LIVE-13 — restart reconciliation for the Zerodha EXECUTION account is enforced
+        # WITHOUT importing the live-lifecycle layer here (strategy_runner must stay free
+        # of that module — architectural invariant). Entry-blocking on restart is handled
+        # by the readiness gate: scan_in_flight_live_orders() flags any in-flight / UNKNOWN
+        # / recon-required live_orders, so the orchestrator keeps EFFECTIVE mode = PAPER
+        # until they clear. The deeper broker-position cross-check (run_position_reconciliation)
+        # runs from the app lifespan's startup_recovery_scan hook, not from here.
 
         self.state.engine_running = True
         self._stop_event.clear()
@@ -2704,9 +2718,10 @@ class StrategyRunner:
         directly (rupees) — NO recompute. Delegates close to close_strategy_trade_by_id().
         Does not touch MTM, account halt, entry gates, or any other trade.
         """
-        # LIVE mode: row risk requires broker execution — skip entirely.
-        if self.config.execution_mode == "LIVE":
-            return
+        # LIVE-13 — per-row SL/TARGET now works in LIVE too: close_strategy_trade_by_id
+        # routes to the broker square-off (_live_squareoff_row), and that path's
+        # exit-pending guard prevents duplicate exit submits between submit and fill.
+        # (No early-return skip for LIVE anymore.)
 
         # Refresh cache on a ~30s cadence (mirror MTM manual cache).
         self._row_risk_eval_tick += 1
@@ -4450,11 +4465,11 @@ class StrategyRunner:
         ep update and clear current_trade_id ourselves — preserving the exact prior
         zombie-state cleanup semantics.
         """
-        if self.config.execution_mode == "LIVE":
-            logger.critical(
-                "LIVE_SQUAREOFF_REJECTED | reason=LIVE_SQUAREOFF_REQUIRES_EXECUTION_ADAPTER"
-                " | LIVE restart must reconcile broker positions — no auto-close performed."
-            )
+        if self._effective_is_live():
+            # LIVE-13 — real broker square-off: place opposite-side exit legs via the
+            # execution boundary; the close (realized P&L) is booked from broker fills
+            # by the order poller / restart reconciliation, never via an LTP close here.
+            await self._live_square_off_all()
             return
 
         now = datetime.now(MARKET_TZ)
@@ -4516,6 +4531,99 @@ class StrategyRunner:
 
             # Brief per-strike log, identical format to prior code.
             logger.info(f"SQUARE-OFF [{label.value}]")
+
+    def _effective_is_live(self) -> bool:
+        """LIVE-13 — single source of truth for routing: the orchestrator's EFFECTIVE
+        execution mode. Never reads config.execution_mode (demoted). Fail-safe: any
+        error → False (PAPER), so a square-off never silently routes to the broker."""
+        try:
+            from app.services.execution_orchestrator import get_effective_mode
+            return get_effective_mode() == "LIVE"
+        except Exception:
+            return False
+
+    async def _live_square_off_all(self) -> None:
+        """LIVE engine-stop / account-kill square-off: place opposite-side exit legs
+        for EVERY open position through the execution boundary. The close is booked
+        from broker fills by the order poller (live session) or restart reconciliation
+        (after stop). No LTP close, no banked mutation here."""
+        now = datetime.now(MARKET_TZ)
+        from app.strategy.types import ExitReason
+        for label, strike in self.strikes.items():
+            if not (strike.has_short or strike.has_long):
+                continue
+            trade_id = strike.current_trade_id
+            if strike.has_short:
+                strike.lSig = 0
+            else:
+                strike.lSigLong = 0
+            strike.xt = now
+            result = await self.execution_service.execute_exit(
+                trade_id=trade_id, label=label, exit_price=strike.close,
+                exit_time=now, exit_reason=ExitReason.SQUARE_OFF, source=None,
+                resolution_type=None, resolved_session_id=None,
+                build_snapshot=False, do_capture_drift=False, emit_log=False,
+            )
+            if getattr(result, "accepted", False):
+                logger.warning("LIVE_SQUAREOFF_SUBMITTED | label=%s | trade_id=%s | "
+                               "exit legs placed; close booked from fills (reconciliation)",
+                               label.value, trade_id)
+            else:
+                logger.critical("LIVE_SQUAREOFF_FAILED | label=%s | trade_id=%s | code=%s | %s "
+                                "| RECONCILIATION_REQUIRED", label.value, trade_id,
+                                getattr(result, "error_code", None), getattr(result, "message", None))
+
+    async def _live_squareoff_row(self, trade_id: str, reason: str) -> dict[str, Any]:
+        """LIVE per-row / single-trade square-off (SL/TGT/Book/MTM-single): place exit
+        legs for one trade via the execution boundary; realized P&L booked from fills."""
+        from app.strategy.types import ExitReason
+        from db.models import delete_row_risk_controls
+        trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
+        if trade is None or not getattr(trade, "is_active", False):
+            return {"status": "error", "code": "TRADE_NOT_FOUND",
+                    "message": f"No active trade with trade_id={trade_id}."}
+        # Idempotency: if exit legs are already in-flight for this trade, do NOT submit
+        # again (the poller will book the close from fills). Prevents duplicate exits
+        # from row-risk / MTM re-firing between exit submit and fill confirmation.
+        if getattr(trade, "_live_exit_pending", False):
+            return {"status": "success", "data": {
+                "trade_id": trade_id, "status": "EXIT_ALREADY_PENDING",
+                "note": "LIVE exit already submitted; awaiting broker fills."}}
+        strike_label = trade.strike_label
+        strike = self.strikes.get(strike_label)
+        if strike is None:
+            return {"status": "error", "code": "STRIKE_NOT_FOUND",
+                    "message": f"Strike {strike_label} not found."}
+        if getattr(strike, "current_trade_id", None) != trade_id:
+            return {"status": "error", "code": "ROW_RISK_STRIKE_MISMATCH",
+                    "message": "Strike no longer owns this trade_id. No square-off."}
+        now = datetime.now(MARKET_TZ)
+        if strike.has_short:
+            strike.lSig = 0
+        else:
+            strike.lSigLong = 0
+        strike.xt = now
+        strike.sl_safe = False
+        result = await self.execution_service.execute_exit(
+            trade_id=trade_id, label=strike_label, exit_price=strike.close,
+            exit_time=now, exit_reason=ExitReason.SQUARE_OFF, source=None,
+            resolution_type=None, resolved_session_id=None,
+            build_snapshot=False, do_capture_drift=False, emit_log=False,
+        )
+        if not getattr(result, "accepted", False):
+            return {"status": "error",
+                    "code": getattr(result, "error_code", None) or "LIVE_ROW_SQUAREOFF_FAILED",
+                    "message": getattr(result, "message", None) or "LIVE row square-off send failed."}
+        try:
+            await delete_row_risk_controls(trade_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ROW_RISK_CONTROLS_CLEANUP_FAILED | trade_id=%s | %s", trade_id, exc)
+        logger.warning("LIVE_ROW_RISK_SQUAREOFF_SUBMITTED | trade_id=%s | label=%s | reason=%s | "
+                       "exit legs placed; close booked from broker fills",
+                       trade_id, strike_label.value, reason)
+        return {"status": "success", "data": {
+            "trade_id": trade_id, "status": "EXIT_SUBMITTED", "exit_reason": reason,
+            "note": "LIVE exit legs placed; realized P&L booked from broker fills via reconciliation."}}
 
     def _is_market_hours(self, now: datetime) -> bool:
         if now.weekday() >= 5:  # Saturday=5, Sunday=6
@@ -4773,16 +4881,10 @@ class StrategyRunner:
         from zoneinfo import ZoneInfo
         from app.strategy.types import ExitReason, TradeResolution
 
-        if self.config.execution_mode == "LIVE":
-            logger.critical(
-                f"LIVE_BOOK_REJECTED | trade_id={trade_id} | "
-                "LIVE_BOOK_REQUIRES_BROKER_EXECUTION — no DB mutation performed."
-            )
-            return {
-                "status": "error",
-                "code": "LIVE_BOOK_REQUIRES_BROKER_EXECUTION",
-                "message": "LIVE mode: broker square-off not implemented. No DB mutation performed.",
-            }
+        if self._effective_is_live():
+            # LIVE-13 — real broker book/square-off via the execution boundary; the
+            # close (realized P&L) is booked from broker fills by the poller.
+            return await self._live_squareoff_row(trade_id, "MANUAL_BOOK")
 
         trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
         if trade is None:
@@ -4984,16 +5086,10 @@ class StrategyRunner:
         """
         from app.strategy.types import ExitReason
 
-        if self.config.execution_mode == "LIVE":
-            logger.critical(
-                f"LIVE_MTM_SQUAREOFF_REJECTED | trade_id={trade_id} | "
-                "LIVE_MTM_REQUIRES_BROKER_EXECUTION — no DB mutation performed."
-            )
-            return {
-                "status": "error",
-                "code": "LIVE_MTM_REQUIRES_BROKER_EXECUTION",
-                "message": "LIVE mode: MTM square-off requires broker execution. No DB mutation.",
-            }
+        if self._effective_is_live():
+            # LIVE-13 — MTM/account-kill square-off must flatten the real position:
+            # place exit legs via the execution boundary; close booked from fills.
+            return await self._live_squareoff_row(trade_id, reason)
 
         trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
         if trade is None:
@@ -5098,16 +5194,10 @@ class StrategyRunner:
         from app.strategy.types import ExitReason
         from db.models import delete_row_risk_controls
 
-        if self.config.execution_mode == "LIVE":
-            logger.critical(
-                f"ROW_RISK_LIVE_UNSUPPORTED | trade_id={trade_id} | reason={reason} | "
-                "LIVE mode: per-row SL/TARGET requires broker execution. No DB mutation performed."
-            )
-            return {
-                "status": "error",
-                "code": "ROW_RISK_LIVE_UNSUPPORTED",
-                "message": "LIVE mode: per-row SL/TARGET square-off requires broker execution. No DB mutation.",
-            }
+        if self._effective_is_live():
+            # LIVE-13 — real broker per-row square-off via the execution boundary; the
+            # realized P&L is booked from broker fills by the poller/reconciliation.
+            return await self._live_squareoff_row(trade_id, reason)
 
         trade = next((t for t in self.state.active_trades if t.trade_id == trade_id), None)
         if trade is None or not getattr(trade, "is_active", False):

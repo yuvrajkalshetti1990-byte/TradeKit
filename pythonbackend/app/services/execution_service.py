@@ -30,7 +30,15 @@ class ExecutionService:
 
     @property
     def _mode(self) -> str:
-        return getattr(getattr(self._runner, "config", None), "execution_mode", "PAPER") or "PAPER"
+        """EFFECTIVE execution mode — the SINGLE source of truth, owned by
+        ``execution_orchestrator``. This NEVER reads ``config.execution_mode`` (which
+        is demoted to a non-authoritative compat field). Fail-safe: any error → PAPER,
+        so a broker order is never routed LIVE on an orchestrator hiccup."""
+        try:
+            from app.services.execution_orchestrator import get_effective_mode
+            return get_effective_mode()
+        except Exception:
+            return "PAPER"
 
     def _is_live(self) -> bool:
         return str(self._mode).upper() == "LIVE"
@@ -239,18 +247,90 @@ class ExecutionService:
         return self._result(True, "", f"LIVE {intent} both legs acknowledged (broker-confirmed lifecycle)",
                             {"legs": results})
 
+    async def _link_legs_to_trade(self, legs: list[dict[str, Any]], trade_id: str | None) -> None:
+        """Join each acknowledged leg's live_orders row to its strategy trade so the
+        order poller / fill bridge can reconcile fills → trade → P&L."""
+        if not trade_id:
+            return
+        from db.live_models import set_live_order_trade_id
+        for r in legs or []:
+            loid = r.get("liveOrderId")
+            if not loid:
+                continue
+            try:
+                await set_live_order_trade_id(loid, trade_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LIVE_LINK_ORDER_FAILED | order=%s | trade=%s | %s",
+                               loid, trade_id, type(exc).__name__)
+
+    def _mark_exit_pending(self, trade_id: str | None, reason: Any) -> None:
+        """Stash the exit reason on the in-memory trade; the poller books the close
+        (realized P&L from fills) when both exit legs FILL."""
+        if not trade_id:
+            return
+        try:
+            trade = next((t for t in self._runner.state.active_trades
+                          if t.trade_id == trade_id), None)
+            if trade is not None:
+                trade._live_exit_pending = True
+                trade._live_exit_reason = reason
+        except Exception:  # noqa: BLE001 — marker only; never block the exit
+            pass
+
+    async def _flatten_after_trade_row_failure(self, *, intent: str,
+                                               legs: list[dict[str, Any]], reason: Any) -> Any:
+        """Both legs acknowledged but the strategy trade row could not be created →
+        a real broker position with no strategy tracking. Best-effort cancel both legs,
+        halt, and fail closed (reconciliation required)."""
+        from app.services.live_execution_service import cancel_live_order
+        for r in legs or []:
+            boid = (r.get("result") or {}).get("brokerOrderId") if isinstance(r.get("result"), dict) \
+                else r.get("brokerOrderId")
+            if boid:
+                try:
+                    await cancel_live_order(broker_order_id=str(boid),
+                                            send_adapter=self._live_send_adapter)
+                except Exception:  # noqa: BLE001 — flatten attempt must not raise
+                    pass
+        logger.critical("LIVE_%s_TRADE_ROW_FAILED | reason=%s | action=FLATTEN+HALT | "
+                        "both legs cancel attempted | reconciliationRequired=True", intent, reason)
+        return self._result(False, "LIVE_TRADE_ROW_FAILED",
+                            f"{intent} legs acknowledged but trade row creation failed — flatten+halt.",
+                            {"reconciliationRequired": True, "halted": True})
+
     async def _live_entry(self, **kwargs: Any) -> Any:
-        return await self._live_two_leg(
-            label=kwargs.get("label"),
-            is_long=bool(kwargs.get("is_long",
-                         getattr(self._runner.strikes.get(kwargs.get("label")), "is_long", False))),
-            intent="ENTRY", time_tag=kwargs.get("current_time"))
+        """LIVE entry: (1) place the two real broker legs, (2) create the strategy
+        trade row via the SAME persistence the PAPER path uses (execution-agnostic
+        position tracking — identical trades-row shape), (3) join both live_orders to
+        the trade so fills reconcile. The entry price is provisional (combined LTP)
+        until the poller confirms fills and locks it to the broker average."""
+        label = kwargs.get("label")
+        is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
+        leg_result = await self._live_two_leg(
+            label=label, is_long=is_long, intent="ENTRY", time_tag=kwargs.get("current_time"))
+        if not getattr(leg_result, "accepted", False):
+            return leg_result
+        trade_result = await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        if not getattr(trade_result, "accepted", False):
+            return await self._flatten_after_trade_row_failure(
+                intent="ENTRY", legs=leg_result.raw.get("legs", []),
+                reason=getattr(trade_result, "error_code", "TRADE_ROW_REJECTED"))
+        await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_result.order_id)
+        return trade_result
 
     async def _live_exit(self, **kwargs: Any) -> Any:
-        """Two-leg opposite-side close (NOT a cancel). Position is NOT marked exited
-        until broker fills confirm via reconciliation; partial leg failure is
-        fail-closed (flatten + halt + recon-required)."""
+        """LIVE exit: two-leg opposite-side close (NOT a cancel). Place exit legs, link
+        them to the trade, stash the exit reason. The position is NOT marked exited
+        here — the order poller books the close with realized P&L computed from the
+        actual broker fills when both exit legs FILL. Partial leg failure is
+        fail-closed (flatten + halt + recon-required) inside _live_two_leg."""
         label = kwargs.get("label")
+        trade_id = kwargs.get("trade_id")
         entry_is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
-        return await self._live_two_leg(label=label, is_long=entry_is_long,
-                                        intent="EXIT", time_tag=kwargs.get("exit_time"))
+        leg_result = await self._live_two_leg(label=label, is_long=entry_is_long,
+                                              intent="EXIT", time_tag=kwargs.get("exit_time"))
+        if not getattr(leg_result, "accepted", False):
+            return leg_result
+        await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)
+        self._mark_exit_pending(trade_id, kwargs.get("exit_reason"))
+        return leg_result

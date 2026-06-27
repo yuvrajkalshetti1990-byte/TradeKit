@@ -307,6 +307,14 @@ async def _loop() -> None:
             await run_tick()
         except Exception as exc:  # never let the loop die
             logger.warning(f"AUTO_SCHEDULER_TICK_ERROR | {type(exc).__name__}: {exc}")
+        # LIVE-13 — drive the execution orchestrator on the same cadence. It is
+        # internally fail-safe (any error → effective PAPER) and cheap when the
+        # selected mode is PAPER, so it is safe to call every tick unconditionally.
+        try:
+            from app.services import execution_orchestrator as _orch
+            await _orch.evaluate()
+        except Exception as exc:  # never let the loop die
+            logger.warning(f"EXEC_ORCH_TICK_ERROR | {type(exc).__name__}: {exc}")
         await asyncio.sleep(_TICK_SECONDS)
     logger.info("AUTO_SCHEDULER_STOPPED")
 

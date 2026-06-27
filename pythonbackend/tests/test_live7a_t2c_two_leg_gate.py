@@ -109,6 +109,12 @@ async def test_gate_blocks_on_recon_required(db_ready):
 
 
 # ── A: integration — does a real two-leg entry get both legs to the adapter? ──
+class _PaperOk:
+    """LIVE-13 — strategy trade-row persistence stub (LIVE reuses PAPER persistence)."""
+    async def open_strategy_trade(self, **kw):
+        return SimpleNamespace(accepted=True, order_id="TID", raw={"trade_id": "TID"})
+
+
 def _runner():
     strike = SimpleNamespace(strike_price=24000.0, ce_close=210.0, pe_close=190.0, is_long=False)
     cfg = SimpleNamespace(
@@ -116,7 +122,7 @@ def _runner():
         expiry_yy=26, expiry_mm=6, expiry_dd=23,
         short=SimpleNamespace(lots=2), long=SimpleNamespace(lots=6),
         index_config=SimpleNamespace(lot_size=65))
-    return SimpleNamespace(config=cfg, strikes={"S3": strike}, paper_execution_adapter=None)
+    return SimpleNamespace(config=cfg, strikes={"S3": strike}, paper_execution_adapter=_PaperOk())
 
 
 class _AckAdapter:
@@ -152,8 +158,8 @@ async def test_two_leg_entry_both_legs_pass_after_t2d(db_ready, monkeypatch):
     place_calls = [c for c in adapter.calls if not isinstance(c, tuple)]
     # BOTH legs reach the send adapter — group-aware gate allows the sibling leg.
     assert place_calls == ["NIFTY2662324000CE", "NIFTY2662324000PE"], adapter.calls
-    assert res.accepted is True
-    assert len(res.raw.get("legs", [])) == 2
+    # New contract: after both legs ACK, the strategy trade row is created → accepted.
+    assert res.accepted is True and res.order_id == "TID"
 
 
 # ── E: duplicate prevention still works (same correlation id) ────────────────
