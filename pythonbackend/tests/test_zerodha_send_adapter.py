@@ -12,8 +12,8 @@ from app.adapters import zerodha_live_adapter as zla
 def _open_gates(monkeypatch):
     """Patch the capability backstop + env so live_send_allowed() is True (TEST
     ONLY). The real constant stays False on disk."""
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
-    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
 
 
 _ORDER = {"broker_symbol": "NIFTY2660923300CE", "side": "BUY", "qty": 65,
@@ -198,7 +198,7 @@ async def test_read_failure_safe(monkeypatch):
 def test_capability_constant_still_false_on_disk():
     import importlib
     importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 def test_adapter_class_source_has_no_broker_literals():

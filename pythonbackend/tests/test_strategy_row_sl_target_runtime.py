@@ -118,6 +118,13 @@ def _runner_for_close(
 ):
     """Build a minimal stub runner for close_strategy_trade_by_id."""
     adapter = _FakePaperAdapter(accepted=adapter_accepted, error_code=adapter_error_code)
+    live_squareoff_calls: list[tuple] = []
+
+    async def _fake_live_squareoff(trade_id, reason):
+        live_squareoff_calls.append((trade_id, reason))
+        return {"status": "success", "data": {"trade_id": trade_id,
+                "status": "EXIT_SUBMITTED", "exit_reason": reason}}
+
     runner = SimpleNamespace(
         config=SimpleNamespace(execution_mode=execution_mode),
         state=SimpleNamespace(active_trades=[trade]),
@@ -125,7 +132,12 @@ def _runner_for_close(
         paper_execution_adapter=adapter,
         execution_service=_FakeExecutionService(adapter),
         _index_config=SimpleNamespace(lot_size=25),
+        # LIVE-13 — single source of truth: routing reads the orchestrator's effective
+        # mode via this method (not config.execution_mode). PAPER fakes → False.
+        _effective_is_live=lambda: execution_mode == "LIVE",
+        _live_squareoff_row=_fake_live_squareoff,
     )
+    runner._live_squareoff_calls = live_squareoff_calls
     return runner, adapter
 
 
@@ -173,8 +185,9 @@ async def test_close_by_id_target_hit_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_close_by_id_live_mode_unsupported():
-    """LIVE mode: no DB write, returns ROW_RISK_LIVE_UNSUPPORTED immediately."""
+async def test_close_by_id_live_mode_routes_to_broker_squareoff():
+    """LIVE-13: LIVE mode now routes the per-row close to the real broker square-off
+    (_live_squareoff_row), NOT the PAPER adapter. (Was previously a hard reject.)"""
     import app.strategy.strategy_runner as sr
     tid = f"trade-{uuid.uuid4()}"
     trade = _trade(trade_id=tid)
@@ -184,9 +197,9 @@ async def test_close_by_id_live_mode_unsupported():
     result = await sr.StrategyRunner.close_strategy_trade_by_id(
         runner, tid, "ROW_SL_HIT", 200.0, datetime.now(IST)
     )
-    assert result["status"] == "error"
-    assert result["code"] == "ROW_RISK_LIVE_UNSUPPORTED"
-    # Adapter must NOT have been called
+    assert result["status"] == "success"
+    # Routed to the broker square-off path with the row reason; PAPER adapter untouched.
+    assert runner._live_squareoff_calls == [(tid, "ROW_SL_HIT")]
     assert len(adapter.calls) == 0
 
 
@@ -220,6 +233,7 @@ async def test_close_by_id_trade_not_found():
         strikes={},
         paper_execution_adapter=_FakePaperAdapter(),
         _index_config=SimpleNamespace(lot_size=25),
+        _effective_is_live=lambda: False,
     )
     result = await sr.StrategyRunner.close_strategy_trade_by_id(
         runner, tid, "ROW_SL_HIT", 200.0, datetime.now(IST)
@@ -300,6 +314,7 @@ async def test_close_by_id_idempotency_already_inactive():
         strikes={trade.strike_label: strike},
         paper_execution_adapter=_FakePaperAdapter(),
         _index_config=SimpleNamespace(lot_size=25),
+        _effective_is_live=lambda: False,
     )
     result = await sr.StrategyRunner.close_strategy_trade_by_id(
         runner, tid, "ROW_SL_HIT", 200.0, datetime.now(IST)
@@ -426,8 +441,9 @@ async def test_evaluator_second_trade_not_closed():
 
 
 @pytest.mark.asyncio
-async def test_evaluator_live_mode_skips():
-    """LIVE mode: evaluator returns immediately without any close attempt."""
+async def test_evaluator_live_mode_fires():
+    """LIVE-13: per-row SL/TGT now FIRES in LIVE too (the close routes to the broker
+    square-off). The old 'skip entirely in LIVE' behavior was removed."""
     import app.strategy.strategy_runner as sr
     tid = f"trade-{uuid.uuid4()}"
     trade = _trade(trade_id=tid, floating_pnl=-9999.0)
@@ -437,7 +453,8 @@ async def test_evaluator_live_mode_skips():
     runner = _runner_for_eval([trade], {trade.strike_label: strike}, cache, execution_mode="LIVE")
     await sr.StrategyRunner._evaluate_row_risk_controls(runner, datetime.now(IST))
 
-    assert len(runner._close_calls) == 0
+    assert len(runner._close_calls) == 1
+    assert runner._close_calls[0][1] == "ROW_SL_HIT"
 
 
 @pytest.mark.asyncio

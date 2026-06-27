@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
   Key, ExternalLink, ShieldCheck, ChevronDown, ChevronUp,
+  OctagonX, ShieldAlert,
 } from 'lucide-react';
 
 interface StartupStatus {
@@ -13,6 +14,29 @@ interface StartupStatus {
   // Backend-authoritative execution mode (from /strategy/status). Default PAPER.
   // The badge reads this; the UI never infers or selects LIVE locally.
   executionMode?: string;
+}
+
+// Shape of a single preparation step from /api/v1/live/execution-mode
+interface PrepStep {
+  step: string;
+  ok: boolean | null;
+  recoverable: boolean;
+  message: string;
+}
+
+// Full execution-mode state returned by the backend
+interface ExecutionModeState {
+  selectedMode: 'PAPER' | 'LIVE';
+  effectiveMode: 'PAPER' | 'LIVE';
+  status: string;
+  reason: string | null;
+  warnings: string[];
+  preparation: PrepStep[];
+  emergencyStop: boolean;
+  selectedBy: string | null;
+  selectedAt: string | null;
+  prepStartedAt: string | null;
+  lastEvalAt: string | null;
 }
 
 const StartupOrchestrator = ({
@@ -35,10 +59,29 @@ const StartupOrchestrator = ({
   const [authMsg, setAuthMsg]                       = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
 
+  // Execution Mode state — sourced exclusively from the backend
+  const [execMode, setExecMode] = useState<ExecutionModeState | null>(null);
+  const [modeChanging, setModeChanging] = useState(false);
+  const [emergencyChanging, setEmergencyChanging] = useState(false);
+
   // ── helpers ─────────────────────────────────────────────────────────────
   const stopPoll = () => {
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
   };
+
+  // ── Fetch execution mode from backend (read-only) ───────────────────────
+  const fetchExecMode = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/live/execution-mode');
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.status === 'success' && json?.data) {
+        setExecMode(json.data as ExecutionModeState);
+      }
+    } catch {
+      // non-fatal — keep showing last known state
+    }
+  }, []);
 
   // ── on mount: restore engine state from API (LOADING → actual state) ───
   useEffect(() => {
@@ -73,8 +116,15 @@ const StartupOrchestrator = ({
       }
     };
     init();
+    fetchExecMode();
     return stopPoll;
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Poll execution mode every 4 seconds ────────────────────────────────
+  useEffect(() => {
+    const iv = setInterval(fetchExecMode, 4000);
+    return () => clearInterval(iv);
+  }, [fetchExecMode]);
 
   // ── OAuth: open Fyers in new tab + poll for callback ─────────────────
   const openFyersLogin = async () => {
@@ -207,6 +257,53 @@ const StartupOrchestrator = ({
     }
   };
 
+  // ── Select execution mode (PAPER / LIVE) ─────────────────────────────
+  const selectMode = async (mode: 'PAPER' | 'LIVE') => {
+    if (modeChanging) return;
+    setModeChanging(true);
+    try {
+      const res = await fetch('/api/v1/live/execution-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, updatedBy: 'OPERATOR' }),
+      });
+      const json = await res.json();
+      if (json?.status === 'success' && json?.data) {
+        setExecMode(json.data as ExecutionModeState);
+      } else {
+        // refresh from server anyway
+        await fetchExecMode();
+      }
+    } catch {
+      await fetchExecMode();
+    } finally {
+      setModeChanging(false);
+    }
+  };
+
+  // ── Emergency stop toggle ────────────────────────────────────────────
+  const setEmergencyStop = async (engaged: boolean) => {
+    if (emergencyChanging) return;
+    setEmergencyChanging(true);
+    try {
+      const res = await fetch('/api/v1/live/emergency-stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engaged, updatedBy: 'OPERATOR' }),
+      });
+      const json = await res.json();
+      if (json?.status === 'success' && json?.data) {
+        setExecMode(json.data as ExecutionModeState);
+      } else {
+        await fetchExecMode();
+      }
+    } catch {
+      await fetchExecMode();
+    } finally {
+      setEmergencyChanging(false);
+    }
+  };
+
   // ── Poll engine while running ────────────────────────────────────────
   useEffect(() => {
     if (!['WARMING_UP', 'STARTING', 'READY'].includes(status.state)) return;
@@ -250,6 +347,181 @@ const StartupOrchestrator = ({
     isAuth                        ? 'bg-orange-500/20 text-orange-400' :
     ['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
     'bg-gray-700 text-gray-400';
+
+  // ── Execution Mode panel helpers ──────────────────────────────────────
+
+  // Color class for the effective status badge
+  const effectiveStatusTone = (em: ExecutionModeState): string => {
+    const s = em.status;
+    if (em.emergencyStop) return 'bg-red-600/30 text-red-300 border-red-600/50';
+    if (s === 'LIVE_ACTIVE') return 'bg-green-600/25 text-green-300 border-green-600/40';
+    if (s === 'DEGRADED_PAPER' || s === 'EMERGENCY_STOPPED') return 'bg-red-600/25 text-red-300 border-red-600/40';
+    if (s === 'PREPARING_LIVE' || s === 'WAITING_FOR_MARKET' ||
+        s === 'WAITING_FOR_DAY_OPEN' || s === 'WAITING_FOR_FIRST_TICK')
+      return 'bg-amber-500/20 text-amber-300 border-amber-500/35';
+    // PAPER or unknown
+    return 'bg-gray-600/20 text-gray-300 border-gray-600/35';
+  };
+
+  const effectiveModeColor = (em: ExecutionModeState): string => {
+    if (em.emergencyStop) return 'text-red-400';
+    if (em.effectiveMode === 'LIVE' && em.status === 'LIVE_ACTIVE') return 'text-green-400';
+    if (em.effectiveMode === 'LIVE') return 'text-amber-400';
+    if (em.status === 'DEGRADED_PAPER') return 'text-red-400';
+    return 'text-gray-300';
+  };
+
+  const prepIcon = (step: PrepStep): string => {
+    if (step.ok === true) return '✓';
+    if (step.ok === false && step.recoverable) return '⏳';
+    if (step.ok === false && !step.recoverable) return '✗';
+    return '○';
+  };
+
+  const prepIconColor = (step: PrepStep): string => {
+    if (step.ok === true) return 'text-green-400';
+    if (step.ok === false && step.recoverable) return 'text-amber-400';
+    if (step.ok === false && !step.recoverable) return 'text-red-400';
+    return 'text-gray-500';
+  };
+
+  // ── Execution Mode panel (reused in both compact and full renders) ─────
+  const ExecutionModePanel = () => {
+    if (!execMode) return null;
+    const showReason = execMode.reason && (
+      execMode.reason.trim() !== '' &&
+      execMode.status !== 'PAPER'
+    );
+    const hasPrep = execMode.preparation && execMode.preparation.length > 0;
+    const hasWarnings = execMode.warnings && execMode.warnings.length > 0;
+
+    return (
+      <div className="flex flex-col gap-3 mt-3">
+        {/* Divider */}
+        <div className="border-t border-gray-700/60" />
+
+        {/* PAPER / LIVE mode selector */}
+        <div className="flex flex-col gap-2">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-gray-500">
+            Execution Mode
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="flex rounded-lg overflow-hidden border border-gray-700 bg-gray-900">
+              <button
+                onClick={() => selectMode('PAPER')}
+                disabled={modeChanging || execMode.emergencyStop}
+                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select PAPER mode'}
+                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${
+                  execMode.selectedMode === 'PAPER'
+                    ? 'bg-amber-600/30 text-amber-300 border-r border-amber-600/30'
+                    : 'text-gray-400 hover:text-gray-200 border-r border-gray-700 hover:bg-gray-800 disabled:opacity-50'
+                }`}
+              >
+                PAPER
+              </button>
+              <button
+                onClick={() => selectMode('LIVE')}
+                disabled={modeChanging || execMode.emergencyStop}
+                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select LIVE mode — backend validates readiness automatically'}
+                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${
+                  execMode.selectedMode === 'LIVE'
+                    ? 'bg-green-600/25 text-green-300'
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-gray-800 disabled:opacity-50'
+                }`}
+              >
+                {modeChanging ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
+                LIVE
+              </button>
+            </div>
+
+            {/* Effective status badge */}
+            <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold border ${effectiveStatusTone(execMode)}`}>
+              {execMode.status.replace(/_/g, ' ')}
+            </span>
+          </div>
+        </div>
+
+        {/* Read-only info panel */}
+        <div className="bg-gray-900/60 border border-gray-700/50 rounded-lg p-3 flex flex-col gap-2">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+            <div>
+              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Selected Mode</div>
+              <div className="font-bold text-gray-200">{execMode.selectedMode}</div>
+            </div>
+            <div>
+              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Effective Mode</div>
+              <div className={`font-bold ${effectiveModeColor(execMode)}`}>{execMode.effectiveMode}</div>
+            </div>
+          </div>
+
+          {showReason && (
+            <div className="text-[11px] text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1.5">
+              {execMode.reason}
+            </div>
+          )}
+        </div>
+
+        {/* Preparation checklist */}
+        {hasPrep && (
+          <div className="flex flex-col gap-1">
+            <div className="text-[9px] font-bold uppercase tracking-widest text-gray-500">Preparation</div>
+            <div className="flex flex-col gap-1">
+              {execMode.preparation.map((step, i) => (
+                <div key={i} className="flex items-start gap-2 text-[11px]">
+                  <span className={`font-bold w-3 shrink-0 ${prepIconColor(step)}`}>{prepIcon(step)}</span>
+                  <span className="text-gray-300">{step.message}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Warnings / automatic recovery notice */}
+        {hasWarnings && (
+          <div className="bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 flex flex-col gap-1">
+            <div className="text-[9px] font-bold uppercase tracking-widest text-amber-400">Automatic Recovery</div>
+            {execMode.warnings.map((w, i) => (
+              <div key={i} className="text-[11px] text-amber-200/80">{w}</div>
+            ))}
+          </div>
+        )}
+
+        {/* Emergency Stop — visually separated */}
+        <div className="border-t border-gray-700/60 pt-3">
+          {execMode.emergencyStop ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2 px-3 py-2 bg-red-600/20 border border-red-600/40 rounded-lg">
+                <OctagonX size={16} className="text-red-400 shrink-0" />
+                <span className="text-sm font-bold text-red-300">Emergency Stop Engaged</span>
+              </div>
+              <button
+                onClick={() => setEmergencyStop(false)}
+                disabled={emergencyChanging}
+                className="flex items-center justify-center gap-2 px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white text-sm font-bold rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {emergencyChanging
+                  ? <Loader2 size={14} className="animate-spin" />
+                  : <ShieldAlert size={14} />}
+                Resume LIVE
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setEmergencyStop(true)}
+              disabled={emergencyChanging}
+              className="flex items-center gap-2 px-3 py-1.5 bg-red-700/20 hover:bg-red-700/35 text-red-400 border border-red-700/40 text-xs font-bold rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Immediately halt all LIVE activity. The engine continues running in PAPER."
+            >
+              {emergencyChanging
+                ? <Loader2 size={12} className="animate-spin" />
+                : <OctagonX size={12} />}
+              Emergency Stop
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   // ── Compact inline control (top command bar) ────────────────────────
   // Slim Start/Stop/Login action used in the consolidated header command bar.
@@ -362,6 +634,13 @@ const StartupOrchestrator = ({
                 </button>
               </div>
             )}
+          </div>
+        )}
+
+        {/* Execution Mode panel in compact mode — only when exec mode data is available */}
+        {execMode && (
+          <div className="w-full max-w-md">
+            <ExecutionModePanel />
           </div>
         )}
       </div>
@@ -503,6 +782,9 @@ const StartupOrchestrator = ({
             )}
           </div>
         )}
+
+        {/* ── Execution Mode panel ─────────────────────────────── */}
+        <ExecutionModePanel />
       </div>
     </div>
   );

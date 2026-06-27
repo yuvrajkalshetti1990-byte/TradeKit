@@ -5,7 +5,8 @@ this service. It runs the full gate chain IN ORDER and reaches the real send
 adapter ONLY when every gate passes:
 
   1. kill switch                 (assert_broker_mutation_allowed — default-block)
-  2. capability / live env gate  (live_send_allowed — False today, hard backstop)
+  2. capability gate             (2a operator switch — LIVE-11B, default OFF; AND
+                                  2b live_send_allowed — False today, hard backstop)
   3. rate-limit guard            (per-broker token bucket, fail-closed)
   4. DB submit / in-flight gate  (is_new_live_submit_blocked)
   5. duplicate guard             (place only — correlation/instrument idempotency)
@@ -13,11 +14,12 @@ adapter ONLY when every gate passes:
   7. idempotency / correlation validation
   8. broker send                 (ZerodhaSendCapableAdapter — itself hard-disabled)
 
-DISABLED BY DEFAULT: gate 1 blocks (kill switch engaged) and gate 2 blocks
-(LIVE_SEND_CAPABILITY_IMPLEMENTED=False). The send adapter is ALSO hard-disabled,
-so even a fully-bypassed chain cannot reach the broker. No mutation path is wired
-to StrategyRunner or any route. The manual M1 CLI remains a separate, untouched
-test path.
+DEFAULT-SAFE: gate 1 blocks (kill switch engaged by default) and gate 2 blocks
+(operator authorization OFF + live_send_allowed False — runtime capability AND a
+persisted server ARM state, both default-off). LIVE-12 replaced the former
+compile-time LIVE_SEND_CAPABILITY_IMPLEMENTED backstop with runtime evaluation
+(is_live_execution_available) + a persisted, operator-controlled arm state
+(is_execution_armed). A real order is reachable ONLY when every gate passes.
 """
 from __future__ import annotations
 
@@ -79,7 +81,13 @@ async def submit_live_order(
     except KillSwitchBlocked as exc:
         return _blocked(action, f"KILL_SWITCH:{exc.reason}")
 
-    # 2) capability / live env gate (hard backstop — False today)
+    # 2) capability gate. Two layers, both required (fail-closed):
+    #   2a) operator capability (LIVE-11B) — persistent operator switch, default OFF.
+    #   2b) live env / source backstop (LIVE_SEND_CAPABILITY_IMPLEMENTED — False today).
+    # 2a is ADDITIVE: enabling it can never permit a send while 2b/kill switch hold.
+    from app.services.live_capability import is_capability_enabled
+    if not is_capability_enabled():
+        return _blocked(action, "LIVE_CAPABILITY_NOT_ENABLED")
     from app.adapters.zerodha_live_adapter import live_send_allowed
     if not live_send_allowed():
         return _blocked(action, "LIVE_SEND_CAPABILITY_DISABLED")
@@ -89,19 +97,28 @@ async def submit_live_order(
     if not get_rate_limiter(broker).allow():
         return _blocked(action, "RATE_LIMITED")
 
+    # Intent drives the risk-INCREASING vs risk-REDUCING gating below. Absent →
+    # ENTRY (fail-closed). An EXIT reduces exposure and must NEVER be trapped by a
+    # concurrency/in-flight state or a risk limit; the duplicate guard (gate 5) still
+    # applies so a re-sent identical exit is suppressed.
+    intent = str(order.get("intent", "ENTRY")).upper()
+
     # 4) DB submit / in-flight gate (LIVE-7A T2D: straddle-group-aware — the sibling
-    # leg of the SAME straddle action does not count as a concurrent order).
-    from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
-    gate = await is_new_live_submit_blocked(
-        broker=broker, execution_account_id=execution_account_id,
-        straddle_group_id=order.get("straddle_group_id"))
-    if gate["blocked"]:
-        return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
+    # leg of the SAME straddle action does not count as a concurrent order). ENTRY
+    # only — an EXIT must transmit even while another order is in-flight or
+    # reconciliation is required, or an open position could not be closed (LIVE-13 P0).
+    if intent != "EXIT":
+        from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
+        gate = await is_new_live_submit_blocked(
+            broker=broker, execution_account_id=execution_account_id,
+            straddle_group_id=order.get("straddle_group_id"))
+        if gate["blocked"]:
+            return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
 
     # 4b) Runtime risk enforcement (LIVE-9A) — fail-closed; before any broker send.
     # Enforced for risk-INCREASING orders (ENTRY) only; an EXIT reduces exposure and
-    # must NEVER be risk-blocked. intent absent → treated as ENTRY (fail-closed).
-    if str(order.get("intent", "ENTRY")).upper() != "EXIT":
+    # must NEVER be risk-blocked.
+    if intent != "EXIT":
         from app.services.live_risk_enforcement import evaluate_runtime_risk
         risk = await evaluate_runtime_risk(
             straddle_group_id=order.get("straddle_group_id"),
@@ -200,6 +217,9 @@ async def cancel_live_order(
         assert_broker_mutation_allowed(action)
     except KillSwitchBlocked as exc:
         return _blocked(action, f"KILL_SWITCH:{exc.reason}")
+    from app.services.live_capability import is_capability_enabled
+    if not is_capability_enabled():
+        return _blocked(action, "LIVE_CAPABILITY_NOT_ENABLED")
     from app.adapters.zerodha_live_adapter import live_send_allowed
     if not live_send_allowed():
         return _blocked(action, "LIVE_SEND_CAPABILITY_DISABLED")

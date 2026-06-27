@@ -14,12 +14,21 @@ from app.config import DATA_DIR
 from app.models import fyers_model, zerodha_model
 
 
+def _zerodha_quote_available() -> bool:
+    """LIVE-13 — Zerodha read-only quote availability via the Broker Registry (single
+    source of truth). Replaces the removed legacy file-token gate
+    (zerodha_model._access_token). Read-only; no network call."""
+    try:
+        from app.services.broker_registry import zerodha_connected
+        return zerodha_connected()
+    except Exception:
+        return False
+
+
 def is_connected() -> bool:
     """Broker connectivity for market API payloads — Fyers/Zerodha only
     (HDFC Sky removed 2026-06-11)."""
-    return (fyers_model._access_token is not None) or (
-        zerodha_model._access_token is not None
-    )
+    return (fyers_model._access_token is not None) or _zerodha_quote_available()
 from app.models.indicator_model import (
     build_straddle_candle,
     calc_delta,
@@ -93,7 +102,7 @@ async def nifty_price():
             provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
 
         # Try Zerodha (read-only index quote fallback — not used for strategy execution)
-        if zerodha_model._access_token:
+        if _zerodha_quote_available():
             kite_data = await asyncio.to_thread(zerodha_model.fetch_nifty_price)
             if kite_data:
                 ts = _iso_now()
@@ -162,7 +171,7 @@ async def banknifty_price():
             provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
 
         # Read-only index quote fallback — not used for strategy execution
-        if zerodha_model._access_token:
+        if _zerodha_quote_available():
             data = await asyncio.to_thread(zerodha_model.fetch_market_price, "NSE:NIFTY BANK")
             if data:
                 provider_attempts.append({"provider": "ZERODHA", "status": "SUCCESS"})
@@ -215,7 +224,7 @@ async def vix_price():
             provider_attempts.append({"provider": "FYERS", "status": "SKIPPED", "reason": "FYERS_TOKEN_MISSING"})
 
         # Read-only index quote fallback — not used for strategy execution
-        if zerodha_model._access_token:
+        if _zerodha_quote_available():
             data = await asyncio.to_thread(zerodha_model.fetch_market_price, "NSE:INDIA VIX")
             if data:
                 provider_attempts.append({"provider": "ZERODHA", "status": "SUCCESS"})

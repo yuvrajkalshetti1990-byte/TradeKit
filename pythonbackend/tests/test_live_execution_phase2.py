@@ -43,6 +43,10 @@ def _reset(monkeypatch):
     monkeypatch.delenv(ks.KILL_SWITCH_ENV_VAR, raising=False)
     ks.reset_for_tests()
     rl.reset_all_limiters()
+    # LIVE-11B — these tests exercise the gates AFTER capability. Operator capability
+    # is enabled here as a precondition so each test reaches the gate under test; the
+    # dedicated operator-capability-disabled block is covered by its own test below.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     yield
     ks.reset_for_tests()
     rl.reset_all_limiters()
@@ -86,6 +90,18 @@ async def test_capability_gate_blocks_before_send(db_ready, monkeypatch):
     a = _RecAdapter()
     r = await ex.submit_live_order(order=_GOOD_ORDER, correlation_id="c1", send_adapter=a)
     assert r["sent"] is False and r["reason"] == "LIVE_SEND_CAPABILITY_DISABLED" and a.calls == []
+
+
+@pytest.mark.asyncio
+async def test_operator_capability_disabled_blocks_before_send(db_ready, monkeypatch):
+    # LIVE-11B — operator capability OFF blocks immediately after the kill switch,
+    # before the live-env/backstop capability gate and before any send.
+    monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
+    monkeypatch.setattr(zla, "live_send_allowed", lambda: True)  # backstop "open" in mock
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: False)
+    a = _RecAdapter()
+    r = await ex.submit_live_order(order=_GOOD_ORDER, correlation_id="c1", send_adapter=a)
+    assert r["sent"] is False and r["reason"] == "LIVE_CAPABILITY_NOT_ENABLED" and a.calls == []
 
 
 @pytest.mark.asyncio
@@ -302,7 +318,9 @@ async def test_entry_exit_gross_pnl_from_db(db_ready):
 async def test_readiness_default_no_go(db_ready):
     r = await rd.evaluate_live_readiness()
     assert r["liveReady"] is False and r["strategyRunnerLiveAllowed"] is False
-    assert "CAPABILITY_NOT_IMPLEMENTED" in r["blockers"]
+    # LIVE-12: capability is runtime (pipeline healthy here); the default-safe block
+    # is the persisted arm state being disarmed.
+    assert "EXECUTION_NOT_ARMED" in r["blockers"]
 
 
 @pytest.mark.asyncio
@@ -333,8 +351,8 @@ async def test_readiness_missing_broker_validation_blocks(db_ready, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_readiness_all_clean_ready_in_mock_only(db_ready, monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
-    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
     ks.disengage_kill_switch(operator="yuvi", reason="mock-test")
     r = await rd.evaluate_live_readiness(
         token_valid=True, broker_session_ready=True, static_ipv4_ok=True,
@@ -346,10 +364,9 @@ async def test_readiness_all_clean_ready_in_mock_only(db_ready, monkeypatch):
         max_open_live_orders_configured=True, daily_loss_limit_configured=True,
         instrument_master_ready=True)
     assert r["liveReady"] is True and r["strategyRunnerLiveAllowed"] is True
-    # but the real capability constant is unchanged outside the patch
-    import importlib
-    importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    # but the REAL persisted arm state is unchanged outside the patch (prod stays disarmed)
+    from app.services.live_execution_arm import load_arm_state
+    assert load_arm_state()["armed"] is False
 
 
 # ════════════ Cross-cutting safety ════════════
@@ -358,7 +375,7 @@ def test_capability_constant_remains_false():
     import importlib
     import app.adapters.zerodha_live_adapter as z
     importlib.reload(z)
-    assert z.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert z.live_send_allowed() is False
 
 
 def test_new_service_modules_no_raw_broker_mutation():

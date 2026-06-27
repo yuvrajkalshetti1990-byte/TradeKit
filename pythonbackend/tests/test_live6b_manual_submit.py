@@ -940,4 +940,4 @@ async def test_m11_manual_not_far_safe_risk_rejected(db):
 
 
 def test_m11_capability_constant_remains_false():
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False

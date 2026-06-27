@@ -46,24 +46,39 @@ async def evaluate_live_readiness(
     evidence: dict[str, Any] = {}
 
     # ── Hard internal gates (read from code/runtime state) ───────────────────
-    from app.adapters.zerodha_live_adapter import (
-        LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled,
-    )
+    from app.adapters.zerodha_live_adapter import is_live_execution_available
+    from app.services.live_execution_arm import is_execution_armed
     from app.adapters.live_kill_switch import is_broker_mutation_allowed, is_engaged
 
-    evidence["liveSendCapabilityImplemented"] = LIVE_SEND_CAPABILITY_IMPLEMENTED
-    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+    # Runtime Technical Capability (LIVE-12) — derived from execution-pipeline health.
+    cap_available = is_live_execution_available()
+    evidence["liveSendCapabilityImplemented"] = cap_available
+    if not cap_available:
         blockers.append("CAPABILITY_NOT_IMPLEMENTED")
 
-    evidence["zerodhaLiveExecutionEnabled"] = _zerodha_live_execution_enabled()
-    if not _zerodha_live_execution_enabled():
-        blockers.append("LIVE_ENV_GATE_OFF")
+    # Server arm state (LIVE-12) — replaces the old env gate; persisted + UI-controlled.
+    armed = is_execution_armed()
+    evidence["executionArmed"] = armed
+    if not armed:
+        blockers.append("EXECUTION_NOT_ARMED")
 
     mutation_allowed, ks_reason = is_broker_mutation_allowed()
     evidence["killSwitchEngaged"] = is_engaged()
     evidence["mutationAllowed"] = mutation_allowed
     if not mutation_allowed:
         blockers.append(f"KILL_SWITCH:{ks_reason}")
+
+    # ── Operator-controlled capability (LIVE-11B) — operational evidence only ──
+    # Readiness reflects only TECHNICAL readiness. The operator capability switch is
+    # an authorization concern, NOT a technical gate, so it is surfaced as evidence
+    # (and displayed in Broker Readiness) but does NOT add a readiness blocker. The
+    # submit boundary is where it is enforced. Fail-closed read: error → disabled.
+    try:
+        from app.services.live_capability import is_capability_enabled
+        operator_capability = is_capability_enabled()
+    except Exception:
+        operator_capability = False
+    evidence["operatorCapabilityEnabled"] = operator_capability
 
     # ── DB clean (no active / UNKNOWN / recon live orders) ───────────────────
     from app.services.live_lifecycle_runtime import scan_in_flight_live_orders
@@ -235,6 +250,41 @@ async def evaluate_live_readiness(
         "blockers": blockers,
         "warnings": warnings,
         "evidence": evidence,
+    }
+
+
+async def evaluate_exit_readiness(**kwargs: Any) -> dict[str, Any]:
+    """Minimal LIVE EXIT readiness (LIVE-13 P0). An exit REDUCES exposure and must
+    depend ONLY on the minimal conditions required to TRANSMIT a broker order, so an
+    SL/Target / square-off exit is never trapped mid-session.
+
+    Required (mirror submit_live_order's hard send gates + broker auth):
+      - mutationAllowed         (kill switch disengaged AND runtime capability)
+      - operatorCapabilityEnabled (LIVE-11B operator authorization)
+      - executionArmed          (server arm state)
+      - tokenValid + brokerSessionReady (broker session can authenticate the order)
+
+    NEVER blocks on entry-grade conditions: market-data freshness, day-open, risk
+    limits, static IP, instrument-master staleness, reconciliation, or in-flight
+    orders. Fail-closed: any required transmit condition unknown/false → not ready.
+    Reuses evaluate_live_readiness() evidence — entry readiness logic is unchanged."""
+    verdict = await evaluate_live_readiness(**kwargs)
+    ev = verdict.get("evidence", {})
+    blockers: list[str] = []
+    if ev.get("mutationAllowed") is not True:
+        blockers.append("EXIT_SEND_GATE_BLOCKED")        # kill switch / capability
+    if ev.get("operatorCapabilityEnabled") is not True:
+        blockers.append("EXIT_AUTHORIZATION_DISABLED")
+    if ev.get("executionArmed") is not True:
+        blockers.append("EXIT_NOT_ARMED")
+    if ev.get("tokenValid") is not True or ev.get("brokerSessionReady") is not True:
+        blockers.append("EXIT_BROKER_SESSION_INVALID")
+    return {
+        "exitReady": len(blockers) == 0,
+        "blockers": blockers,
+        "evidence": {k: ev.get(k) for k in (
+            "mutationAllowed", "operatorCapabilityEnabled", "executionArmed",
+            "tokenValid", "brokerSessionReady")},
     }
 
 

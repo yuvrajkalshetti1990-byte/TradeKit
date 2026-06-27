@@ -255,10 +255,12 @@ class StrategyConfig:
     # Trading Mode — controls data/broker connectivity ("live", "paper", "replay")
     trading_mode: str = "live"
 
-    # Execution Mode — controls trade ownership ("PAPER" or "LIVE")
-    # "PAPER": DB/runtime is simulator truth; orphan trades may be auto-cancelled.
-    # "LIVE":  broker is position truth; requires reconciliation before cleanup.
-    # Default and invalid values MUST resolve to "PAPER" for safety.
+    # Execution Mode — DEMOTED (LIVE-13). This field is NO LONGER the routing
+    # authority. The single source of truth for execution routing is
+    # ``execution_orchestrator`` (selected + effective mode). This field is retained
+    # only as a non-authoritative compat value; routing/behavior must read
+    # ``execution_orchestrator.get_effective_mode()`` instead of this. Default and
+    # invalid values MUST still resolve to "PAPER" for safety.
     execution_mode: str = "PAPER"
 
     # Timeframe in minutes (3 for NIFTY straddle)

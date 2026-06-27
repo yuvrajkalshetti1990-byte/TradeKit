@@ -124,6 +124,13 @@ async def test_e_duplicate_guard_still_blocks(db_ready):
 
 
 # ── Integration proofs (full two-leg flow) ───────────────────────────────────
+class _PaperOk:
+    """LIVE-13 — minimal strategy trade-row persistence stub (the LIVE path reuses the
+    PAPER adapter to create the execution-agnostic trades row after both legs ACK)."""
+    async def open_strategy_trade(self, **kw):
+        return SimpleNamespace(accepted=True, order_id="TID", raw={"trade_id": "TID"})
+
+
 def _runner(is_long=False):
     strike = SimpleNamespace(strike_price=24000.0, ce_close=210.0, pe_close=190.0, is_long=is_long)
     cfg = SimpleNamespace(
@@ -131,7 +138,7 @@ def _runner(is_long=False):
         expiry_yy=26, expiry_mm=6, expiry_dd=23,
         short=SimpleNamespace(lots=2), long=SimpleNamespace(lots=6),
         index_config=SimpleNamespace(lot_size=65))
-    return SimpleNamespace(config=cfg, strikes={"S3": strike}, paper_execution_adapter=None)
+    return SimpleNamespace(config=cfg, strikes={"S3": strike}, paper_execution_adapter=_PaperOk())
 
 
 class _AckAdapter:
@@ -161,6 +168,8 @@ def _green(monkeypatch):
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     monkeypatch.setattr(zr, "DEFAULT_MASTER_PATH", _FIXTURE)
 
 
@@ -172,7 +181,9 @@ async def test_a_both_legs_reach_adapter(db_ready, monkeypatch):
     svc = ExecutionService(_runner(), live_send_adapter=adapter)
     res = await svc._live_entry(label="S3", current_time="2026-06-23T09:20:00")
     assert adapter.calls == ["NIFTY2662324000CE", "NIFTY2662324000PE"]
-    assert res.accepted is True and len(res.raw["legs"]) == 2
+    # New contract: both legs reached the send adapter (above), then the strategy trade
+    # row was created → _live_entry returns the accepted trade result.
+    assert res.accepted is True and res.order_id == "TID"
     # both legs carried the SAME straddle_group_id
     assert adapter.last_group == "SR_SHORT_ENTRY_S3_2026-06-23T09:20:00"
 

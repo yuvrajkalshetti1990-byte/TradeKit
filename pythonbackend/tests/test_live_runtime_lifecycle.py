@@ -233,4 +233,4 @@ def test_runtime_and_guard_have_no_broker_mutation_calls():
 
 def test_capability_constant_remains_false():
     from app.adapters import zerodha_live_adapter as zla
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False

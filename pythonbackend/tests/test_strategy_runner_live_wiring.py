@@ -54,6 +54,14 @@ def _reset(monkeypatch):
     rl.reset_all_limiters()
 
 
+@pytest.fixture
+def force_live(monkeypatch):
+    """LIVE-13 — routing is now the orchestrator's EFFECTIVE mode (single source of
+    truth), not config.execution_mode. Force effective LIVE so the LIVE branch of
+    ExecutionService is exercised (the runner's config mode no longer drives routing)."""
+    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+
+
 class _RecPaperAdapter:
     def __init__(self): self.opened = []; self.closed = []
     async def open_strategy_trade(self, **kw): self.opened.append(kw); return OrderResult(accepted=True, order_id="T1", raw={"x": 1})
@@ -112,7 +120,7 @@ async def test_paper_exit_delegates_unchanged():
 # ── LIVE blocked by default (readiness NO-GO) ────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_live_entry_blocked_gates_off(db_ready):
+async def test_live_entry_blocked_gates_off(db_ready, force_live):
     paper = _RecPaperAdapter()
     live = _LiveSendAdapter()
     svc = ExecutionService(_runner("LIVE", paper, live), live_send_adapter=live)
@@ -122,7 +130,7 @@ async def test_live_entry_blocked_gates_off(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_live_entry_blocked_kill_switch_after_readiness(db_ready, monkeypatch):
+async def test_live_entry_blocked_kill_switch_after_readiness(db_ready, monkeypatch, force_live):
     # readiness forced allowed → exercise the guarded boundary; kill switch blocks send
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
@@ -136,11 +144,13 @@ async def test_live_entry_blocked_kill_switch_after_readiness(db_ready, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_live_entry_blocked_duplicate(db_ready, monkeypatch):
+async def test_live_entry_blocked_duplicate(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _use_fixture_master(monkeypatch)
     import db.live_models as lm
     # Two-leg: seed a terminal duplicate for BOTH legs' correlation ids so BOTH legs
@@ -162,11 +172,13 @@ async def test_live_entry_blocked_duplicate(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_entry_all_green_reaches_mock_send_only(db_ready, monkeypatch):
+async def test_live_entry_all_green_reaches_mock_send_only(db_ready, monkeypatch, force_live):
     async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    # LIVE-11B — operator capability is now a submit-boundary gate; enable in mock.
+    monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _use_fixture_master(monkeypatch)
     live = _LiveSendAdapter()
     svc = ExecutionService(_runner("LIVE", live_send=live), live_send_adapter=live)
@@ -183,21 +195,21 @@ def test_capability_helper_prod_false():
 
 
 def test_capability_helper_env_false_blocks(monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
     # env not enabled → still false
     assert zla.is_live_send_capability_available(kill_switch_disengaged=True) is False
 
 
 def test_capability_helper_all_green_true(monkeypatch):
-    monkeypatch.setattr(zla, "LIVE_SEND_CAPABILITY_IMPLEMENTED", True)
-    monkeypatch.setattr(zla, "_zerodha_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(zla, "is_live_execution_available", lambda: True)
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
     assert zla.is_live_send_capability_available(kill_switch_disengaged=True) is True
 
 
 def test_capability_constant_remains_false_after_reload():
     import importlib
     importlib.reload(zla)
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 # ── Invariants ───────────────────────────────────────────────────────────────

@@ -108,8 +108,11 @@ def test_kill_switch_env_engaged_blocks(monkeypatch):
     assert allowed is False and reason == ks.BLOCK_ENV_ENGAGED
 
 
-def test_kill_switch_disengaged_still_blocked_by_capability():
-    """Even disengaged, capability constant False keeps mutations blocked."""
+def test_kill_switch_disengaged_still_blocked_by_capability(monkeypatch):
+    """Even disengaged, runtime capability UNAVAILABLE keeps mutations blocked
+    (LIVE-12 — capability is now runtime, not a compile-time constant)."""
+    monkeypatch.setattr(
+        "app.adapters.zerodha_live_adapter.is_live_execution_available", lambda: False)
     ks.disengage_kill_switch(operator="yuvi", reason="test")
     allowed, reason = ks.is_broker_mutation_allowed()
     assert allowed is False and reason == ks.BLOCK_CAPABILITY_OFF
@@ -257,7 +260,7 @@ def test_no_api_route_can_submit_live_order():
 
 def test_capability_constant_remains_false():
     from app.adapters import zerodha_live_adapter as zla
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
 def test_manual_cli_still_requires_env_and_confirmation():

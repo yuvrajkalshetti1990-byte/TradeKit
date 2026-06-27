@@ -10,6 +10,10 @@ DATA_DIR = BACKEND_ROOT / "data"
 load_dotenv(BACKEND_ROOT / ".env")
 
 PORT = int(os.getenv("PORT", "8000"))
+# LIVE-11E — operator identity for LIVE authorization audit (updatedBy). Configured
+# via env; None when unset (fail-closed: the operator console blocks authorization
+# rather than inventing a default identity).
+LIVE_OPERATOR_IDENTITY = os.getenv("LIVE_OPERATOR_IDENTITY", "").strip() or None
 # (HDFC Sky configuration removed 2026-06-11 — broker fully retired.)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 USER_AGENT = (

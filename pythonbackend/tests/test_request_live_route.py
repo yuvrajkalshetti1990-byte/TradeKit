@@ -1,114 +1,100 @@
-"""POST /api/v1/strategy/request-live — fail-closed LIVE request flow.
-Offline; no broker call; no order; default blocked.
+"""POST /api/v1/strategy/request-live — LIVE-13 consolidated shim.
+
+The former heavily-gated request-live flow (confirmation phrase + uiLiveApproved +
+fresh readiness) was REPLACED by automatic orchestration. This route is now a thin,
+backward-compatible shim that delegates to the single selected-mode authority
+(``execution_orchestrator``). These tests verify the new contract: it records the
+SELECTED mode via the orchestrator, places no order, and keeps the legacy
+PUT /config + broker-registry LIVE blocks intact. Offline; no broker call.
 """
 from __future__ import annotations
 
 import pathlib
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 import app.routes.strategy_routes as sr
-from app.routes.strategy_routes import request_live, RequestLiveBody, REQUEST_LIVE_CONFIRMATION_TEXT
+from app.routes.strategy_routes import request_live, RequestLiveBody
+from app.services import execution_orchestrator as orch
 
 _BACKEND = pathlib.Path(__file__).resolve().parents[1]
-_GOOD = REQUEST_LIVE_CONFIRMATION_TEXT
 
 
 def _body(**kw):
-    base = dict(index="NIFTY", requestedMode="LIVE", confirmationText=_GOOD, uiLiveApproved=True)
+    base = dict(index="NIFTY", requestedMode="LIVE")
     base.update(kw)
     return RequestLiveBody(**base)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_orchestrator(tmp_path, monkeypatch):
+    # No disk writes / no real evaluation side effects.
+    monkeypatch.setattr(orch, "_store_path", lambda: tmp_path / "exec_orch.json")
+    orch.reset_for_tests()
+
+    async def _noop_eval(index=None):
+        return orch.get_state()
+
+    monkeypatch.setattr(orch, "evaluate", _noop_eval)
+    yield
+    orch.reset_for_tests()
+
+
 @pytest.mark.asyncio
-async def test_rejects_non_live_mode():
-    r = await request_live(_body(requestedMode="PAPER"))
+async def test_rejects_bad_mode():
+    r = await request_live(_body(requestedMode="BOGUS"))
     assert r["status"] == "error" and r["code"] == "BAD_REQUESTED_MODE"
 
 
 @pytest.mark.asyncio
-async def test_rejects_wrong_phrase():
-    r = await request_live(_body(confirmationText="i understand"))
-    assert r["status"] == "error" and r["code"] == "BAD_CONFIRMATION"
+async def test_live_delegates_to_orchestrator_selected_mode():
+    r = await request_live(_body(requestedMode="LIVE"))
+    assert r["status"] == "success" and r["mode"] == "LIVE"
+    # Recorded as the operator's SELECTED mode (single source of truth).
+    assert orch.get_selected_mode() == "LIVE"
+    # Effective mode is NOT flipped to LIVE by the route — that is decided by the
+    # orchestrator's health evaluation. The route only records intent.
+    assert "data" in r and r["data"]["selectedMode"] == "LIVE"
 
 
 @pytest.mark.asyncio
-async def test_rejects_missing_phrase():
-    r = await request_live(_body(confirmationText=""))
-    assert r["status"] == "error" and r["code"] == "BAD_CONFIRMATION"
+async def test_paper_delegates_to_orchestrator():
+    r = await request_live(_body(requestedMode="PAPER"))
+    assert r["status"] == "success" and r["mode"] == "PAPER"
+    assert orch.get_selected_mode() == "PAPER"
 
 
 @pytest.mark.asyncio
-async def test_rejects_no_ui_approval():
-    r = await request_live(_body(uiLiveApproved=False))
-    assert r["status"] == "error" and r["code"] == "UI_LIVE_NOT_APPROVED"
-
-
-@pytest.mark.asyncio
-async def test_blocked_when_readiness_no_go_default():
-    # default readiness = NO-GO (capability False); must block with blockers/evidence
-    r = await request_live(_body())
-    assert r["status"] == "blocked" and r["code"] == "LIVE_NOT_READY"
-    assert len(r["blockers"]) > 0
-    assert "evidence" in r and "warnings" in r
-
-
-@pytest.mark.asyncio
-async def test_blocked_does_not_mutate_runner_config():
-    fake = SimpleNamespace(config=SimpleNamespace(execution_mode="PAPER"))
-    with patch.object(sr, "get_runner", lambda idx: fake):
-        r = await request_live(_body())
-    assert r["status"] == "blocked"
-    assert fake.config.execution_mode == "PAPER", "blocked request must NOT mutate mode"
-
-
-@pytest.mark.asyncio
-async def test_blocked_attempt_is_audited(caplog):
-    import logging
-    with caplog.at_level(logging.WARNING):
-        await request_live(_body())
-    assert any("LIVE_REQUEST_ATTEMPT" in m and "BLOCKED" in m for m in caplog.messages)
+async def test_no_confirmation_phrase_required():
+    # The shim ignores confirmationText/uiLiveApproved entirely (they are gone from
+    # the operator flow). Omitting them must still succeed.
+    r = await request_live(RequestLiveBody(index="NIFTY", requestedMode="LIVE"))
+    assert r["status"] == "success" and r["mode"] == "LIVE"
 
 
 @pytest.mark.asyncio
 async def test_route_makes_no_broker_call_source():
-    """The route source contains no broker mutation/order call."""
+    """The request_live function body contains no broker mutation/order call."""
     src = (_BACKEND / "app/routes/strategy_routes.py").read_text()
-    # the request_live function body (between its def and the next @router) has no broker send
     start = src.index("async def request_live(")
-    end = src.index("@router.get(\"/trades\")", start)
+    end = src.index('@router.get("/trades")', start)
     body = src[start:end]
-    for banned in ("place_order", "cancel_order", "submit_live_order", "submit_manual_test_limit_order",
-                   "_KITE_PLACE_ORDER_URL", ".post(", "fetch_quotes"):
+    for banned in ("place_order", "cancel_order", "submit_live_order",
+                   "submit_manual_test_limit_order", "_KITE_PLACE_ORDER_URL", "fetch_quotes"):
         assert banned not in body, f"request_live must not reference {banned}"
 
 
-@pytest.mark.asyncio
-async def test_mocked_all_green_approves_mode_no_order():
-    fake = SimpleNamespace(config=SimpleNamespace(execution_mode="PAPER"))
-
-    async def _ready(*, ui_live_approved=False):
-        return {"strategyRunnerLiveAllowed": True, "blockers": [], "warnings": [], "evidence": {}}
-
-    sent = []
-    with patch("app.services.live_readiness.evaluate_live_readiness", _ready), \
-         patch.object(sr, "get_runner", lambda idx: fake), \
-         patch("app.services.live_execution_service.submit_live_order",
-               lambda *a, **k: sent.append(1)):
-        r = await request_live(_body())
-    assert r["status"] == "success" and r["mode"] == "LIVE"
-    assert fake.config.execution_mode == "LIVE"   # backend-owned transition
-    assert sent == [], "approving mode must NOT place any order"
-
-
-def test_production_capability_false_blocks():
+def test_production_capability_false_blocks_by_default():
+    # The send backstop remains fail-closed by default (capability/arm default OFF):
+    # the orchestrator is the ONLY thing that may arm them, and only when healthy.
     from app.adapters import zerodha_live_adapter as zla
-    assert zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert zla.live_send_allowed() is False
 
 
-def test_config_and_routing_still_block_live():
+def test_config_and_routing_still_block_live_from_settings():
+    # LIVE can still never be enabled from Strategy Settings (PUT /config) or the
+    # generic broker-routing update — only via the orchestrator selected-mode path.
     s = (_BACKEND / "app/routes/strategy_routes.py").read_text()
     assert "LIVE_MODE_BLOCKED_BY_BROKER_REGISTRY" in s
     reg = (_BACKEND / "app/services/broker_registry.py").read_text()

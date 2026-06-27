@@ -11,10 +11,10 @@ POSTURE (fail-safe):
       1. the switch has been explicitly disengaged by an operator
          (``disengage_kill_switch``) for this process, AND
       2. the env kill flag ``LIVE_KILL_SWITCH_ENGAGED`` is not "true", AND
-      3. the broker send capability constant is implemented
-         (``LIVE_SEND_CAPABILITY_IMPLEMENTED``).
-  - Today (3) is False, so mutations are blocked regardless — this layer is a
-    dormant guard ready for the future live path, not an enabler.
+      3. runtime Technical Capability is available
+         (``is_live_execution_available()`` — the execution pipeline is healthy).
+  - This layer only answers "is a broker mutation permitted?"; arming + the full
+    submit gate chain still apply before any real order is sent.
 
 This module performs NO broker calls and is not wired into StrategyRunner or any
 route. It only answers "is a mutation allowed?" and records the decision.
@@ -74,12 +74,12 @@ def is_broker_mutation_allowed() -> tuple[bool, str]:
     with _lock:
         if _engaged:
             return False, BLOCK_NOT_DISENGAGED
-    # Even when disengaged, the send capability must be implemented.
+    # Even when disengaged, runtime Technical Capability must be available (LIVE-12).
     try:
-        from app.adapters.zerodha_live_adapter import LIVE_SEND_CAPABILITY_IMPLEMENTED
+        from app.adapters.zerodha_live_adapter import is_live_execution_available
     except Exception:
         return False, BLOCK_CAPABILITY_OFF
-    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+    if not is_live_execution_available():
         return False, BLOCK_CAPABILITY_OFF
     return True, "ALLOWED"
 

@@ -21,7 +21,8 @@ async def test_readiness_route_default_no_go():
     for k in ("blockers", "warnings", "evidence", "killSwitchEngaged",
               "capabilityImplemented", "liveEnvEnabled", "manualCliAllowed", "executionMode"):
         assert k in d, f"missing field {k}"
-    assert d["capabilityImplemented"] is False
+    # LIVE-12: capability is runtime; default-safe NO-GO is the disarmed host + kill switch.
+    assert d["executionArmed"] is False
     assert d["killSwitchEngaged"] is True
     assert d["executionMode"] == "PAPER"
     assert len(d["blockers"]) > 0

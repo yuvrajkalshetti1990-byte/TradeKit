@@ -84,6 +84,26 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _merge_execution_orchestrator(data: dict[str, Any]) -> dict[str, Any]:
+    """Overlay the single-source-of-truth execution-mode state onto a status payload.
+    ``executionMode`` is overridden with the EFFECTIVE routing mode (never the
+    config field). Adds selected/effective/status/reason/warnings/preparation."""
+    try:
+        from app.services import execution_orchestrator as orch
+        st = orch.get_state()
+        data["selectedMode"] = st["selectedMode"]
+        data["effectiveMode"] = st["effectiveMode"]
+        data["executionMode"] = st["effectiveMode"]  # compat: now means EFFECTIVE
+        data["executionStatus"] = st["status"]
+        data["executionReason"] = st["reason"]
+        data["executionWarnings"] = st["warnings"]
+        data["executionPreparation"] = st["preparation"]
+        data["emergencyStop"] = st["emergencyStop"]
+    except Exception as exc:  # status must never fail on orchestrator hiccup
+        logger.warning(f"EXEC_ORCH_STATUS_MERGE_FAILED | {type(exc).__name__}")
+    return data
+
+
 @router.get("/status")
 async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
     """Get the current strategy engine status."""
@@ -99,7 +119,7 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
         config = StrategyConfig.load_from_disk(idx)
         return {
             "status": "success",
-            "data": {
+            "data": _merge_execution_orchestrator({
                 "engineRunning": False,
                 "lastDataReceivedAt": None,
                 "marketOpen": is_market_open(),
@@ -115,11 +135,12 @@ async def strategy_status(index: str = "NIFTY") -> dict[str, Any]:
                     "floatingPnl": 0,
                     "totalPnl": 0
                 }
-            },
+            }),
         }
 
     status = runner.get_status()
     status["marketOpen"] = is_market_open()
+    status = _merge_execution_orchestrator(status)
     return {"status": "success", "data": status}
 
 
@@ -467,82 +488,42 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
     }
 
 
-# ── LIVE request flow (control-plane only; NO order placement) ───────────────
-# POST /api/v1/strategy/request-live — the ONLY route that may transition the
-# runner to LIVE, and only when the readiness gate passes AT REQUEST TIME. It
-# places NO order, calls NO broker API, and (because the capability backstop is
-# False) ALWAYS returns blocked in production today. The legacy PUT /config and
-# PUT /broker/routing LIVE rejections remain unchanged.
-REQUEST_LIVE_CONFIRMATION_TEXT = "I UNDERSTAND REAL ORDERS WILL BE PLACED"
-
-
+# ── LIVE request flow (LIVE-13: consolidated into the single orchestrator) ───────
+# The former heavily-gated manual request-live flow (confirmation phrase + UI
+# approval + fresh readiness) is REPLACED by automatic orchestration. This route is
+# now a thin, backward-compatible shim that delegates to the single selected-mode
+# authority (``execution_orchestrator``). There is exactly ONE selected-mode entry
+# point of record — ``POST /api/v1/live/execution-mode`` — and this shim funnels into
+# the same orchestrator so no parallel LIVE-enable path remains. It places NO order;
+# the submit boundary still re-gates every signal.
 class RequestLiveBody(BaseModel):
     index: str = "NIFTY"
     requestedMode: str
-    confirmationText: str
+    confirmationText: str | None = None
     uiLiveApproved: bool = False
     clientEvidenceId: str | None = None
 
 
 @router.post("/request-live")
 async def request_live(body: RequestLiveBody) -> dict[str, Any]:
-    """Gated LIVE-mode request. Re-runs readiness fresh; fail-closed; audited.
-    Never places/cancels/modifies an order; never calls a broker mutation API."""
-
-    def _audit(result: str, blockers: list[str]) -> None:
-        from zoneinfo import ZoneInfo
-        logger.warning(
-            "LIVE_REQUEST_ATTEMPT | ts=%s | index=%s | requestedMode=%s | result=%s | "
-            "uiApproved=%s | evidenceId=%s | blockers=%s",
-            datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(), body.index,
-            body.requestedMode, result, body.uiLiveApproved, body.clientEvidenceId,
-            blockers,
-        )
-
-    # (1) only LIVE is meaningful on this route
-    if (body.requestedMode or "").strip().upper() != "LIVE":
-        _audit("REJECTED_BAD_MODE", [])
+    """DEPRECATED shim → delegates to the execution orchestrator (single authority).
+    Kept only so existing callers do not break. No confirmation phrase, no broker
+    call. Use POST /api/v1/live/execution-mode going forward."""
+    mode = (body.requestedMode or "").strip().upper()
+    if mode not in ("PAPER", "LIVE"):
         return {"status": "error", "code": "BAD_REQUESTED_MODE",
-                "message": "request-live accepts requestedMode='LIVE' only."}
+                "message": "requestedMode must be PAPER or LIVE."}
 
-    # (2) exact confirmation phrase
-    if body.confirmationText != REQUEST_LIVE_CONFIRMATION_TEXT:
-        _audit("REJECTED_BAD_PHRASE", [])
-        return {"status": "error", "code": "BAD_CONFIRMATION",
-                "message": "Confirmation phrase mismatch."}
-
-    # (3) explicit UI approval flag
-    if not body.uiLiveApproved:
-        _audit("REJECTED_NO_APPROVAL", [])
-        return {"status": "error", "code": "UI_LIVE_NOT_APPROVED",
-                "message": "uiLiveApproved must be true."}
-
-    # (4) re-run the readiness gate FRESH at request time
-    from app.services.live_readiness import evaluate_live_readiness
-    verdict = await evaluate_live_readiness(ui_live_approved=body.uiLiveApproved)
-
-    if not verdict.get("strategyRunnerLiveAllowed"):
-        _audit("BLOCKED", list(verdict.get("blockers", [])))
-        return {"status": "blocked", "code": "LIVE_NOT_READY",
-                "message": "StrategyRunner LIVE is not ready.",
-                "blockers": verdict.get("blockers", []),
-                "warnings": verdict.get("warnings", []),
-                "evidence": verdict.get("evidence", {})}
-
-    # (5) readiness passed (only possible when the capability backstop is True —
-    # never in production today). Transition mode through the single backend-owned
-    # setter. NO order is placed here; execution still re-gates per-signal.
+    from app.services import execution_orchestrator as orch
+    logger.warning("LIVE_REQUEST_VIA_SHIM | index=%s | mode=%s | evidenceId=%s",
+                   body.index, mode, body.clientEvidenceId)
+    orch.set_selected_mode(mode, reason="request-live shim", updated_by="OPERATOR")
     try:
-        idx = IndexType(body.index)
+        await orch.evaluate(body.index)
     except Exception:
-        _audit("REJECTED_BAD_INDEX", [])
-        return {"status": "error", "code": "BAD_INDEX", "message": f"Unknown index {body.index!r}."}
-    runner = get_runner(idx)
-    if runner is not None:
-        runner.config.execution_mode = "LIVE"  # backend-owned transition; no broker call
-    _audit("APPROVED", [])
-    return {"status": "success", "mode": "LIVE",
-            "message": "LIVE mode approved by readiness gate (no order placed)."}
+        pass
+    return {"status": "success", "mode": mode, "data": orch.get_state(),
+            "message": "Selected mode recorded; effective routing decided automatically."}
 
 
 @router.get("/trades")

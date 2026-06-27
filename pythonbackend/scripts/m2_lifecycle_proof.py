@@ -7,9 +7,10 @@ It drives the EXISTING guarded order path (`submit_live_order`) end to end again
 a TEMP database, using:
   - an injected FAKE send adapter (the existing ``send_adapter`` seam — the same
     double the certified test suite uses), so no broker is ever contacted;
-  - in-process doubles for the kill-switch + capability gates (localized to this
-    process only — the persistent kill switch and the LIVE_SEND_CAPABILITY flag are
-    NOT modified; nothing here can enable production LIVE).
+  - in-process doubles for the kill-switch + capability gates, including the
+    LIVE-11B operator capability switch (localized to this process only — the
+    persistent kill switch, the persisted operator capability store, and the
+    LIVE_SEND_CAPABILITY flag are NOT modified; nothing here can enable production LIVE).
 
 Stages proven, each against existing architecture:
   1. PLACE   — submit_live_order runs the full gate chain and reaches the fake send.
@@ -105,6 +106,7 @@ async def _run() -> dict:
     # ── 1) PLACE + 2) ACK ── localized gate doubles + fake send adapter ────────
     fake = _FakeSendAdapter()
     with mock.patch.object(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None), \
+         mock.patch("app.services.live_capability.is_capability_enabled", lambda: True), \
          mock.patch.object(zla, "live_send_allowed", lambda: True):
         res = await submit_live_order(order=order, correlation_id="M2_CORR_CE",
                                       send_adapter=fake)

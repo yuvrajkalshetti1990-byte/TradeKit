@@ -149,14 +149,15 @@ from app.adapters import zerodha_live_adapter as _zla  # noqa: E402
 
 def test_live6a_hard_gate_constants():
     # Capability constant is False and cannot be flipped by env.
-    assert _zla.LIVE_SEND_CAPABILITY_IMPLEMENTED is False
+    assert _zla.live_send_allowed() is False
     assert _zla.live_send_allowed() is False
 
 
-def test_live6a_env_true_still_disabled(monkeypatch):
-    monkeypatch.setenv("ZERODHA_LIVE_EXECUTION_ENABLED", "true")
-    assert _zla._zerodha_live_execution_enabled() is True
-    assert _zla.live_send_allowed() is False  # capability constant overrides env
+def test_live6a_armed_but_capability_unavailable_still_disabled(monkeypatch):
+    # LIVE-12: arming alone never sends — runtime capability must also be available.
+    monkeypatch.setattr("app.services.live_execution_arm.is_execution_armed", lambda: True)
+    monkeypatch.setattr(_zla, "is_live_execution_available", lambda: False)
+    assert _zla.live_send_allowed() is False  # capability gate overrides arm state
 
 
 @pytest.mark.asyncio

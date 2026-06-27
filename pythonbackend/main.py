@@ -16,6 +16,10 @@ from app.routes.market_data_health_routes import router as market_data_health_ro
 from app.routes.broker_readiness_routes import router as broker_readiness_router
 from app.routes.live_readiness_routes import router as live_readiness_router
 from app.routes.live_risk_routes import router as live_risk_router
+from app.routes.live_capability_routes import router as live_capability_router
+from app.routes.system_info_routes import router as system_info_router
+from app.routes.live_execution_arm_routes import router as live_execution_arm_router
+from app.routes.live_execution_mode_routes import router as live_execution_mode_router
 from app.routes.broker_account_routes import router as broker_account_router
 from app.routes.symbol_validate_routes import router as symbol_validate_router
 from app.routes.auto_strike_routes import router as auto_strike_router
@@ -35,7 +39,8 @@ from fastapi import Request
 logger = logging.getLogger(__name__)
 
 fyers_model.load_token()
-zerodha_model.load_token()
+# LIVE-13 — Zerodha no longer uses a legacy file token; the Broker Registry is the
+# single source of truth (no zerodha-token.json to load).
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -53,6 +58,24 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning(
             "LIVE_RECOVERY_SCAN_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    # LIVE-13 (Finding 3) — Zerodha EXECUTION-account position reconciliation at process
+    # startup. Relocated OUT of strategy_runner.py (which must not import the
+    # live-lifecycle layer — structural-containment invariant) to this app-lifespan hook.
+    # Read-only; runs only when the operator's SELECTED mode is LIVE. It reconciles broker
+    # positions vs DB and persists a verdict; if dirty, the readiness gate
+    # (scan_in_flight_live_orders) keeps EFFECTIVE mode = PAPER until it clears.
+    try:
+        from app.services.execution_orchestrator import get_selected_mode
+        if get_selected_mode() == "LIVE":
+            from app.services.live_lifecycle_runtime import run_position_reconciliation
+            _recon = await run_position_reconciliation()
+            logging.getLogger(__name__).warning(
+                "LIVE_STARTUP_RECON | ok=%s | blocked=%s | status=%s",
+                _recon.get("ok"), _recon.get("blocked"), _recon.get("overallStatus"))
+    except Exception as _exc:  # never block app startup on reconciliation
+        import logging
+        logging.getLogger(__name__).warning(
+            "LIVE_STARTUP_RECON_SKIPPED | %s", type(_exc).__name__)
     # Auto Start + Auto Strike scheduler (PAPER-only, IST-aware, fail-closed).
     # Background asyncio task — never a browser timer. No broker mutation.
     try:
@@ -62,11 +85,27 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning(
             "AUTO_SCHEDULER_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    # LIVE-13 — runtime order-status poller. Self-gating: a no-op unless EFFECTIVE
+    # execution mode is LIVE. Read-only against the broker (order history + tradebook
+    # GETs); advances ACK→FILLED and drives the fill→trade→P&L bridge during a live
+    # session. Never places/cancels/modifies an order.
+    try:
+        from app.services.live_order_poller import start_poller
+        start_poller()
+    except Exception as _exc:  # never block app startup on the poller
+        import logging
+        logging.getLogger(__name__).warning(
+            "LIVE_ORDER_POLLER_STARTUP_SKIPPED | %s", type(_exc).__name__)
     yield
-    # Shutdown: stop the scheduler cleanly.
+    # Shutdown: stop the scheduler + poller cleanly.
     try:
         from app.services.auto_schedule import stop_scheduler
         await stop_scheduler()
+    except Exception:
+        pass
+    try:
+        from app.services.live_order_poller import stop_poller
+        await stop_poller()
     except Exception:
         pass
 
@@ -105,6 +144,10 @@ app.include_router(market_data_health_router)
 app.include_router(broker_readiness_router)
 app.include_router(live_readiness_router)
 app.include_router(live_risk_router)
+app.include_router(live_capability_router)
+app.include_router(system_info_router)
+app.include_router(live_execution_arm_router)
+app.include_router(live_execution_mode_router)
 app.include_router(broker_account_router)
 app.include_router(symbol_validate_router)
 app.include_router(auto_strike_router)
@@ -118,20 +161,24 @@ app.include_router(automation_router)
 @app.get("/")
 async def health_check():
     # HDFC Sky removed (2026-06-11) — Fyers/Zerodha are the only brokers.
-    connected = (fyers_model._access_token is not None) or (zerodha_model._access_token is not None)
-    broker = None
-    if fyers_model._access_token:
-        broker = "Fyers"
-    elif zerodha_model._access_token:
-        broker = "Zerodha"
+    # LIVE-13 — Zerodha connectivity is sourced from the Broker Registry (single source
+    # of truth); the legacy file token was removed. Fyers keeps its own module token.
+    from app.services.broker_registry import zerodha_connected as _zerodha_connected
+    fyers_connected = fyers_model._access_token is not None
+    try:
+        zerodha_conn = _zerodha_connected()
+    except Exception:
+        zerodha_conn = False
+    connected = fyers_connected or zerodha_conn
+    broker = "Fyers" if fyers_connected else ("Zerodha" if zerodha_conn else None)
 
     return {
         "message": "Python backend running",
         "status": "active",
         "broker": broker if connected else None,
         "connected": connected,
-        "fyersConnected": fyers_model._access_token is not None,
-        "zerodhaConnected": zerodha_model._access_token is not None,
+        "fyersConnected": fyers_connected,
+        "zerodhaConnected": zerodha_conn,
     }
 
 

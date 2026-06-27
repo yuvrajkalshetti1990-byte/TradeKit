@@ -108,11 +108,14 @@ async def status_payload():
     # "disconnected"). The legacy flag is retained only as a diagnostic field.
     from app.services import broker_registry as reg
 
-    legacy_zerodha_token = zerodha_model._access_token is not None
+    # LIVE-13 — the legacy file token (zerodha_model._access_token / zerodha-token.json)
+    # was removed; the Broker Registry is the sole authority. Retained as a False
+    # diagnostic so the /auth/status response shape is unchanged.
+    legacy_zerodha_token = False
     try:
         zerodha_connected = reg.zerodha_connected()
     except Exception:
-        zerodha_connected = legacy_zerodha_token  # fail-safe to legacy if registry read fails
+        zerodha_connected = False  # fail-closed if the registry read fails
 
     fyers_connected = fyers_model._access_token is not None
     connected = fyers_connected or zerodha_connected

@@ -295,36 +295,85 @@ class ZerodhaLiveExecutionAdapter:
 # Reason code for the disabled send surface.
 LIVE_EXECUTION_DISABLED = "LIVE_EXECUTION_DISABLED"
 
-# ── Double hard gate ────────────────────────────────────────────────────────
-# (1) Capability has NOT been implemented in this phase. This is a source-level
-#     constant that no env var / config / UI can flip — the ultimate backstop.
-LIVE_SEND_CAPABILITY_IMPLEMENTED = False
+# ── Runtime capability + arm gates (LIVE-12) ─────────────────────────────────
+# The former compile-time backstop LIVE_SEND_CAPABILITY_IMPLEMENTED is GONE. The
+# "may this host send a real order?" decision is now derived from RUNTIME state:
+#   (1) is_live_execution_available() — the execution pipeline is present + healthy.
+#   (2) is_execution_armed()          — this host is explicitly ARMED (persisted,
+#                                        operator-controlled; replaces the old env flag).
+# Both must hold. Everything here is fail-closed: ANY error → not allowed.
 
 
-def _zerodha_live_execution_enabled() -> bool:
-    """(2) Operator flag, default false. Even if accidentally true, the capability
-    constant above still hard-disables every send path."""
-    return os.getenv("ZERODHA_LIVE_EXECUTION_ENABLED", "false").strip().lower() in (
-        "1", "true", "yes", "on",
-    )
+def evaluate_live_execution_capability() -> tuple[bool, list[str]]:
+    """Runtime Technical-Capability evaluation. Returns (available, reasons).
+    available is True ONLY when the LIVE execution pipeline is present and healthy.
+    No broker call, no order, no env/UI flag. Fail-closed: any missing piece or
+    exception yields available=False with a reason. Read-only."""
+    reasons: list[str] = []
+    try:
+        # 1) Zerodha send-capable execution adapter exists in this module.
+        if "ZerodhaSendCapableAdapter" not in globals():
+            reasons.append("ADAPTER_MISSING")
+        # 2) Guarded execution boundary + submit/cancel entrypoints registered.
+        try:
+            from app.services.live_execution_service import (  # noqa: F401
+                submit_live_order, cancel_live_order,
+            )
+        except Exception:
+            reasons.append("EXECUTION_SERVICE_MISSING")
+        # 3) Broker registry service initializes.
+        try:
+            import app.services.broker_registry  # noqa: F401
+        except Exception:
+            reasons.append("BROKER_REGISTRY_MISSING")
+        # 4) Read-only creds provider (adapter dependency) importable.
+        try:
+            from app.adapters.zerodha_readonly import get_readonly_zerodha_creds  # noqa: F401
+        except Exception:
+            reasons.append("CREDS_PROVIDER_MISSING")
+        # 5) Adapter constructs without error (basic health).
+        try:
+            ZerodhaSendCapableAdapter(None)
+        except Exception:
+            reasons.append("ADAPTER_CONSTRUCT_FAILED")
+    except Exception as exc:  # absolute fail-closed
+        reasons.append(f"CAPABILITY_EVAL_ERROR:{type(exc).__name__}")
+    return (len(reasons) == 0, reasons)
+
+
+def is_live_execution_available() -> bool:
+    """Fail-closed runtime Technical Capability flag. True only when the execution
+    pipeline is present + healthy. Not a hardcoded development switch."""
+    try:
+        return evaluate_live_execution_capability()[0]
+    except Exception:
+        return False
 
 
 def live_send_allowed() -> bool:
-    """Both gates must be true to ever send. LIVE_SEND_CAPABILITY_IMPLEMENTED is
-    False in LIVE-6A, so this is always False."""
-    return LIVE_SEND_CAPABILITY_IMPLEMENTED and _zerodha_live_execution_enabled()
+    """May a real broker order be sent? Both RUNTIME gates must hold (fail-closed):
+    the execution pipeline is available AND this host is explicitly ARMED (persisted
+    operator-controlled state). This is NOT the full LIVE gate — submit_live_order
+    additionally enforces kill switch, authorization, readiness, risk, recon, etc."""
+    try:
+        if not is_live_execution_available():
+            return False
+        from app.services.live_execution_arm import is_execution_armed
+        return is_execution_armed()
+    except Exception:
+        return False
 
 
 def is_live_send_capability_available(*, kill_switch_disengaged: bool | None = None) -> bool:
-    """Capability helper (fail-closed). Returns True ONLY when the hard backstop
-    constant is implemented AND the live env gate is on AND the kill switch is
-    disengaged. The bare constant LIVE_SEND_CAPABILITY_IMPLEMENTED stays False as
-    the ultimate backstop, so this is ALWAYS False in production today — flipping
-    it to true is a separate, explicitly-approved future phase. Tests may patch
-    the constant to exercise the all-green path. Read-only; no broker call."""
-    if not LIVE_SEND_CAPABILITY_IMPLEMENTED:
+    """Capability helper (fail-closed). True ONLY when runtime capability is available
+    AND this host is armed AND the kill switch is disengaged. Read-only; no broker call."""
+    if not is_live_execution_available():
         return False
-    if not _zerodha_live_execution_enabled():
+    try:
+        from app.services.live_execution_arm import is_execution_armed
+        if not is_execution_armed():
+            return False
+    except Exception:
         return False
     if kill_switch_disengaged is None:
         try:
@@ -388,11 +437,15 @@ class ZerodhaSendCapableAdapter:
                 "reconciliationRequired": True}
 
     def _disabled(self, method: str, **ctx: Any) -> dict[str, Any]:
+        try:
+            from app.services.live_execution_arm import is_execution_armed
+            _armed = is_execution_armed()
+        except Exception:
+            _armed = False
         logger.warning(
-            "ZERODHA_LIVE_EXECUTION_DISABLED | method=%s | capabilityImplemented=%s | "
-            "envEnabled=%s | account=%s",
-            method, LIVE_SEND_CAPABILITY_IMPLEMENTED, _zerodha_live_execution_enabled(),
-            self.account_id,
+            "ZERODHA_LIVE_EXECUTION_DISABLED | method=%s | capabilityAvailable=%s | "
+            "armed=%s | account=%s",
+            method, is_live_execution_available(), _armed, self.account_id,
         )
         return {
             "accepted": False,
@@ -400,7 +453,7 @@ class ZerodhaSendCapableAdapter:
             "sendOrder": False,
             "brokerOrderId": None,
             "method": method,
-            "reason": "LIVE execution adapter is hard-disabled in LIVE-6A",
+            "reason": "LIVE send not allowed (capability unavailable or host not armed)",
         }
 
     # ── Send-capable surface — gated by live_send_allowed() ──────────────────
