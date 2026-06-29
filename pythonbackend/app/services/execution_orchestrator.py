@@ -43,6 +43,11 @@ _ORCHESTRATOR_OPERATOR = "AUTO_ORCHESTRATOR"
 _FIELDS = ("selectedMode", "selectedBy", "selectedAt", "emergencyStop",
            "emergencyStopBy", "emergencyStopAt", "reason")
 
+# Execution routing has EXACTLY two states: PAPER (simulated) and LIVE (real, gated).
+# Engine lifecycle (warmup/indicators/day-open/signals) is a SEPARATE concern and is
+# not encoded here. Default PAPER (safe simulated routing).
+_VALID_MODES = ("PAPER", "LIVE")
+
 _DEFAULT: dict[str, Any] = {
     "selectedMode": "PAPER",
     "selectedBy": None,
@@ -94,7 +99,7 @@ def load_state() -> dict[str, Any]:
     except Exception as exc:  # malformed → fail safe to PAPER
         logger.warning("EXEC_ORCH_LOAD_FAILED | error=%s — defaulting to PAPER", type(exc).__name__)
         return dict(_DEFAULT)
-    # Coerce to safe types.
+    # Coerce: routing is exactly PAPER | LIVE; anything else fails safe to PAPER.
     data["selectedMode"] = "LIVE" if str(data.get("selectedMode")).upper() == "LIVE" else "PAPER"
     data["emergencyStop"] = data.get("emergencyStop") is True
     return data
@@ -307,11 +312,18 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
     with _lock:
         _rt.last_index = idx
 
-    # 1. PAPER selected → stand down, route PAPER.
+    from app.services import live_preparation as prep
+    # ENGINE LIFECYCLE (warmup) is a SEPARATE concern from execution routing and is
+    # owned by auto_schedule (AutoStartEngine) — the engine warms regardless of
+    # PAPER/LIVE. The orchestrator only decides routing and surfaces a warmup-health
+    # warning so a late/absent warmup (which delays Day Open + indicators) is never silent.
+    _ww = prep.warmup_warning(idx)
+
+    # PAPER selected → route simulated PAPER (engine warms independently of routing).
     if selected != "LIVE":
         _stand_down_live("selected PAPER")
         _set_runtime(effective="PAPER", status=STATUS_PAPER, reason=None,
-                     warnings=[], preparation=[])
+                     warnings=([_ww] if _ww else []), preparation=[])
         return get_state()
 
     # 2. Emergency stop → forced PAPER until operator clears it.
@@ -375,6 +387,11 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
 
     # 3f. Timeout overlay (warning ~09:12, critical ~09:15) — never silent.
     warnings = _timeout_overlay(report, effective, status, reason)
+    # Warmup-health: if the engine is not warmed by the deadline, Day Open + indicators
+    # are delayed — surface it (observability only; never starts the engine).
+    _ww = prep.warmup_warning(idx)
+    if _ww and _ww not in warnings:
+        warnings.insert(0, _ww)
 
     _set_runtime(effective=effective, status=status, reason=reason,
                  warnings=warnings, preparation=steps)
