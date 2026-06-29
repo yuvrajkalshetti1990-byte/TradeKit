@@ -21,8 +21,8 @@ def _isolate(tmp_path, monkeypatch):
 
 def test_defaults_when_missing():
     s = au.load_settings()
-    assert s["autoStartPaperEngineEnabled"] is True
-    assert s["autoStartPaperEngineTimeIst"] == "09:01"
+    assert s["autoStartEngineEnabled"] is True
+    assert s["autoStartEngineTimeIst"] == "09:01"
     assert s["autoStrikeSelectionEnabled"] is True
     assert s["autoStrikeSelectionTimeIst"] == "09:08"
     assert s["autoStrikeSelectionSource"] == "LIVE_QUOTE"
@@ -44,7 +44,7 @@ def test_invalid_times(t):
 
 def test_save_rejects_invalid_time():
     with pytest.raises(ValueError):
-        au.save_settings({"autoStartPaperEngineTimeIst": "9.1"})
+        au.save_settings({"autoStartEngineTimeIst": "9.1"})
 
 
 def test_save_rejects_invalid_source():
@@ -59,27 +59,27 @@ def test_save_rejects_invalid_index():
 
 def test_save_rejects_non_bool_flag():
     with pytest.raises(ValueError):
-        au.save_settings({"autoStartPaperEngineEnabled": "yes"})
+        au.save_settings({"autoStartEngineEnabled": "yes"})
 
 
 # ── persistence / restart-safety ──────────────────────────────────────────────
 
 def test_save_then_load_roundtrip():
-    au.save_settings({"autoStartPaperEngineEnabled": False,
-                      "autoStartPaperEngineTimeIst": "09:05",
+    au.save_settings({"autoStartEngineEnabled": False,
+                      "autoStartEngineTimeIst": "09:05",
                       "autoStrikeSelectionTimeIst": "09:10",
                       "defaultIndex": "banknifty"})
     s = au.load_settings()  # simulates restart (fresh read from disk)
-    assert s["autoStartPaperEngineEnabled"] is False
-    assert s["autoStartPaperEngineTimeIst"] == "09:05"
+    assert s["autoStartEngineEnabled"] is False
+    assert s["autoStartEngineTimeIst"] == "09:05"
     assert s["autoStrikeSelectionTimeIst"] == "09:10"
     assert s["defaultIndex"] == "BANKNIFTY"  # normalized upper
 
 
 def test_unknown_keys_dropped():
-    saved = au.save_settings({"autoStartPaperEngineTimeIst": "09:02", "bogus": 1})
+    saved = au.save_settings({"autoStartEngineTimeIst": "09:02", "bogus": 1})
     assert "bogus" not in saved
-    assert saved["autoStartPaperEngineTimeIst"] == "09:02"
+    assert saved["autoStartEngineTimeIst"] == "09:02"
 
 
 def test_corrupt_file_falls_back_to_defaults(tmp_path):
@@ -108,22 +108,22 @@ def test_get_settings_defaults(client):
     r = client.get("/api/v1/automation/settings")
     assert r.status_code == 200
     d = r.json()["data"]
-    assert d["autoStartPaperEngineTimeIst"] == "09:01"
+    assert d["autoStartEngineTimeIst"] == "09:01"
     assert d["autoStrikeSelectionTimeIst"] == "09:08"
 
 
 def test_put_settings_valid(client):
     r = client.put("/api/v1/automation/settings",
-                   json={"autoStartPaperEngineTimeIst": "09:03"})
+                   json={"autoStartEngineTimeIst": "09:03"})
     assert r.status_code == 200
-    assert r.json()["data"]["autoStartPaperEngineTimeIst"] == "09:03"
+    assert r.json()["data"]["autoStartEngineTimeIst"] == "09:03"
     # persisted
-    assert client.get("/api/v1/automation/settings").json()["data"]["autoStartPaperEngineTimeIst"] == "09:03"
+    assert client.get("/api/v1/automation/settings").json()["data"]["autoStartEngineTimeIst"] == "09:03"
 
 
 def test_put_settings_invalid_time_422(client):
     r = client.put("/api/v1/automation/settings",
-                   json={"autoStartPaperEngineTimeIst": "9.1"})
+                   json={"autoStartEngineTimeIst": "9.1"})
     assert r.status_code == 422
     assert r.json()["code"] == "INVALID_AUTOMATION_SETTINGS"
 

@@ -8,8 +8,8 @@ import React, { useEffect, useState } from 'react';
 // fields below are placeholders until the scheduler/Strike-Selection-Master land.
 
 interface AutomationSettingsState {
-  autoStartPaperEngineEnabled: boolean;
-  autoStartPaperEngineTimeIst: string;
+  autoStartEngineEnabled: boolean;
+  autoStartEngineTimeIst: string;
   autoStrikeSelectionEnabled: boolean;
   autoStrikeSelectionTimeIst: string;
   autoStrikeSelectionSource: string;
@@ -18,8 +18,8 @@ interface AutomationSettingsState {
 }
 
 const DEFAULTS: AutomationSettingsState = {
-  autoStartPaperEngineEnabled: true,
-  autoStartPaperEngineTimeIst: '09:01',
+  autoStartEngineEnabled: true,
+  autoStartEngineTimeIst: '09:01',
   autoStrikeSelectionEnabled: true,
   autoStrikeSelectionTimeIst: '09:08',
   autoStrikeSelectionSource: 'LIVE_QUOTE',
@@ -142,7 +142,7 @@ const AutomationSettings = () => {
   };
 
   const timesValid =
-    HHMM.test(s.autoStartPaperEngineTimeIst) && HHMM.test(s.autoStrikeSelectionTimeIst);
+    HHMM.test(s.autoStartEngineTimeIst) && HHMM.test(s.autoStrikeSelectionTimeIst);
 
   const save = async () => {
     if (!timesValid) {
@@ -188,8 +188,8 @@ const AutomationSettings = () => {
         <label className="flex items-center gap-3 cursor-pointer">
           <input
             type="checkbox"
-            checked={s.autoStartPaperEngineEnabled}
-            onChange={(e) => setS({ ...s, autoStartPaperEngineEnabled: e.target.checked })}
+            checked={s.autoStartEngineEnabled}
+            onChange={(e) => setS({ ...s, autoStartEngineEnabled: e.target.checked })}
             className="h-4 w-4 accent-blue-600"
           />
           <span className="text-gray-200 text-sm">Auto start PAPER engine</span>
@@ -198,8 +198,8 @@ const AutomationSettings = () => {
           <label className="text-gray-400 text-sm w-44">Auto start time (IST)</label>
           <input
             type="time"
-            value={s.autoStartPaperEngineTimeIst}
-            onChange={(e) => setS({ ...s, autoStartPaperEngineTimeIst: e.target.value })}
+            value={s.autoStartEngineTimeIst}
+            onChange={(e) => setS({ ...s, autoStartEngineTimeIst: e.target.value })}
             className="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-sm text-white"
           />
           <span className="text-gray-500 text-xs">IST</span>

@@ -202,7 +202,7 @@ async def _fire_select(index: str, now: datetime, today: str, settings: dict[str
         logger.warning(f"AUTO_SELECT_FAILED_CLOSED | index={index} | reason={source} | engine NOT started")
         _state.warmup_status = "FAILED"
         return
-    if not settings.get("autoStartPaperEngineEnabled"):
+    if not settings.get("autoStartEngineEnabled"):
         logger.info(f"AUTO_START_DISABLED | index={index} | strikes saved, engine not auto-started")
         _state.warmup_status = "SKIPPED"
         return
@@ -242,7 +242,7 @@ async def run_tick(now: datetime | None = None) -> dict[str, Any]:
     index = settings.get("defaultIndex", "NIFTY")
     actions: list[str] = []
 
-    if not (settings.get("autoStartPaperEngineEnabled") or settings.get("autoStrikeSelectionEnabled")):
+    if not (settings.get("autoStartEngineEnabled") or settings.get("autoStrikeSelectionEnabled")):
         return {"actions": actions, "reason": "automation_disabled"}
     if not _is_market_day(index, now):
         return {"actions": actions, "reason": "not_market_day"}
@@ -251,9 +251,9 @@ async def run_tick(now: datetime | None = None) -> dict[str, Any]:
     now_min = now.hour * 60 + now.minute
 
     prepare_key = f"prepare:{index}"
-    if (settings.get("autoStartPaperEngineEnabled")
+    if (settings.get("autoStartEngineEnabled")
             and prepare_key not in _state.fired
-            and now_min >= _hhmm_to_min(settings["autoStartPaperEngineTimeIst"])):
+            and now_min >= _hhmm_to_min(settings["autoStartEngineTimeIst"])):
         _state.fired.add(prepare_key)
         actions.append("prepare")
         await _fire_prepare(index, now)
@@ -270,8 +270,8 @@ async def run_tick(now: datetime | None = None) -> dict[str, Any]:
 
 def _next_run_ist(settings: dict[str, Any], now: datetime) -> str | None:
     times = []
-    if settings.get("autoStartPaperEngineEnabled"):
-        times.append(settings["autoStartPaperEngineTimeIst"])
+    if settings.get("autoStartEngineEnabled"):
+        times.append(settings["autoStartEngineTimeIst"])
     if settings.get("autoStrikeSelectionEnabled"):
         times.append(settings["autoStrikeSelectionTimeIst"])
     if not times:

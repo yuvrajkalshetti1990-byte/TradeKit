@@ -26,9 +26,12 @@ _VALID_SOURCES = {"LIVE_QUOTE"}
 _VALID_INDICES = {"NIFTY", "BANKNIFTY", "SENSEX"}
 
 # Approved Phase A defaults. "9.1 AM IST" is 09:01 IST; auto-strike at 09:08 IST.
+# AutoStartEngine is an ENGINE-LIFECYCLE setting (warmup), independent of execution
+# routing (PAPER/LIVE). It controls only whether the engine auto-starts to warm market
+# data / indicators / Day Open / signals — it does NOT decide PAPER vs LIVE routing.
 DEFAULTS: dict[str, Any] = {
-    "autoStartPaperEngineEnabled": True,
-    "autoStartPaperEngineTimeIst": "09:01",
+    "autoStartEngineEnabled": True,
+    "autoStartEngineTimeIst": "09:01",
     "autoStrikeSelectionEnabled": True,
     "autoStrikeSelectionTimeIst": "09:08",
     "autoStrikeSelectionSource": "LIVE_QUOTE",
@@ -46,15 +49,35 @@ def is_valid_time(value: Any) -> bool:
     return isinstance(value, str) and bool(_TIME_RE.match(value))
 
 
+# Backward-compat: the old PAPER-coupled key names are accepted as aliases of the new
+# engine-lifecycle names, so existing persisted settings + clients keep working.
+_KEY_ALIASES = {
+    "autoStartPaperEngineEnabled": "autoStartEngineEnabled",
+    "autoStartPaperEngineTimeIst": "autoStartEngineTimeIst",
+}
+
+
+def _apply_aliases(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return raw
+    out = dict(raw)
+    for old, new in _KEY_ALIASES.items():
+        if old in out and new not in out:
+            out[new] = out.pop(old)
+    return out
+
+
 def validate_settings(raw: dict[str, Any]) -> dict[str, Any]:
     """Coerce + validate against DEFAULTS. Unknown keys dropped. Raises
-    ValueError on an invalid time / source / index. Booleans must be bools."""
+    ValueError on an invalid time / source / index. Booleans must be bools.
+    Old key names (autoStartPaperEngine*) are accepted as aliases."""
+    raw = _apply_aliases(raw)
     out = dict(DEFAULTS)
     for key, default in DEFAULTS.items():
         if key not in raw:
             continue
         val = raw[key]
-        if key in ("autoStartPaperEngineTimeIst", "autoStrikeSelectionTimeIst"):
+        if key in ("autoStartEngineTimeIst", "autoStrikeSelectionTimeIst"):
             if not is_valid_time(val):
                 raise ValueError(f"{key} must be HH:mm (24h IST), got {val!r}")
             out[key] = val
