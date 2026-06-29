@@ -18,8 +18,8 @@ from app.services import strike_selection_master as sm
 IST = ZoneInfo("Asia/Kolkata")
 
 _SETTINGS = {
-    "autoStartPaperEngineEnabled": True,
-    "autoStartPaperEngineTimeIst": "09:01",
+    "autoStartEngineEnabled": True,
+    "autoStartEngineTimeIst": "09:01",
     "autoStrikeSelectionEnabled": True,
     "autoStrikeSelectionTimeIst": "09:08",
     "autoStrikeSelectionSource": "LIVE_QUOTE",
@@ -299,7 +299,7 @@ async def test_not_market_day_skips(db_ready, monkeypatch):
 @pytest.mark.asyncio
 async def test_automation_disabled_skips(db_ready, monkeypatch):
     monkeypatch.setattr(sch.au, "load_settings", lambda: {
-        **_SETTINGS, "autoStartPaperEngineEnabled": False, "autoStrikeSelectionEnabled": False})
+        **_SETTINGS, "autoStartEngineEnabled": False, "autoStrikeSelectionEnabled": False})
     r = await sch.run_tick(_at(9, 8))
     assert r["reason"] == "automation_disabled"
 

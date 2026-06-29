@@ -51,8 +51,8 @@ async def get_status() -> dict[str, Any]:
     return {
         "status": "success",
         "data": {
-            "autoStartEnabled": s["autoStartPaperEngineEnabled"],
-            "autoStartTimeIst": s["autoStartPaperEngineTimeIst"],
+            "autoStartEnabled": s["autoStartEngineEnabled"],
+            "autoStartTimeIst": s["autoStartEngineTimeIst"],
             "autoStartLastRun": sched["lastPrepareRun"],
             "warmupStatus": sched["warmupStatus"],
             "autoStrikeEnabled": s["autoStrikeSelectionEnabled"],

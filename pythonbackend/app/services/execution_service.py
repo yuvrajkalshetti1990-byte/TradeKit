@@ -44,17 +44,20 @@ class ExecutionService:
         return str(self._mode).upper() == "LIVE"
 
     # ── Entry ────────────────────────────────────────────────────────────────
+    # Execution routing is exactly two states and is decided ONLY here (the routing
+    # boundary). Engine lifecycle (warmup/indicators/day-open/signals) is a separate
+    # concern and runs regardless of which routing is selected.
     async def execute_entry(self, **kwargs: Any) -> Any:
-        """PAPER → delegate to PaperExecutionAdapter (identical). LIVE → guarded
-        live path behind the readiness gate (dormant)."""
+        """PAPER → PaperExecutionAdapter (simulated). LIVE → guarded live path behind
+        the readiness gate. Default-safe: any mode that is not LIVE routes PAPER."""
         if not self._is_live():
             return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
         return await self._live_entry(**kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────
     async def execute_exit(self, **kwargs: Any) -> Any:
-        """PAPER → delegate to PaperExecutionAdapter (identical). LIVE → guarded
-        live exit behind the readiness gate (dormant)."""
+        """PAPER → PaperExecutionAdapter. LIVE → guarded live exit behind the readiness
+        gate."""
         if not self._is_live():
             return await self._runner.paper_execution_adapter.close_strategy_trade(**kwargs)
         return await self._live_exit(**kwargs)

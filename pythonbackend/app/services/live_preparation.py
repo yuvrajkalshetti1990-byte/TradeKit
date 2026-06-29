@@ -92,6 +92,44 @@ async def ensure_engine_running(index: str) -> bool:
         return False
 
 
+# ── Warmup health (observability only — never starts the engine) ────────────────
+# By this IST time on a trading day the engine should already be warmed (auto-start
+# default 09:01) so the 09:15 day-open is captured EARLY (within the tick-loop window
+# 09:15:03–09:16:59). If it is not running by then, the day-open finalizes late
+# (~09:18 via the 3-min candle) and IND/T.MODE/T.TYPE stay blank until then. This only
+# OBSERVES and reports — it never force-starts the engine, because a running PAPER
+# engine auto-places paper trades; warmup auto-start is owned by auto_schedule and is
+# (correctly) gated on the operator's auto-start setting.
+_WARMUP_EXPECTED_BY_IST = "09:12"
+_MARKET_CLOSE_MIN = 15 * 60 + 30  # 15:30 IST
+
+
+def warmup_warning(index: str, now: datetime | None = None) -> str | None:
+    """Operator-visible warning when, on a trading day between the warmup deadline and
+    market close, the engine is NOT running (Day Open + indicators will be delayed).
+    Read-only; never raises; never starts the engine."""
+    try:
+        now = now or datetime.now(_IST)
+        try:
+            from app.services.auto_schedule import _is_market_day
+            if not _is_market_day(index, now):
+                return None
+        except Exception:
+            if now.weekday() >= 5:  # fail-safe: weekday only
+                return None
+        now_min = now.hour * 60 + now.minute
+        if now_min < _hhmm_to_min(_WARMUP_EXPECTED_BY_IST) or now_min > _MARKET_CLOSE_MIN:
+            return None
+        runner = _get_runner(index)
+        if runner is not None and _engine_running(runner):
+            return None
+        return ("Engine is not warmed — Day Open and indicators (IND/T.MODE/T.TYPE) will "
+                "be delayed. Enable auto-start (autoStartEngineEnabled, pre-09:15) or "
+                "start the engine now.")
+    except Exception:
+        return None
+
+
 # ── Individual technical checks (reuse existing sources) ────────────────────────
 def _check_session() -> tuple[bool, bool, str]:
     """(ok, recoverable, message). Zerodha execution session readiness."""

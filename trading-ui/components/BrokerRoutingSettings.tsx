@@ -506,11 +506,14 @@ const BrokerRoutingSettings = () => {
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Mode change failed');
       const d = json.data;
-      setRouting((prev) => (prev ? { ...prev, strategyExecutionMode: d.mode } : prev));
-      setLiveRdy(d.readiness || null);
-      setSyncSteps(d.syncSteps || null);
-      setRoutingMsg(d.mode === 'LIVE'
-        ? (d.readiness?.liveReady ? '✅ LIVE — all prerequisites satisfied' : '⚠️ LIVE — mode stays LIVE; resolve the blockers below')
+      // Orchestrator returns its state (selectedMode/effectiveMode/...). Tolerate the
+      // older {mode,readiness,syncSteps} shape too.
+      const sel: Mode = (d.selectedMode || d.mode || mode) as Mode;
+      setRouting((prev) => (prev ? { ...prev, strategyExecutionMode: sel } : prev));
+      if (d.readiness) setLiveRdy(d.readiness);
+      if (d.syncSteps) setSyncSteps(d.syncSteps);
+      setRoutingMsg(
+        sel === 'LIVE' ? '⚠️ LIVE — mode stays LIVE; resolve any blockers below'
         : '✅ Switched to PAPER');
       setShowLiveConfirm(false);
       refreshLive();
