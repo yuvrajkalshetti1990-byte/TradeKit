@@ -124,6 +124,21 @@ async def test_exit_readiness_requires_broker_session(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_exit_readiness_fail_closed_on_empty_evidence(db_ready, monkeypatch):
+    """Hardening: if readiness evidence is empty/unknown (e.g. a transient source
+    error), EXIT readiness must FAIL CLOSED — every transmit condition blocks, never
+    silently opens."""
+    async def _empty(**k):
+        return {"liveReady": False, "blockers": [], "evidence": {}}
+    monkeypatch.setattr(rd, "evaluate_live_readiness", _empty)
+    v = await rd.evaluate_exit_readiness()
+    assert v["exitReady"] is False
+    for b in ("EXIT_SEND_GATE_BLOCKED", "EXIT_AUTHORIZATION_DISABLED",
+              "EXIT_NOT_ARMED", "EXIT_BROKER_SESSION_INVALID"):
+        assert b in v["blockers"]
+
+
+@pytest.mark.asyncio
 async def test_exit_readiness_requires_send_gates(db_ready, monkeypatch):
     """Kill switch engaged (send gate shut) → exit not ready even with a valid session."""
     # kill switch left engaged (default-safe); arm/capability on.
