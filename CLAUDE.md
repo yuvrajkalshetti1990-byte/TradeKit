@@ -8,11 +8,27 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 ---
 
-## Tooling
+## Tooling — ForgeOS MCP (token-gated)
 
-Prefer the `forgeos` MCP tools for project knowledge: call `forgeos_advisory_context` before reviewing/planning, `forgeos_memory_summary` to recall decisions, and `forgeos_status` to check state. Record durable decisions so they persist across sessions.
+ForgeOS tools are **not free** — each MCP call costs ~200–800 tokens of round-trip overhead. Call them only when the query would otherwise require reading ≥ 1 file or running ≥ 1 grep. Never call them for trivial single-file edits already in context.
 
-**Mentor mode** — when the user says "mentor" (e.g. "mentor me on the entry-scope logic") or asks to review a plan: first call `forgeos_advisory_context` for the relevant file/topic, then give a mentor-style analysis with these sections — Understanding, Assumptions, Challenges, Gaps, Alternatives, and a Proposed plan — all grounded in that context.
+| When to call | Tool | Instead of |
+|---|---|---|
+| "Who calls X?" / "What does X call?" | `forgeos_call_graph` | `grep -rn X pythonbackend/` (~2,400 tokens of noise) |
+| "What breaks if I change X?" | `forgeos_impact_analysis` | reading 3–5 files manually |
+| "Every path that reaches a live-order sink" | `forgeos_paths_to` | manual tracing across files |
+| Resolve a symbol name to an id first | `forgeos_symbol` | grepping for definition |
+| Before planning a Class B or C task | `forgeos_advisory_context <file>` | reading the full file (5 k+ lines) |
+| Session start on Class C tasks only | `forgeos_status` | none — free health check |
+| Graph or setup issue | `forgeos_doctor` | none — diagnostic only |
+| Runtime file owner / entry point | `forgeos_runtime_owner` | find + grep on routers |
+
+**Do NOT call ForgeOS when:**
+- Task is Class A (small UI/text/display change) — the MCP overhead exceeds the benefit.
+- The target file is already in your active context window.
+- You are about to call both a ForgeOS tool AND a grep on the same symbol — pick one.
+
+**Mentor mode** — when the user says "mentor" or asks to review a plan: call `forgeos_advisory_context` for the relevant file first, then give mentor-style analysis covering Understanding, Assumptions, Challenges, Gaps, Alternatives, and a Proposed plan — all grounded in that context.
 
 ---
 
@@ -647,14 +663,57 @@ git commit --no-verify -m "..."
 
 Do not remove the hook without explicit user instruction — it is intentional for a specific guard. Only bypass it when the staged changes do not actually touch `indicator_model`.
 
-## ForgeOS execution intelligence (Python backend)
-For questions about code structure, prefer the forgeos MCP execution tools over grepping
-source — they return the deterministic, pre-computed call graph (min_confidence=resolved):
-- "who calls X" / "what does X call"               -> forgeos_call_graph
-- "what breaks if I change X" / "what's affected"  -> forgeos_impact_analysis
-- "every path that reaches X" (e.g. a live-order sink) -> forgeos_paths_to
-- to resolve a name to a symbol id first           -> forgeos_symbol
+## ForgeOS — Graph Updates & Learning Pipeline
 
-Coverage is Python-only: calls into the Next.js/TS UI and dynamic `obj.method()`
-dispatch are reported as unresolved, not edged. Keep the graph current by running
-`forgeos exec-scan` after notable backend changes.
+### When the graph goes stale (and what to do)
+
+ForgeOS does NOT auto-update. The graph is a snapshot taken at scan time. Two triggers require a rescan:
+
+| Event | Command to run |
+|---|---|
+| Any Python backend file changed (new functions, renamed calls) | `forgeos exec-scan pythonbackend/` |
+| Full rescan including frontend file map | `forgeos sync ./` |
+| After adding a new module or route | `forgeos sync ./` |
+
+Run in `pythonbackend/` directory. A full `forgeos sync` takes ~60s. `exec-scan` alone is ~15s.
+
+**Staleness check:** `forgeos status` shows `scanned_at`. If `scanned_at` is older than the last commit that touched backend Python files, run `exec-scan` before using `forgeos_call_graph` or `forgeos_impact_analysis`.
+
+### MCP tool reference (all available tools)
+
+| MCP tool | Use for | Coverage |
+|---|---|---|
+| `forgeos_call_graph` | Who calls X / what does X call | Python backend only |
+| `forgeos_impact_analysis` | What breaks if X changes | Python backend only |
+| `forgeos_paths_to` | All entry paths reaching a sink (e.g. live order) | Python backend only |
+| `forgeos_symbol` | Resolve a function/class name to a stable id | Python backend only |
+| `forgeos_runtime_owner` | Which module owns a runtime path/endpoint | Python + route map |
+| `forgeos_advisory_context` | Pre-task context card for a file | Summarized, not raw |
+| `forgeos_status` | Graph freshness + provider health check | Global |
+| `forgeos_doctor` | Setup diagnostics | Global |
+
+Coverage gap: Next.js/TS UI calls and dynamic `obj.method()` dispatch are unresolved — no edges. For frontend tasks, use `forgeos_advisory_context` for file-level orientation only, then read the files.
+
+### Learning pipeline (how ForgeOS "learns")
+
+ForgeOS has a human-gated learning system. It does NOT learn automatically from Claude's decisions. The pipeline is:
+
+```
+forgeos memory add --content "<decision>" --tags "<tag1,tag2>"  → stores a memory record
+forgeos memory gc                                              → expires/decays old records, proposes skills
+forgeos learn review                                           → lists proposals pending your approval
+forgeos learn approve <id>                                     → approve a proposal
+forgeos learn commit <id>                                      → commit → becomes a reusable Skill
+forgeos skill list                                             → list all committed skills
+```
+
+**Current state (audited 2026-06-30):** Memory is empty (`forgeos memory list` = `[]`). No pending proposals. No committed skills. The learning pipeline exists but has never been used in this project.
+
+**What to record as memory after a session:**
+```bash
+# Example — after confirming a non-obvious architectural decision:
+forgeos memory add --content "_execute_exit() must update strike.banked immediately after close_trade() — Session 17 fix" --tags "strategy_runner,banked,pnl"
+forgeos memory add --content "EMA seed uses closes[-ema_length:] (most recent 20 bars), NOT oldest 14 bars" --tags "indicators,ema,seed"
+```
+
+Recording decisions in memory means future `forgeos_advisory_context` calls return richer cards — reducing the need to re-read CLAUDE.md Constants section every session.

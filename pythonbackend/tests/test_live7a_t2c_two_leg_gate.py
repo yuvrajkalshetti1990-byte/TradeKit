@@ -143,7 +143,7 @@ async def test_two_leg_entry_both_legs_pass_after_t2d(db_ready, monkeypatch):
     leg-2 (PE) shares the same straddle_group_id, so the group-aware gate no longer
     blocks it. BOTH legs reach the adapter → straddle succeeds. (Before T2D this
     self-blocked into the partial path — see git history of this test.)"""
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(**kw): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)

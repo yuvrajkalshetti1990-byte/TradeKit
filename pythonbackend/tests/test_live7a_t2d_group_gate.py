@@ -164,7 +164,7 @@ class _CeOkPeRejectAdapter:
 
 
 def _green(monkeypatch):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(**kw): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
