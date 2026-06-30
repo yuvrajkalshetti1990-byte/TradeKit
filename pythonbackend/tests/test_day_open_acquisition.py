@@ -207,20 +207,21 @@ def _set_finalized(r: StrategyRunner, open_val: float, ce_open: float, pe_open: 
 
 
 @pytest.mark.asyncio
-async def test_broker_open_no_finalized_candle_yet_confirmed(monkeypatch):
-    """Session 20 (day_open determinism fix): with NO finalized 09:15 candle yet — the
-    normal ~09:15:00 case — the deterministic exchange open_price is trusted IMMEDIATELY
-    (confirmed=True), validated only by the per-leg open/volume/tt guards. This is what
-    makes day_open available-at-09:15 AND identical across environments (every subscriber
-    receives the same exchange open). The finalized candle validates/corrects later."""
+async def test_broker_open_no_finalized_candle_yet_provisional(monkeypatch):
+    """LIVE-13 follow-up (reverses Session-20 broker-primary): with NO finalized 09:15
+    candle yet — the normal ~09:15:00 case — the broker exchange open_price is shown for
+    observability ONLY and is NOT trusted as confirmed. The 09:15 1-min candle is the
+    single source allowed to CONFIRM during the acquisition window; it overwrites this
+    provisional value as soon as Fyers serves the bar. confirmed=True is reached only via
+    the candle path or the existing finalized-candle recovery (corroboration)."""
     r = _bare_runner(monkeypatch)
     _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
     now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30)
     await r._acquire_broker_option_open(now)
     s = r.strikes[StrikeLabel.S3]
-    assert s.day_open == round(223.4 + 109.95, 2)      # VALUE present
-    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
-    assert s.day_open_confirmed is True
+    assert s.day_open == round(223.4 + 109.95, 2)      # VALUE present (display only)
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+    assert s.day_open_confirmed is False
 
 
 @pytest.mark.asyncio
@@ -306,8 +307,11 @@ async def test_candle_0915_open_pending_when_bar_not_served(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_candle_0915_open_skips_before_0915_03(monkeypatch):
-    """No fetch before 09:15:03 (avoids the erratic first-seconds window)."""
+async def test_candle_0915_open_polls_from_0915_00(monkeypatch):
+    """LIVE-13 follow-up: acquisition is DATA-DRIVEN, not clock-driven — the old
+    `now.second < 3` head-start delay is removed. The candle is polled from 09:15:00
+    onward (CE+PE fetched) so it can CONFIRM before the broker open_price locks the
+    strike. (The bar simply may not be served yet this early — fail-closed retry.)"""
     r = _bare_runner(monkeypatch)
     called = {"n": 0}
 
@@ -318,4 +322,107 @@ async def test_candle_0915_open_skips_before_0915_03(monkeypatch):
 
     now = datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=1, microsecond=0)
     await r._acquire_candle_0915_open(now)
-    assert called["n"] == 0
+    assert called["n"] == 2          # CE + PE polled immediately (no 3s delay)
+    s = r.strikes[StrikeLabel.S3]
+    assert s.day_open_confirmed is False   # bar not served yet → fail-closed, retry next sweep
+
+
+# ── LIVE-13 follow-up: deterministic acquisition scenarios A–D ────────────────
+def _served_1min(ce: float, pe: float):
+    """fetch_symbol_history mock that serves the 09:15 1-min bar (CE/PE by symbol)."""
+    async def _mock(sym, resolution="1", range_from=None, range_to=None):
+        leg = ce if "CE" in sym else pe
+        return [{"date": f"{range_from}T09:15:00+05:30", "open": leg,
+                 "high": leg, "low": leg, "close": leg, "volume": 1000}]
+    return _mock
+
+
+@pytest.mark.asyncio
+async def test_scenarioA_broker_before_candle_provisional_then_candle_confirms(monkeypatch):
+    """A. Broker quote arrives before the candle → PROVISIONAL only (confirmed=False);
+    the 09:15 1-min candle later CONFIRMS and overwrites (req 1–4)."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    # 1) Broker open arrives first, no finalized candle yet → provisional/display-only.
+    _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
+    await r._acquire_broker_option_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=1, microsecond=0))
+    assert s.day_open == round(223.4 + 109.95, 2)
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+    assert s.day_open_confirmed is False           # broker open never promoted on its own
+    # 2) Candle becomes available → it is the confirming authority and overwrites.
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history",
+                        _served_1min(ce=182.0, pe=155.0))
+    await r._acquire_candle_0915_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=5, microsecond=0))
+    assert s.day_open == 337.0                      # candle value, not the broker value
+    assert s.day_open_source == "REST_CANDLE_0915"
+    assert s.day_open_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_scenarioB_candle_immediate_confirms_and_broker_is_noop(monkeypatch):
+    """B. Candle available immediately → confirmed immediately; a later broker sweep is a
+    no-op (never downgrades or overwrites the confirmed candle)."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history",
+                        _served_1min(ce=182.0, pe=155.0))
+    await r._acquire_candle_0915_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=2, microsecond=0))
+    assert s.day_open == 337.0 and s.day_open_confirmed is True
+    assert s.day_open_source == "REST_CANDLE_0915"
+    # Broker acquirer must skip an already-confirmed strike.
+    _mock_quotes(monkeypatch, ce_open=999.0, pe_open=999.0)
+    await r._acquire_broker_option_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=6, microsecond=0))
+    assert s.day_open == 337.0                      # untouched
+    assert s.day_open_source == "REST_CANDLE_0915"
+
+
+@pytest.mark.asyncio
+async def test_scenarioC_candle_delayed_retries_then_confirms(monkeypatch):
+    """C. Candle delayed → polling retries; confirmation occurs immediately when the bar
+    becomes available (data-driven retry, no fixed wait)."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    # Sweep 1 @ 09:15:01 — bar not served yet → unconfirmed, retry.
+    async def _empty(sym, resolution="1", range_from=None, range_to=None):
+        return []
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history", _empty)
+    await r._acquire_candle_0915_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=1, microsecond=0))
+    assert s.day_open_confirmed is False
+    # Sweep 2 @ 09:15:06 (>2s later, past the fetch throttle) — bar served → confirms.
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history",
+                        _served_1min(ce=182.0, pe=155.0))
+    await r._acquire_candle_0915_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=6, microsecond=0))
+    assert s.day_open == 337.0
+    assert s.day_open_source == "REST_CANDLE_0915"
+    assert s.day_open_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_scenarioD_candle_never_finalized_recovery_confirms_unchanged(monkeypatch):
+    """D. Candle never served via the 1-min path → the EXISTING finalized-candle recovery
+    confirms exactly as today (broker open corroborated by the finalized 09:15 candle).
+    Proves the fallback chain is preserved — no new fallback introduced."""
+    r = _bare_runner(monkeypatch)
+    s = r.strikes[StrikeLabel.S3]
+    # 1-min candle never served.
+    async def _empty(sym, resolution="1", range_from=None, range_to=None):
+        return []
+    monkeypatch.setattr("app.models.fyers_model.fetch_symbol_history", _empty)
+    await r._acquire_candle_0915_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=5, microsecond=0))
+    assert s.day_open_confirmed is False
+    # Finalized 09:15 candle now exists AND corroborates the broker open → confirmed
+    # (unchanged finalized-candle recovery / corroboration branch).
+    _set_finalized(r, open_val=333.35, ce_open=223.4, pe_open=109.95)
+    _mock_quotes(monkeypatch, ce_open=223.4, pe_open=109.95)
+    await r._acquire_broker_option_open(
+        datetime.now(MARKET_TZ).replace(hour=9, minute=15, second=30, microsecond=0))
+    assert s.day_open == 333.35
+    assert s.day_open_source == "BROKER_OPTION_OPEN_0915"
+    assert s.day_open_confirmed is True

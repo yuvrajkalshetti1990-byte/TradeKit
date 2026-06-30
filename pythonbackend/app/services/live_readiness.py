@@ -18,6 +18,72 @@ logger = logging.getLogger(__name__)
 _BACKEND = pathlib.Path(__file__).resolve().parents[2]
 
 
+def collect_runtime_readiness_facts(
+    *, runner: Any = None, allow_network_egress: bool = False,
+) -> dict[str, Any]:
+    """LIVE-14 — the SINGLE source of the three caller-injected runtime readiness
+    facts, so the UI/orchestrator readiness route AND ExecutionService (the submit
+    path) evaluate the SAME truth. There is no second readiness implementation; this
+    only *collects* facts to feed the existing ``evaluate_live_readiness`` authority.
+
+      market_data_fresh : a running runner's last_data_received_at is within 360s.
+      day_open_ok       : at least one running strike has a CONFIRMED day_open.
+      static_ipv4_ok    : allow_network_egress=True  → live egress proof (UI route);
+                          allow_network_egress=False → CACHED m2 proof ONLY (the
+                          submit path — NO network/HTTP). Stale/missing cache → None.
+
+    Fail-closed: any fact that cannot be determined stays None (= a blocker in
+    evaluate_live_readiness). Collects only — evaluates nothing, enables nothing.
+    """
+    import datetime as _dt
+    facts: dict[str, Any] = {"market_data_fresh": None, "day_open_ok": None,
+                             "static_ipv4_ok": None, "evidence": {}}
+    # ── live-engine facts: market-data freshness + confirmed day-open ────────
+    try:
+        _runner = runner
+        if _runner is None:
+            from app.strategy.strategy_runner import get_all_runners
+            for _r in get_all_runners().values():
+                if getattr(getattr(_r, "state", None), "engine_running", False):
+                    _runner = _r
+                    break
+        if _runner is not None:
+            _state = getattr(_runner, "state", None)
+            _ldr = getattr(_state, "last_data_received_at", None)
+            if _ldr is not None:
+                _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
+                facts["market_data_fresh"] = _age < 360
+                facts["evidence"]["marketDataAgeSeconds"] = round(_age, 1)
+            _strikes = getattr(_runner, "strikes", {}) or {}
+            _with_open = [s for s in _strikes.values()
+                          if getattr(s, "day_open", None) is not None]
+            if _with_open:
+                facts["day_open_ok"] = any(getattr(s, "day_open_confirmed", False)
+                                           for s in _with_open)
+    except Exception as exc:  # fail-closed: leave facts None
+        facts["evidence"]["runtimeFactsError"] = type(exc).__name__
+    # ── static egress IPv4 ──────────────────────────────────────────────────
+    try:
+        if allow_network_egress:
+            from app.services.m2_preflight import egress_ip_proof
+            egress = egress_ip_proof()
+            facts["static_ipv4_ok"] = (bool(egress.get("match"))
+                                       if egress.get("error") is None else None)
+            facts["evidence"]["egressIp"] = egress
+        else:
+            # SUBMIT PATH — no network. Use the cached, FRESH m2 proof only.
+            from app.services import m2_proof
+            _p = m2_proof.load_proof()
+            if _p is not None and m2_proof.is_fresh(_p):
+                facts["static_ipv4_ok"] = bool(_p.get("staticIpv4Ok"))
+                facts["evidence"]["staticIpProofAgeSeconds"] = m2_proof.proof_age_seconds(_p)
+            else:
+                facts["evidence"]["staticIpProof"] = "MISSING_OR_STALE"
+    except Exception as exc:  # fail-closed
+        facts["evidence"]["egressError"] = type(exc).__name__
+    return facts
+
+
 async def evaluate_live_readiness(
     *,
     token_valid: bool | None = None,

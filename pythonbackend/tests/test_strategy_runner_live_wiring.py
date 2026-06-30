@@ -132,7 +132,7 @@ async def test_live_entry_blocked_gates_off(db_ready, force_live):
 @pytest.mark.asyncio
 async def test_live_entry_blocked_kill_switch_after_readiness(db_ready, monkeypatch, force_live):
     # readiness forced allowed → exercise the guarded boundary; kill switch blocks send
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(**kw): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     _use_fixture_master(monkeypatch)
     live = _LiveSendAdapter()
@@ -145,7 +145,7 @@ async def test_live_entry_blocked_kill_switch_after_readiness(db_ready, monkeypa
 
 @pytest.mark.asyncio
 async def test_live_entry_blocked_duplicate(db_ready, monkeypatch, force_live):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(**kw): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
@@ -173,7 +173,7 @@ async def test_live_entry_blocked_duplicate(db_ready, monkeypatch, force_live):
 
 @pytest.mark.asyncio
 async def test_live_entry_all_green_reaches_mock_send_only(db_ready, monkeypatch, force_live):
-    async def _ready(): return {"strategyRunnerLiveAllowed": True, "blockers": []}
+    async def _ready(**kw): return {"strategyRunnerLiveAllowed": True, "blockers": []}
     monkeypatch.setattr("app.services.live_readiness.evaluate_live_readiness", _ready)
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)

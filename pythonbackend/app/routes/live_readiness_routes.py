@@ -21,54 +21,25 @@ router = APIRouter(prefix="/api/v1/live", tags=["live-readiness"])
 @router.get("/readiness")
 async def live_readiness() -> dict[str, Any]:
     """Structured LIVE readiness for display. Default NO-GO. Read-only."""
-    from app.services.live_readiness import evaluate_live_readiness
+    from app.services.live_readiness import (
+        evaluate_live_readiness, collect_runtime_readiness_facts,
+    )
     from app.adapters.live_kill_switch import is_engaged, is_broker_mutation_allowed
     from app.adapters.zerodha_live_adapter import is_live_execution_available
     from app.services.live_execution_arm import is_execution_armed
 
-    # Source live-engine facts (fail-closed: any exception leaves None = blocker).
-    # market_data_fresh: last_data_received_at within 360s of now.
-    # day_open_ok: at least one running strike has day_open confirmed.
-    market_data_fresh: bool | None = None
-    day_open_ok: bool | None = None
-    try:
-        import datetime as _dt
-        from app.strategy.strategy_runner import get_all_runners
-        for _runner in get_all_runners().values():
-            if not getattr(_runner.state, "engine_running", False):
-                continue
-            _ldr = getattr(_runner.state, "last_data_received_at", None)
-            if _ldr is not None:
-                _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
-                market_data_fresh = _age < 360
-            _strikes = getattr(_runner, "strikes", {})
-            _with_open = [s for s in _strikes.values()
-                          if getattr(s, "day_open", None) is not None]
-            if _with_open:
-                day_open_ok = any(getattr(s, "day_open_confirmed", False)
-                                  for s in _with_open)
-            break  # use the first running runner
-    except Exception:
-        pass  # fail-closed: None = unknown = blocker
-
-    # LIVE-8C P3 — real egress-IP verification (env-configurable expected/allowlist).
-    # Fail-closed: any error → static_ipv4_ok stays None (= blocker). Read-only.
-    static_ipv4_ok: bool | None = None
-    egress: dict[str, Any] | None = None
-    try:
-        from app.services.m2_preflight import egress_ip_proof
-        egress = egress_ip_proof()
-        static_ipv4_ok = bool(egress.get("match")) if egress.get("error") is None else None
-    except Exception:
-        pass  # fail-closed
-
+    # LIVE-14 — source the three runtime facts via the SINGLE shared collector that
+    # ExecutionService also uses (no duplicate readiness logic). The UI route may do a
+    # live egress check; the submit path uses the cached proof. Fail-closed inside.
+    facts = collect_runtime_readiness_facts(allow_network_egress=True)
     verdict = await evaluate_live_readiness(
-        market_data_fresh=market_data_fresh,
-        day_open_ok=day_open_ok,
-        static_ipv4_ok=static_ipv4_ok,
+        market_data_fresh=facts["market_data_fresh"],
+        day_open_ok=facts["day_open_ok"],
+        static_ipv4_ok=facts["static_ipv4_ok"],
     )
-    if egress is not None:
-        verdict["evidence"]["egressIp"] = egress  # current IP, expected, allowlist, match
+    _egress = facts["evidence"].get("egressIp")
+    if _egress is not None:
+        verdict["evidence"]["egressIp"] = _egress  # current IP, expected, allowlist, match
     mutation_allowed, ks_reason = is_broker_mutation_allowed()
 
     # Top-level convenience flags for the read-only UI panel (also in evidence).

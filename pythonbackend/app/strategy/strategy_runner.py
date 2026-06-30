@@ -1765,8 +1765,12 @@ class StrategyRunner:
         # the serialized history endpoint is not saturated. Only un-confirmed strikes.
         if now.hour != 9 or now.minute < 15 or now.minute > 16:
             return
-        if now.minute == 15 and now.second < 3:
-            return
+        # LIVE-13 follow-up: acquisition is DATA-DRIVEN, not clock-driven. No fixed
+        # head-start delay (the old `now.second < 3` gate let the broker open_price
+        # win the 09:15:00-02 race and lock the strike before the candle could be
+        # tried). We poll from 09:15:00 onward and retry until Fyers serves the
+        # 09:15 1-min bar; the throttle below only rate-limits the serialized
+        # history endpoint between retries — it is not a delay on acquisition.
         _last = getattr(self, "_last_candle0915_attempt", None)
         if _last is not None and (now - _last).total_seconds() < 2.0:
             return
@@ -1837,7 +1841,9 @@ class StrategyRunner:
             # confirmed=True). Also skip a broker open already set this session (confirmed or
             # not) — its confirmation is upgraded later by the finalized-candle reconciliation,
             # not by re-running this acquirer.
-            if s.day_open_confirmed or s.day_open_source == "BROKER_OPTION_OPEN_0915":
+            if s.day_open_confirmed or s.day_open_source in (
+                "BROKER_OPTION_OPEN_0915", "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+            ):
                 continue
             pending_labels.append(label)
         if not pending_labels:
@@ -2022,15 +2028,21 @@ class StrategyRunner:
                         f"diff>{_BROKER_CORROBORATION_TOL} confirmed=False"
                     )
             else:
-                # NO finalized 09:15 candle yet — the normal ~09:15:00 case. Trust the
-                # deterministic exchange open_price IMMEDIATELY (validated by the per-leg
-                # open/volume/tt guards above). This is the availability-at-0915 +
-                # determinism fix: every subscriber receives the same exchange open, so the
-                # confirmed value is identical across environments. The finalized 09:15
-                # candle validates/corrects later in _update_strike_data reconciliation.
-                strike.day_open_source = "BROKER_OPTION_OPEN_0915"
-                strike.day_open_confirmed = True
-                _corr_note = "confirmed=True (no finalized 09:15 candle yet — deterministic broker open trusted)"
+                # NO finalized 09:15 candle yet — the normal ~09:15:00 case.
+                # LIVE-13 follow-up (reverses Session-20 broker-primary): the broker
+                # quote open_price is shown for observability ONLY and is NOT trusted as
+                # confirmed during the acquisition window. The 09:15 1-min candle
+                # (_acquire_candle_0915_open, which runs BEFORE this) is the single source
+                # allowed to CONFIRM day_open while the window is open; it overwrites this
+                # provisional value as soon as Fyers serves the bar. If the candle never
+                # arrives, the EXISTING finalized-candle recovery confirms it unchanged:
+                # Tier-2 live recovery (_process_bar) or _backfill_strikes reconciliation.
+                strike.day_open_source = "BROKER_OPTION_OPEN_0915_PROVISIONAL"
+                strike.day_open_confirmed = False
+                _corr_note = (
+                    "confirmed=False PROVISIONAL (display only — 09:15 1-min candle is the "
+                    "confirming authority; broker open_price not promoted over a valid candle)"
+                )
             logger.info(
                 f"BROKER_OPTION_OPEN_ACQUIRED | strike={label.value} | k={strike.strike_price} | "
                 f"ce={ce_sym} pe={pe_sym} | ceOpen={ce_o:.2f} peOpen={pe_o:.2f} "

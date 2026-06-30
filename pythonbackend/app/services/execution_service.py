@@ -21,6 +21,31 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+# LIVE-14 — translate readiness blockers (UNKNOWN_*/NOT_READY_*) into explicit
+# operator reasons so a blocked LIVE entry never reports a bare "UNKNOWN_*".
+_LIVE_BLOCK_REASON = {
+    "marketDataFresh": "MARKET_DATA_STALE",
+    "dayOpenOk": "DAY_OPEN_NOT_AVAILABLE",
+    "staticIpv4Ok": "STATIC_IP_NOT_ALLOWED",
+    "tokenValid": "BROKER_SESSION_EXPIRED",
+    "brokerSessionReady": "BROKER_SESSION_EXPIRED",
+    "brokerValidationRecent": "BROKER_SESSION_EXPIRED",
+}
+
+
+def _map_block_reasons(blockers: list[str]) -> list[str]:
+    """Map readiness blockers to explicit operator reasons. Unmapped blockers
+    (e.g. EXECUTION_NOT_ARMED, KILL_SWITCH:*) pass through unchanged so nothing is
+    hidden. Order preserved; duplicates collapsed."""
+    out: list[str] = []
+    for b in blockers:
+        key = b.replace("UNKNOWN_", "").replace("NOT_READY_", "")
+        mapped = _LIVE_BLOCK_REASON.get(key, b)
+        if mapped not in out:
+            out.append(mapped)
+    return out
+
+
 class ExecutionService:
     def __init__(self, runner: Any, *, live_send_adapter: Any = None) -> None:
         self._runner = runner
@@ -64,10 +89,36 @@ class ExecutionService:
 
     # ── LIVE (dormant / fail-closed) ─────────────────────────────────────────
     async def _readiness_ok(self) -> tuple[bool, list[str]]:
-        """ENTRY readiness — the full entry-grade gate (unchanged)."""
-        from app.services.live_readiness import evaluate_live_readiness
-        verdict = await evaluate_live_readiness()
-        return bool(verdict.get("strategyRunnerLiveAllowed")), list(verdict.get("blockers", []))
+        """ENTRY readiness — the full entry-grade gate (live_readiness), evaluated
+        with the SAME runtime facts the UI/orchestrator readiness uses.
+
+        LIVE-14 fix: the three caller-injected facts (marketDataFresh, dayOpenOk,
+        staticIpv4Ok) are sourced from the live runner state + the CACHED static-IP
+        proof via the shared collector — NO network call at submit time. This removes
+        the UNKNOWN_* blockers that previously rejected every LIVE entry even when the
+        UI showed READY. Fail-closed: any fact genuinely unavailable stays a blocker.
+        Returns explicit operator reasons (never a bare UNKNOWN_* when the value is
+        actually available)."""
+        from app.services.live_readiness import (
+            evaluate_live_readiness, collect_runtime_readiness_facts,
+        )
+        facts = collect_runtime_readiness_facts(runner=self._runner, allow_network_egress=False)
+        verdict = await evaluate_live_readiness(
+            market_data_fresh=facts["market_data_fresh"],
+            day_open_ok=facts["day_open_ok"],
+            static_ipv4_ok=facts["static_ipv4_ok"],
+        )
+        allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
+        raw_blockers = list(verdict.get("blockers", []))
+        reasons = _map_block_reasons(raw_blockers)
+        if not allowed:
+            logger.warning(
+                "LIVE entry blocked | reasons=%s | runtimeFacts: marketDataFresh=%s "
+                "dayOpenOk=%s staticIpv4Ok=%s | rawBlockers=%s | factEvidence=%s",
+                reasons, facts["market_data_fresh"], facts["day_open_ok"],
+                facts["static_ipv4_ok"], raw_blockers, facts.get("evidence"),
+            )
+        return allowed, reasons
 
     async def _exit_readiness_ok(self) -> tuple[bool, list[str]]:
         """EXIT readiness — minimal transmit conditions only (LIVE-13 P0). Never
