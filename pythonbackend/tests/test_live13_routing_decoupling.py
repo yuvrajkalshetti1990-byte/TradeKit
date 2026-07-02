@@ -2,8 +2,10 @@
 
 Verifies:
   * execution routing is exactly PAPER | LIVE, decided ONLY at the routing boundary;
+  * routing follows the operator's SELECTED mode (not the effective readiness signal);
   * selecting PAPER routes only paper orders;
-  * selecting LIVE routes only live orders (never paper);
+  * selecting LIVE routes only live orders — a not-ready LIVE entry is REJECTED with an
+    explicit reason, NEVER silently downgraded to the paper adapter;
   * engine warmup (AutoStartEngine in auto_schedule) is independent of execution
     routing — the auto-start decision does not read the orchestrator's selected mode.
 Offline; no broker call; no real order.
@@ -52,7 +54,7 @@ _ENTRY_KW = dict(label="S3", direction=SimpleNamespace(value="LONG"), signal=Non
 
 @pytest.mark.asyncio
 async def test_paper_routes_paper_only(monkeypatch):
-    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "PAPER")
+    monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "PAPER")
     paper, live = _RecPaper(), _LiveSend()
     runner = _runner(); runner.paper_execution_adapter = paper
     svc = ExecutionService(runner, live_send_adapter=live)
@@ -62,15 +64,31 @@ async def test_paper_routes_paper_only(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_live_routes_live_only_never_paper(monkeypatch):
-    # Effective LIVE → the live path is taken (and blocked by the readiness gate here),
-    # but the PAPER adapter is NEVER touched. Proves routing is exactly two-way.
-    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+    # SELECTED LIVE → the live path is taken (and blocked by the readiness gate here),
+    # but the PAPER adapter is NEVER touched. Proves routing follows SELECTED mode and a
+    # not-ready LIVE entry is REJECTED, never silently downgraded to PAPER.
+    monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "LIVE")
+    monkeypatch.setattr("app.services.execution_orchestrator.is_emergency_stopped", lambda: False)
     paper, live = _RecPaper(), _LiveSend()
     runner = _runner(); runner.paper_execution_adapter = paper
     svc = ExecutionService(runner, live_send_adapter=live)
     r = await svc.execute_entry(**_ENTRY_KW)
     assert paper.opened == []                          # never routed paper
     assert r.accepted is False and r.error_code == "LIVE_NOT_READY"   # went to the live path
+
+
+@pytest.mark.asyncio
+async def test_emergency_stop_freezes_live_entry_never_paper(monkeypatch):
+    # SELECTED LIVE + Emergency Stop → new LIVE entry is REJECTED with EMERGENCY_STOP,
+    # and the PAPER adapter is NEVER touched (no silent downgrade).
+    monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "LIVE")
+    monkeypatch.setattr("app.services.execution_orchestrator.is_emergency_stopped", lambda: True)
+    paper, live = _RecPaper(), _LiveSend()
+    runner = _runner(); runner.paper_execution_adapter = paper
+    svc = ExecutionService(runner, live_send_adapter=live)
+    r = await svc.execute_entry(**_ENTRY_KW)
+    assert paper.opened == [] and live.calls == []
+    assert r.accepted is False and r.error_code == "EMERGENCY_STOP"
 
 
 def test_routing_is_exactly_two_states():

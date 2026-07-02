@@ -132,9 +132,9 @@ def _runner_for_close(
         paper_execution_adapter=adapter,
         execution_service=_FakeExecutionService(adapter),
         _index_config=SimpleNamespace(lot_size=25),
-        # LIVE-13 — single source of truth: routing reads the orchestrator's effective
-        # mode via this method (not config.execution_mode). PAPER fakes → False.
-        _effective_is_live=lambda: execution_mode == "LIVE",
+        # LIVE-16 — routing follows the operator's SELECTED mode via this method
+        # (not config.execution_mode, not effective mode). PAPER fakes → False.
+        _selected_is_live=lambda: execution_mode == "LIVE",
         _live_squareoff_row=_fake_live_squareoff,
     )
     runner._live_squareoff_calls = live_squareoff_calls
@@ -233,7 +233,7 @@ async def test_close_by_id_trade_not_found():
         strikes={},
         paper_execution_adapter=_FakePaperAdapter(),
         _index_config=SimpleNamespace(lot_size=25),
-        _effective_is_live=lambda: False,
+        _selected_is_live=lambda: False,
     )
     result = await sr.StrategyRunner.close_strategy_trade_by_id(
         runner, tid, "ROW_SL_HIT", 200.0, datetime.now(IST)
@@ -314,7 +314,7 @@ async def test_close_by_id_idempotency_already_inactive():
         strikes={trade.strike_label: strike},
         paper_execution_adapter=_FakePaperAdapter(),
         _index_config=SimpleNamespace(lot_size=25),
-        _effective_is_live=lambda: False,
+        _selected_is_live=lambda: False,
     )
     result = await sr.StrategyRunner.close_strategy_trade_by_id(
         runner, tid, "ROW_SL_HIT", 200.0, datetime.now(IST)

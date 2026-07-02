@@ -68,6 +68,55 @@ def has_active_positions(index: str) -> bool:
         return False
 
 
+async def unresolved_live_exposure(index: str) -> dict[str, Any]:
+    """Single authority for the LIVE→PAPER routing invariant: does ANY unresolved LIVE
+    broker exposure exist that must block a switch to PAPER routing?
+
+    Checks three independent signals (fail-CLOSED — an unknown/unreadable signal counts
+    as blocking, never as "flat"):
+      1. OPEN_LIVE_POSITIONS      — runtime active trades (real open broker positions).
+      2. PENDING_LIVE_ORDERS      — non-terminal ``live_orders`` (in-flight / pending).
+      3. RECONCILIATION_REQUIRED  — any ``live_orders`` row escalated to
+                                    RECONCILIATION_REQUIRED (it is an OPEN state, so it
+                                    is surfaced here and reported distinctly).
+
+    Returns ``{"blocked": bool, "reasons": [...], "evidence": {...}}``. ``reasons`` are
+    stable codes; the caller maps them to an operator-facing message. This is the ONLY
+    place the invariant is computed — every enforcement point calls THIS."""
+    reasons: list[str] = []
+    evidence: dict[str, Any] = {}
+
+    # 1. Runtime open positions.
+    try:
+        pos = has_active_positions(index)
+    except Exception:
+        pos = True  # fail-closed
+    evidence["openPositions"] = pos
+    if pos:
+        reasons.append("OPEN_LIVE_POSITIONS")
+
+    # 2 + 3. Non-terminal live_orders (get_open_live_orders includes
+    #        RECONCILIATION_REQUIRED — an OPEN state). Unknown → fail-closed.
+    try:
+        from db.live_models import get_open_live_orders
+        open_orders = await get_open_live_orders()
+    except Exception:
+        evidence["openOrders"] = None
+        reasons.append("LIVE_ORDER_STATE_UNKNOWN")
+        return {"blocked": True, "reasons": reasons, "evidence": evidence}
+
+    recon = [o for o in open_orders if o.get("status") == "RECONCILIATION_REQUIRED"]
+    pending = [o for o in open_orders if o.get("status") != "RECONCILIATION_REQUIRED"]
+    evidence["openOrders"] = len(pending)
+    evidence["reconRequired"] = len(recon)
+    if pending:
+        reasons.append("PENDING_LIVE_ORDERS")
+    if recon:
+        reasons.append("RECONCILIATION_REQUIRED")
+
+    return {"blocked": bool(reasons), "reasons": reasons, "evidence": evidence}
+
+
 # ── Engine auto-start ───────────────────────────────────────────────────────────
 async def ensure_engine_running(index: str) -> bool:
     """Start the engine if it is not already running. Returns True if a start was

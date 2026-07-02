@@ -56,10 +56,11 @@ def _reset(monkeypatch):
 
 @pytest.fixture
 def force_live(monkeypatch):
-    """LIVE-13 — routing is now the orchestrator's EFFECTIVE mode (single source of
-    truth), not config.execution_mode. Force effective LIVE so the LIVE branch of
-    ExecutionService is exercised (the runner's config mode no longer drives routing)."""
-    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+    """Routing follows the operator's SELECTED mode (single execution authority), not
+    config.execution_mode or the effective readiness signal. Force SELECTED LIVE (and
+    clear Emergency Stop) so the LIVE branch of ExecutionService is exercised."""
+    monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "LIVE")
+    monkeypatch.setattr("app.services.execution_orchestrator.is_emergency_stopped", lambda: False)
 
 
 class _RecPaperAdapter:

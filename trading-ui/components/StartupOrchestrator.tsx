@@ -26,8 +26,8 @@ interface PrepStep {
 
 // Full execution-mode state returned by the backend
 interface ExecutionModeState {
-  selectedMode: 'PAPER' | 'LIVE';
-  effectiveMode: 'PAPER' | 'LIVE';
+  selectedMode: 'PAPER' | 'LIVE';       // execution ROUTING authority (operator intent)
+  effectiveMode: 'PAPER' | 'LIVE';      // readiness STATUS signal ('LIVE' == live execution ready now) — NOT routing
   status: string;
   reason: string | null;
   warnings: string[];
@@ -62,6 +62,7 @@ const StartupOrchestrator = ({
   // Execution Mode state — sourced exclusively from the backend
   const [execMode, setExecMode] = useState<ExecutionModeState | null>(null);
   const [modeChanging, setModeChanging] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
   const [emergencyChanging, setEmergencyChanging] = useState(false);
 
   // ── helpers ─────────────────────────────────────────────────────────────
@@ -261,6 +262,7 @@ const StartupOrchestrator = ({
   const selectMode = async (mode: 'PAPER' | 'LIVE') => {
     if (modeChanging) return;
     setModeChanging(true);
+    setModeError(null);
     try {
       const res = await fetch('/api/v1/live/execution-mode', {
         method: 'POST',
@@ -270,6 +272,10 @@ const StartupOrchestrator = ({
       const json = await res.json();
       if (json?.status === 'success' && json?.data) {
         setExecMode(json.data as ExecutionModeState);
+      } else if (json?.status === 'rejected') {
+        // LIVE→PAPER blocked by the routing invariant — show the explicit reason.
+        setModeError(json?.message || 'Mode change rejected.');
+        if (json?.data) setExecMode(json.data as ExecutionModeState);
       } else {
         // refresh from server anyway
         await fetchExecMode();
@@ -363,12 +369,30 @@ const StartupOrchestrator = ({
     return 'bg-gray-600/20 text-gray-300 border-gray-600/35';
   };
 
-  const effectiveModeColor = (em: ExecutionModeState): string => {
+  // Live-execution readiness (STATUS, not routing). Routing always follows selectedMode.
+  const isLiveReady = (em: ExecutionModeState): boolean => em.effectiveMode === 'LIVE';
+
+  const liveReadinessColor = (em: ExecutionModeState): string => {
     if (em.emergencyStop) return 'text-red-400';
-    if (em.effectiveMode === 'LIVE' && em.status === 'LIVE_ACTIVE') return 'text-green-400';
-    if (em.effectiveMode === 'LIVE') return 'text-amber-400';
-    if (em.status === 'DEGRADED_PAPER') return 'text-red-400';
+    if (isLiveReady(em) && em.status === 'LIVE_ACTIVE') return 'text-green-400';
+    if (em.selectedMode === 'LIVE' && !isLiveReady(em)) return 'text-amber-400'; // preparing / blocked
     return 'text-gray-300';
+  };
+
+  // Human-readable status. When LIVE is selected but not ready, the honest label is
+  // BLOCKED (orders are REJECTED, never silently paper-traded).
+  const statusLabel = (em: ExecutionModeState): string => {
+    if (em.emergencyStop || em.status === 'EMERGENCY_STOPPED') return 'EMERGENCY STOP';
+    if (em.selectedMode === 'PAPER') return 'PAPER';
+    if (em.status === 'LIVE_ACTIVE') return 'LIVE — READY';
+    if (em.status === 'DEGRADED_PAPER') return 'BLOCKED';
+    return em.status.replace(/_/g, ' ');
+  };
+
+  // Readiness tile value: READY / NOT READY (routing is shown separately as selectedMode).
+  const readinessLabel = (em: ExecutionModeState): string => {
+    if (em.selectedMode !== 'LIVE') return '—';
+    return isLiveReady(em) ? 'READY' : 'NOT READY';
   };
 
   const prepIcon = (step: PrepStep): string => {
@@ -434,25 +458,46 @@ const StartupOrchestrator = ({
               </button>
             </div>
 
-            {/* Effective status badge */}
+            {/* Readiness status badge (routing follows Selected Mode; this is status only) */}
             <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold border ${effectiveStatusTone(execMode)}`}>
-              {execMode.status.replace(/_/g, ' ')}
+              {statusLabel(execMode)}
             </span>
           </div>
+
+          {/* Mode-switch rejection (LIVE→PAPER blocked while LIVE exposure is open) */}
+          {modeError && (
+            <div className="text-[11px] text-red-200 bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5">
+              <span className="font-bold">Mode change rejected.</span> {modeError}
+            </div>
+          )}
         </div>
 
         {/* Read-only info panel */}
         <div className="bg-gray-900/60 border border-gray-700/50 rounded-lg p-3 flex flex-col gap-2">
           <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
             <div>
-              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Selected Mode</div>
+              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Selected Mode (routing)</div>
               <div className="font-bold text-gray-200">{execMode.selectedMode}</div>
             </div>
             <div>
-              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Effective Mode</div>
-              <div className={`font-bold ${effectiveModeColor(execMode)}`}>{execMode.effectiveMode}</div>
+              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Live Readiness</div>
+              <div className={`font-bold ${liveReadinessColor(execMode)}`}>{readinessLabel(execMode)}</div>
             </div>
           </div>
+
+          {/* Honesty banner: LIVE selected but not ready → orders are REJECTED, never paper-faked. */}
+          {execMode.selectedMode === 'LIVE' && !isLiveReady(execMode) && !execMode.emergencyStop && (
+            <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded px-2 py-1.5">
+              <span className="font-bold">LIVE selected — execution {statusLabel(execMode)}.</span>{' '}
+              Strategy signals are <span className="font-bold">rejected</span> (never paper-traded) until readiness is met.
+            </div>
+          )}
+          {execMode.emergencyStop && (
+            <div className="text-[11px] text-red-200 bg-red-500/10 border border-red-500/25 rounded px-2 py-1.5">
+              <span className="font-bold">Emergency Stop engaged.</span>{' '}
+              New LIVE entries are frozen; exits remain allowed to flatten open positions.
+            </div>
+          )}
 
           {showReason && (
             <div className="text-[11px] text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1.5">
@@ -665,8 +710,9 @@ const StartupOrchestrator = ({
               <div className="text-lg font-bold text-white tracking-tight">{status.message}</div>
               {status.details && <div className="text-xs text-gray-400 uppercase tracking-widest mt-0.5">{status.details}</div>}
               <div className="mt-1">
-                {/* Backend-authoritative badge. LIVE shown only if backend says LIVE
-                    (gate-blocked today → always PAPER). Display-only, not clickable. */}
+                {/* Routing badge = SELECTED mode (the execution authority). LIVE shown
+                    whenever the operator selected LIVE; the Execution Mode panel shows
+                    whether LIVE is READY or BLOCKED. Display-only, not clickable. */}
                 {status.executionMode === 'LIVE' ? (
                   <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-widest uppercase rounded bg-red-500/20 text-red-400 border border-red-500/30">
                     ● LIVE

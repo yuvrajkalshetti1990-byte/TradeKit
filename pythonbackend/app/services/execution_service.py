@@ -55,34 +55,69 @@ class ExecutionService:
 
     @property
     def _mode(self) -> str:
-        """EFFECTIVE execution mode — the SINGLE source of truth, owned by
-        ``execution_orchestrator``. This NEVER reads ``config.execution_mode`` (which
-        is demoted to a non-authoritative compat field). Fail-safe: any error → PAPER,
-        so a broker order is never routed LIVE on an orchestrator hiccup."""
+        """SELECTED execution mode — the SINGLE routing authority (operator intent).
+
+        Routing follows SELECTED mode ONLY. Readiness is NOT a routing input: it is a
+        gate that either lets a LIVE order through or REJECTS it with an explicit
+        reason — it never silently re-routes LIVE→PAPER. This is the deliberate
+        replacement of the old effective-mode routing (which quietly paper-traded a
+        LIVE selection whenever a prerequisite was unmet).
+
+        This NEVER reads ``config.execution_mode`` (demoted to a non-authoritative
+        compat field). Fail-safe: any error reading the selected-mode store → PAPER, so
+        a broker order is never routed LIVE on a state-read fault (the selected-mode
+        load is itself fail-safe to PAPER)."""
         try:
-            from app.services.execution_orchestrator import get_effective_mode
-            return get_effective_mode()
+            from app.services.execution_orchestrator import get_selected_mode
+            return get_selected_mode()
         except Exception:
             return "PAPER"
 
     def _is_live(self) -> bool:
         return str(self._mode).upper() == "LIVE"
 
+    def _emergency_stopped(self) -> bool:
+        """Emergency Stop is an ENTRY freeze under Selected-mode routing: it blocks new
+        LIVE entries but leaves LIVE exits transmittable (so open positions can always
+        be flattened). Fail-closed: if the state cannot be read, treat as stopped so a
+        new LIVE entry is never placed on a state-read fault."""
+        try:
+            from app.services.execution_orchestrator import is_emergency_stopped
+            return is_emergency_stopped()
+        except Exception:
+            return True
+
     # ── Entry ────────────────────────────────────────────────────────────────
     # Execution routing is exactly two states and is decided ONLY here (the routing
-    # boundary). Engine lifecycle (warmup/indicators/day-open/signals) is a separate
-    # concern and runs regardless of which routing is selected.
+    # boundary), and it follows the operator's SELECTED mode ONLY. Engine lifecycle
+    # (warmup/indicators/day-open/signals) is a separate concern and runs regardless of
+    # which routing is selected.
     async def execute_entry(self, **kwargs: Any) -> Any:
-        """PAPER → PaperExecutionAdapter (simulated). LIVE → guarded live path behind
-        the readiness gate. Default-safe: any mode that is not LIVE routes PAPER."""
+        """PAPER-selected → PaperExecutionAdapter (simulated).
+        LIVE-selected → guarded live path; the readiness gate REJECTS with an explicit
+        reason when a prerequisite is unmet — it NEVER silently downgrades to PAPER.
+
+        Emergency Stop freezes new LIVE entries (exits stay allowed): a LIVE entry under
+        E-Stop is rejected with an explicit EMERGENCY_STOP reason, not paper-faked."""
         if not self._is_live():
             return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        if self._emergency_stopped():
+            logger.warning("SR_LIVE_ENTRY_BLOCKED | reason=EMERGENCY_STOP")
+            return self._result(
+                False, "EMERGENCY_STOP",
+                "LIVE entry rejected: Emergency Stop engaged. Clear Emergency Stop to "
+                "resume LIVE entries.",
+                {"blockers": ["EMERGENCY_STOP"]})
         return await self._live_entry(**kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────
     async def execute_exit(self, **kwargs: Any) -> Any:
-        """PAPER → PaperExecutionAdapter. LIVE → guarded live exit behind the readiness
-        gate."""
+        """PAPER-selected → PaperExecutionAdapter.
+        LIVE-selected → guarded live exit behind the minimal transmit-only readiness
+        gate. Exits are ALWAYS attempted when LIVE is selected — including under
+        Emergency Stop — so an open broker position can be flattened. A not-ready exit
+        is REJECTED with an explicit reason, never routed to PAPER (that would
+        fake-close a real broker position)."""
         if not self._is_live():
             return await self._runner.paper_execution_adapter.close_strategy_trade(**kwargs)
         return await self._live_exit(**kwargs)

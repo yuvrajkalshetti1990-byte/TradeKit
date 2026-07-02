@@ -4477,7 +4477,7 @@ class StrategyRunner:
         ep update and clear current_trade_id ourselves — preserving the exact prior
         zombie-state cleanup semantics.
         """
-        if self._effective_is_live():
+        if self._selected_is_live():
             # LIVE-13 — real broker square-off: place opposite-side exit legs via the
             # execution boundary; the close (realized P&L) is booked from broker fills
             # by the order poller / restart reconciliation, never via an LTP close here.
@@ -4544,13 +4544,15 @@ class StrategyRunner:
             # Brief per-strike log, identical format to prior code.
             logger.info(f"SQUARE-OFF [{label.value}]")
 
-    def _effective_is_live(self) -> bool:
-        """LIVE-13 — single source of truth for routing: the orchestrator's EFFECTIVE
-        execution mode. Never reads config.execution_mode (demoted). Fail-safe: any
-        error → False (PAPER), so a square-off never silently routes to the broker."""
+    def _selected_is_live(self) -> bool:
+        """LIVE-16 — execution routing follows the operator's SELECTED mode (the single
+        execution authority), identical to ExecutionService. Never reads
+        config.execution_mode (demoted) or the effective/readiness signal — readiness is
+        a gate that rejects, not a routing input. Fail-safe: any error → False (PAPER),
+        so a square-off never silently routes to the broker on a state-read fault."""
         try:
-            from app.services.execution_orchestrator import get_effective_mode
-            return get_effective_mode() == "LIVE"
+            from app.services.execution_orchestrator import get_selected_mode
+            return get_selected_mode() == "LIVE"
         except Exception:
             return False
 
@@ -4893,7 +4895,7 @@ class StrategyRunner:
         from zoneinfo import ZoneInfo
         from app.strategy.types import ExitReason, TradeResolution
 
-        if self._effective_is_live():
+        if self._selected_is_live():
             # LIVE-13 — real broker book/square-off via the execution boundary; the
             # close (realized P&L) is booked from broker fills by the poller.
             return await self._live_squareoff_row(trade_id, "MANUAL_BOOK")
@@ -5098,7 +5100,7 @@ class StrategyRunner:
         """
         from app.strategy.types import ExitReason
 
-        if self._effective_is_live():
+        if self._selected_is_live():
             # LIVE-13 — MTM/account-kill square-off must flatten the real position:
             # place exit legs via the execution boundary; close booked from fills.
             return await self._live_squareoff_row(trade_id, reason)
@@ -5206,7 +5208,7 @@ class StrategyRunner:
         from app.strategy.types import ExitReason
         from db.models import delete_row_risk_controls
 
-        if self._effective_is_live():
+        if self._selected_is_live():
             # LIVE-13 — real broker per-row square-off via the execution boundary; the
             # realized P&L is booked from broker fills by the poller/reconciliation.
             return await self._live_squareoff_row(trade_id, reason)
