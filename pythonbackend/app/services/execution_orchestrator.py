@@ -1,19 +1,25 @@
-"""LIVE-13 — Execution Orchestrator (the single source of truth for execution mode).
+"""LIVE-13 — Execution Orchestrator (LIVE preparation + readiness STATUS authority).
 
-This module is the ONLY authority for execution routing. Every component that needs
-to know "are we PAPER or LIVE right now?" reads from here — never from
-``config.execution_mode`` or ``broker_registry.strategyExecutionMode`` (both demoted
-to non-authoritative compat values).
+SELECTED mode is the single execution ROUTING authority (see ``ExecutionService``):
+routing follows the operator's selection ONLY and is never silently downgraded. This
+module owns the *other* half — LIVE preparation and the readiness STATUS system — and
+never re-routes execution.
 
 Two distinct concepts:
 
   SELECTED mode   — the operator's desire (PAPER | LIVE). Persisted (one global
-                    store ``data/execution_orchestrator.json``). The ONLY operator
-                    execution control besides Emergency Stop.
-  EFFECTIVE mode  — runtime-computed routing decision. ``LIVE`` only when SELECTED is
-                    LIVE *and* every prerequisite is healthy *and* the market /
-                    day-open / first-tick gates are satisfied; otherwise ``PAPER``.
-                    NEVER persisted, NEVER trusted from disk — recomputed each tick.
+                    store ``data/execution_orchestrator.json``). The single execution
+                    routing authority; the only operator execution control besides
+                    Emergency Stop.
+  EFFECTIVE mode  — a runtime-computed READINESS STATUS signal (``LIVE`` == "LIVE
+                    execution is technically ready right now", else ``PAPER``). It is
+                    ``LIVE`` only when SELECTED is LIVE *and* every prerequisite is
+                    healthy *and* the market / day-open / first-tick gates are
+                    satisfied. It is surfaced for status/observability (and gates the
+                    read-only order poller) — it is NOT an execution routing input.
+                    ``ExecutionService`` routes on SELECTED mode and lets the readiness
+                    gate REJECT (never re-route) a not-ready LIVE order. NEVER
+                    persisted, NEVER trusted from disk — recomputed each tick.
 
 The orchestrator is the only caller of the retained enforcement services
 (``live_capability``, ``live_execution_arm``, ``live_kill_switch``): when LIVE is
@@ -21,8 +27,14 @@ selected and technically ready it auto-arms them; otherwise it stands them down.
 Those services remain the final hard backstop inside ``submit_live_order`` — the
 orchestrator never bypasses them.
 
+Emergency Stop is an ENTRY freeze, not a total lockdown: it blocks NEW LIVE entries
+(enforced at the ``ExecutionService`` routing boundary) while leaving the LIVE broker
+path armed so open positions can still be EXITED. It therefore does NOT engage the
+kill switch or disarm capability/arm (either would also block exits). The kill switch
+remains the separate total-lockdown control.
+
 Fail-safe posture: default SELECTED=PAPER, default EFFECTIVE=PAPER, and the effective
-mode can only ever become LIVE after a successful ``evaluate()``.
+readiness status can only ever become LIVE after a successful ``evaluate()``.
 """
 from __future__ import annotations
 
@@ -232,14 +244,68 @@ def _stand_down_live(reason: str, *, engage_kill_switch: bool = True) -> None:
             logger.warning("EXEC_KILLSWITCH_ENGAGE_FAILED | %s", type(exc).__name__)
 
 
+# ── LIVE→PAPER routing invariant ─────────────────────────────────────────────────
+# A switch to PAPER routing is FORBIDDEN while any unresolved LIVE broker exposure
+# exists (open position, pending/in-flight order, or reconciliation-required item):
+# routing a subsequent exit to the PAPER adapter would fake-close a real broker
+# position. The switch is REJECTED with an explicit reason — never queued, never
+# silently accepted. ``live_preparation.unresolved_live_exposure`` is the single
+# authority; ``request_selected_mode`` is the guarded entry every mode-change path uses.
+class ModeSwitchRejected(Exception):
+    """Raised when a mode-change request violates the LIVE→PAPER routing invariant."""
+    def __init__(self, message: str, *, reasons: list[str], evidence: dict[str, Any]):
+        super().__init__(message)
+        self.code = "LIVE_EXPOSURE_OPEN"
+        self.reasons = reasons
+        self.evidence = evidence
+
+
+_EXPOSURE_REASON_TEXT = {
+    "OPEN_LIVE_POSITIONS": "open LIVE broker position(s)",
+    "PENDING_LIVE_ORDERS": "pending/in-flight LIVE order(s)",
+    "RECONCILIATION_REQUIRED": "LIVE order(s) requiring reconciliation",
+    "LIVE_ORDER_STATE_UNKNOWN": "LIVE order state could not be verified",
+}
+
+
+def _exposure_message(reasons: list[str]) -> str:
+    parts = [_EXPOSURE_REASON_TEXT.get(r, r) for r in reasons] or ["unresolved LIVE exposure"]
+    return ("Cannot switch to PAPER while unresolved LIVE exposure exists: "
+            + "; ".join(parts)
+            + ". Close all LIVE positions and resolve any pending orders / reconciliation, "
+              "then switch to PAPER.")
+
+
+def _current_index() -> str:
+    with _lock:
+        idx = _rt.last_index
+    return idx or _default_index()
+
+
 # ── Operator controls ───────────────────────────────────────────────────────────
 def set_selected_mode(mode: str, *, reason: str | None = None,
                       updated_by: str = "OPERATOR") -> dict[str, Any]:
-    """Persist the operator's selected mode (PAPER | LIVE). This is the single
-    selected-mode entry point. Returns the persisted record. Does NOT itself route or
-    place orders — the next ``evaluate()`` computes effective mode. When switching to
-    PAPER, LIVE is immediately stood down and effective forced to PAPER."""
+    """Persist the operator's selected mode (PAPER | LIVE). Low-level persist used by
+    the guarded ``request_selected_mode`` entry. Returns the persisted record. Does NOT
+    itself route or place orders — the next ``evaluate()`` recomputes readiness status.
+    When switching to PAPER, LIVE is immediately stood down.
+
+    Hard sync safety-net: persisting PAPER while the runtime tracks open LIVE positions
+    is FORBIDDEN (fake-close risk) and raises ``ModeSwitchRejected`` — so no caller can
+    bypass the invariant even on the sync path. The full DB-backed guard (pending
+    orders + reconciliation) lives in ``request_selected_mode``."""
     m = "LIVE" if str(mode).upper() == "LIVE" else "PAPER"
+    if m == "PAPER":
+        try:
+            from app.services.live_preparation import has_active_positions
+            _pos = has_active_positions(_current_index())
+        except Exception:
+            _pos = True  # fail-closed
+        if _pos:
+            reasons = ["OPEN_LIVE_POSITIONS"]
+            logger.warning("EXEC_MODE_SWITCH_REJECTED | LIVE->PAPER | reasons=%s", reasons)
+            raise ModeSwitchRejected(_exposure_message(reasons),
+                                     reasons=reasons, evidence={"openPositions": True})
     record = load_state()
     record["selectedMode"] = m
     record["selectedBy"] = str(updated_by) or "OPERATOR"
@@ -263,11 +329,39 @@ def set_selected_mode(mode: str, *, reason: str | None = None,
     return record
 
 
+async def request_selected_mode(mode: str, *, index: str | None = None,
+                                reason: str | None = None,
+                                updated_by: str = "OPERATOR") -> dict[str, Any]:
+    """The single GUARDED mode-change entry point. EVERY mode-change path (UI, API,
+    shim, automation) MUST call this — it enforces the LIVE→PAPER routing invariant
+    across all of them.
+
+    A LIVE→PAPER request is REJECTED (raises ``ModeSwitchRejected``) when any unresolved
+    LIVE broker exposure exists — the request is neither queued nor persisted. Switching
+    to LIVE, or PAPER→PAPER, is always permitted. On success delegates to the
+    ``set_selected_mode`` persist and returns the record."""
+    m = "LIVE" if str(mode).upper() == "LIVE" else "PAPER"
+    idx = index or _current_index()
+    if m == "PAPER" and get_selected_mode() == "LIVE":
+        from app.services.live_preparation import unresolved_live_exposure
+        exposure = await unresolved_live_exposure(idx)
+        if exposure["blocked"]:
+            reasons = exposure["reasons"]
+            logger.warning("EXEC_MODE_SWITCH_REJECTED | LIVE->PAPER | index=%s | reasons=%s | evidence=%s",
+                           idx, reasons, exposure["evidence"])
+            raise ModeSwitchRejected(_exposure_message(reasons),
+                                     reasons=reasons, evidence=exposure["evidence"])
+    return set_selected_mode(m, reason=reason, updated_by=updated_by)
+
+
 def set_emergency_stop(engaged: bool, *, reason: str | None = None,
                        updated_by: str = "OPERATOR") -> dict[str, Any]:
-    """The single retained manual safety brake. Engaging immediately forces effective
-    PAPER and engages the kill switch; SELECTED mode is unchanged. Clearing allows the
-    orchestrator to auto-restore LIVE on the next healthy evaluation."""
+    """The single retained manual override. Emergency Stop is an ENTRY freeze: engaging
+    blocks NEW LIVE entries (enforced at the ExecutionService routing boundary) while
+    leaving LIVE exits transmittable so open positions can be flattened. It therefore
+    does NOT engage the kill switch or disarm capability/arm — either would also block
+    exits. SELECTED mode is unchanged. Clearing allows the orchestrator to resume the
+    normal readiness evaluation on the next tick."""
     record = load_state()
     record["emergencyStop"] = bool(engaged)
     record["emergencyStopBy"] = str(updated_by) or "OPERATOR"
@@ -277,9 +371,11 @@ def set_emergency_stop(engaged: bool, *, reason: str | None = None,
     _persist(record)
     logger.warning("EXEC_EMERGENCY_STOP | engaged=%s | by=%s", bool(engaged), record["emergencyStopBy"])
     if engaged:
-        _stand_down_live("operator emergency stop")
+        # Entry freeze only — DO NOT stand down the LIVE broker path (that would trap
+        # exits). Effective status shows EMERGENCY (readiness indicator, not routing).
         _set_runtime(effective="PAPER", status=STATUS_EMERGENCY,
-                     reason="Emergency stop engaged.", warnings=[], preparation=[])
+                     reason="Emergency stop engaged — new LIVE entries frozen; exits allowed.",
+                     warnings=[], preparation=[])
     return record
 
 
@@ -321,16 +417,35 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
 
     # PAPER selected → route simulated PAPER (engine warms independently of routing).
     if selected != "LIVE":
-        _stand_down_live("selected PAPER")
-        _set_runtime(effective="PAPER", status=STATUS_PAPER, reason=None,
-                     warnings=([_ww] if _ww else []), preparation=[])
-        return get_state()
+        # Restart / inconsistent-state invariant heal: PAPER routing is FORBIDDEN while
+        # unresolved LIVE broker exposure exists (open position / pending order /
+        # reconciliation) — routing an exit to the PAPER adapter would fake-close a real
+        # position. If detected (e.g. after a restart into a hand-edited PAPER state),
+        # force SELECTED → LIVE so exits route to the broker until the position is closed
+        # or reconciled. Loud + audited; never silent.
+        exposure = await prep.unresolved_live_exposure(idx)
+        if exposure["blocked"]:
+            logger.critical(
+                "EXEC_MODE_INVARIANT_HEAL | selected=PAPER but unresolved LIVE exposure "
+                "→ forcing SELECTED=LIVE | index=%s | reasons=%s | evidence=%s",
+                idx, exposure["reasons"], exposure["evidence"])
+            set_selected_mode("LIVE", reason="auto-heal: unresolved LIVE exposure while PAPER",
+                               updated_by="AUTO_ORCHESTRATOR_INVARIANT")
+            selected = "LIVE"  # fall through to the LIVE preparation path below
+        else:
+            _stand_down_live("selected PAPER")
+            _set_runtime(effective="PAPER", status=STATUS_PAPER, reason=None,
+                         warnings=([_ww] if _ww else []), preparation=[])
+            return get_state()
 
-    # 2. Emergency stop → forced PAPER until operator clears it.
+    # 2. Emergency stop → ENTRY freeze. Do NOT stand down the LIVE broker path: exits
+    #    must remain transmittable so open positions can be flattened. The entry freeze
+    #    is enforced at the ExecutionService routing boundary (is_emergency_stopped()).
+    #    Effective status shows EMERGENCY (readiness indicator, not routing).
     if st["emergencyStop"]:
-        _stand_down_live("emergency stop engaged")
         _set_runtime(effective="PAPER", status=STATUS_EMERGENCY,
-                     reason="Emergency stop engaged.", warnings=[], preparation=[])
+                     reason="Emergency stop engaged — new LIVE entries frozen; exits allowed.",
+                     warnings=[], preparation=[])
         return get_state()
 
     # 3. LIVE selected, no emergency → prepare, recover, and decide.

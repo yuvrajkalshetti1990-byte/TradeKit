@@ -159,9 +159,10 @@ class _LiveSend:
 
 @pytest.fixture
 def force_live(monkeypatch):
-    """LIVE-13 — routing now reads the orchestrator's EFFECTIVE mode (single source of
-    truth). Force it LIVE so the ExecutionService LIVE exit branch is exercised."""
-    monkeypatch.setattr("app.services.execution_orchestrator.get_effective_mode", lambda: "LIVE")
+    """Routing follows the operator's SELECTED mode (single execution authority). Force
+    SELECTED LIVE (and clear Emergency Stop) so the LIVE exit branch is exercised."""
+    monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "LIVE")
+    monkeypatch.setattr("app.services.execution_orchestrator.is_emergency_stopped", lambda: False)
 
 
 def _runner(is_long):

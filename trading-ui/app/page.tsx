@@ -694,7 +694,7 @@ export default function Home() {
           </span>
         ) : strategyStatus.marketOpen ? (
           strategyStatus.executionMode === 'LIVE' ? (
-            <span className="flex items-center gap-1 bg-red-600/25 text-red-400 px-2 py-0.5 rounded border border-red-600/40 font-bold" title="LIVE execution — real broker orders. Backend-confirmed mode.">
+            <span className="flex items-center gap-1 bg-red-600/25 text-red-400 px-2 py-0.5 rounded border border-red-600/40 font-bold" title="LIVE selected — routing authority. Signals place real broker orders when readiness is met, otherwise are rejected (never paper-traded).">
               ● LIVE
             </span>
           ) : (

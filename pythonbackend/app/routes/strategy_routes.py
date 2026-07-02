@@ -85,15 +85,20 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 # ---------------------------------------------------------------------------
 
 def _merge_execution_orchestrator(data: dict[str, Any]) -> dict[str, Any]:
-    """Overlay the single-source-of-truth execution-mode state onto a status payload.
-    ``executionMode`` is overridden with the EFFECTIVE routing mode (never the
-    config field). Adds selected/effective/status/reason/warnings/preparation."""
+    """Overlay the execution-mode state onto a status payload.
+
+    ``executionMode`` reports the SELECTED mode — the honest execution ROUTING
+    authority — so the UI never implies PAPER while the operator has LIVE selected (and
+    vice versa). Readiness is surfaced separately as ``liveReady`` +
+    ``executionStatus`` / ``executionReason`` / ``executionWarnings``. ``effectiveMode``
+    is retained (compat) but now denotes the readiness STATUS signal, not routing."""
     try:
         from app.services import execution_orchestrator as orch
         st = orch.get_state()
         data["selectedMode"] = st["selectedMode"]
-        data["effectiveMode"] = st["effectiveMode"]
-        data["executionMode"] = st["effectiveMode"]  # compat: now means EFFECTIVE
+        data["effectiveMode"] = st["effectiveMode"]        # readiness status (NOT routing)
+        data["executionMode"] = st["selectedMode"]         # routing authority = SELECTED
+        data["liveReady"] = (st["effectiveMode"] == "LIVE")
         data["executionStatus"] = st["status"]
         data["executionReason"] = st["reason"]
         data["executionWarnings"] = st["warnings"]
@@ -517,7 +522,14 @@ async def request_live(body: RequestLiveBody) -> dict[str, Any]:
     from app.services import execution_orchestrator as orch
     logger.warning("LIVE_REQUEST_VIA_SHIM | index=%s | mode=%s | evidenceId=%s",
                    body.index, mode, body.clientEvidenceId)
-    orch.set_selected_mode(mode, reason="request-live shim", updated_by="OPERATOR")
+    # Same guarded entry as the primary route — the LIVE→PAPER invariant is enforced
+    # here too (no parallel unguarded mode-change path).
+    try:
+        await orch.request_selected_mode(mode, index=body.index,
+                                         reason="request-live shim", updated_by="OPERATOR")
+    except orch.ModeSwitchRejected as exc:
+        return {"status": "rejected", "code": exc.code, "message": str(exc),
+                "reasons": exc.reasons, "evidence": exc.evidence, "data": orch.get_state()}
     try:
         await orch.evaluate(body.index)
     except Exception:

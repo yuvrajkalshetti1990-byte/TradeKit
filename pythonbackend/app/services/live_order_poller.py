@@ -1,13 +1,18 @@
 """LIVE-13 — runtime order-status poller.
 
-A self-gating background loop that, ONLY while effective execution mode is LIVE,
-polls in-flight ``live_orders`` against the broker (read-only) so ACKNOWLEDGED →
-FILLED progresses during a live session, then drives the fill→trade→P&L bridge.
+A self-gating background loop that, ONLY while the operator's SELECTED execution mode
+is LIVE, polls in-flight ``live_orders`` against the broker (read-only) so
+ACKNOWLEDGED → FILLED progresses during a live session, then drives the
+fill→trade→P&L bridge.
+
+Gated on SELECTED mode (not the effective readiness status) so live orders keep
+reconciling even if readiness degrades mid-session while positions are still open —
+a degraded LIVE session must never orphan in-flight orders.
 
 This is the missing runtime wiring: ``sync_order_status_from_broker`` and the bridge
 already exist but nothing ran them in-session. The poller is read-only against the
 broker (order history + tradebook GETs only) and never places/cancels/modifies an
-order. When effective mode is PAPER it does nothing (cheap no-op).
+order. When SELECTED mode is PAPER it does nothing (cheap no-op).
 """
 from __future__ import annotations
 
@@ -24,10 +29,10 @@ _running = False
 
 async def poll_once() -> dict[str, Any]:
     """One poll cycle: sync every in-flight live order, then reconcile fills into
-    strategy trades + P&L. No-op unless effective mode is LIVE. Never raises."""
+    strategy trades + P&L. No-op unless SELECTED mode is LIVE. Never raises."""
     try:
-        from app.services.execution_orchestrator import get_effective_mode
-        if get_effective_mode() != "LIVE":
+        from app.services.execution_orchestrator import get_selected_mode
+        if get_selected_mode() != "LIVE":
             return {"polled": 0, "reason": "not_live"}
     except Exception:
         return {"polled": 0, "reason": "orchestrator_error"}

@@ -19,12 +19,13 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 
 router = APIRouter(prefix="/api/v1/live", tags=["live-execution-mode"])
 
 
 @router.post("/execution-mode")
-async def set_execution_mode(body: dict[str, Any]) -> dict[str, Any]:
+async def set_execution_mode(body: dict[str, Any]) -> Any:
     mode = str(body.get("mode", "")).strip().upper()
     if mode not in ("PAPER", "LIVE"):
         raise HTTPException(status_code=400, detail="mode must be PAPER or LIVE")
@@ -34,9 +35,18 @@ async def set_execution_mode(body: dict[str, Any]) -> dict[str, Any]:
 
     from app.services import execution_orchestrator as orch
 
-    orch.set_selected_mode(mode, reason=reason, updated_by=operator)
-    # Compute effective mode immediately so the response reflects the new routing
-    # decision without waiting for the next scheduler tick.
+    # Guarded entry — enforces the LIVE→PAPER routing invariant. A switch to PAPER while
+    # unresolved LIVE exposure exists is REJECTED with an explicit reason (409), never
+    # queued or silently accepted.
+    try:
+        await orch.request_selected_mode(mode, index=index, reason=reason, updated_by=operator)
+    except orch.ModeSwitchRejected as exc:
+        return JSONResponse(status_code=409, content={
+            "status": "rejected", "code": exc.code, "message": str(exc),
+            "reasons": exc.reasons, "evidence": exc.evidence, "data": orch.get_state(),
+        })
+    # Compute effective (readiness status) immediately so the response reflects the new
+    # state without waiting for the next scheduler tick.
     try:
         await orch.evaluate(index)
     except Exception:
