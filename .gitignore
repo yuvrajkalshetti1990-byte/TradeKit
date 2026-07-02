@@ -90,6 +90,7 @@ pythonbackend/data/execution_orchestrator.json
 pythonbackend/scratch/logs/
 # Runtime proof artifact (written by scripts/m2_lifecycle_proof.py; not source).
 pythonbackend/data/m2_lifecycle_proof.json
+pythonbackend/data/m2_proof.json
 # Local IDE launcher helper (personal, machine-specific).
 /open-personal.command
 

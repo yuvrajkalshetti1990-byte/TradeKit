@@ -36,23 +36,24 @@ def _fresh_runner(*, age_s: int = 5, day_open: float | None = 395.0, confirmed: 
 
 # ── collector: runtime facts come from the runner the service already holds ──
 def test_collector_market_data_fresh_and_day_open_from_runner():
-    f = collect_runtime_readiness_facts(runner=_fresh_runner(age_s=10), allow_network_egress=False)
+    f = collect_runtime_readiness_facts(runner=_fresh_runner(age_s=10))
     assert f["market_data_fresh"] is True
     assert f["day_open_ok"] is True
 
 
 def test_collector_market_data_stale_when_age_over_360():
-    f = collect_runtime_readiness_facts(runner=_fresh_runner(age_s=400), allow_network_egress=False)
+    f = collect_runtime_readiness_facts(runner=_fresh_runner(age_s=400))
     assert f["market_data_fresh"] is False
 
 
 def test_collector_day_open_false_when_unconfirmed():
-    f = collect_runtime_readiness_facts(runner=_fresh_runner(confirmed=False), allow_network_egress=False)
+    f = collect_runtime_readiness_facts(runner=_fresh_runner(confirmed=False))
     assert f["day_open_ok"] is False
 
 
 def test_collector_no_network_egress_on_submit_path(monkeypatch):
-    """allow_network_egress=False (the submit path) must NEVER call egress_ip_proof."""
+    """LIVE-15 — the collector (submit path) must NEVER call egress_ip_proof; the
+    single managed proof is read with no network I/O."""
     import app.services.m2_preflight as pre
     calls = {"n": 0}
 
@@ -60,7 +61,7 @@ def test_collector_no_network_egress_on_submit_path(monkeypatch):
         calls["n"] += 1
         return {"match": True, "error": None}
     monkeypatch.setattr(pre, "egress_ip_proof", _spy)
-    collect_runtime_readiness_facts(runner=_fresh_runner(), allow_network_egress=False)
+    collect_runtime_readiness_facts(runner=_fresh_runner())
     assert calls["n"] == 0
 
 
@@ -69,7 +70,7 @@ def test_collector_static_ip_from_cached_fresh_proof():
     m2_proof.write_proof({"tokenValid": True, "brokerSessionReady": True,
                           "staticIpv4Ok": True, "brokerValidationRecent": True})
     try:
-        f = collect_runtime_readiness_facts(runner=_fresh_runner(), allow_network_egress=False)
+        f = collect_runtime_readiness_facts(runner=_fresh_runner())
         assert f["static_ipv4_ok"] is True
     finally:
         m2_proof.clear_proof()
@@ -77,7 +78,7 @@ def test_collector_static_ip_from_cached_fresh_proof():
 
 def test_collector_static_ip_none_when_proof_missing():
     m2_proof.clear_proof()
-    f = collect_runtime_readiness_facts(runner=_fresh_runner(), allow_network_egress=False)
+    f = collect_runtime_readiness_facts(runner=_fresh_runner())
     assert f["static_ipv4_ok"] is None
 
 

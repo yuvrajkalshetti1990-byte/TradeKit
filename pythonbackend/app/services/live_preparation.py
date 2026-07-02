@@ -30,11 +30,6 @@ _IST = ZoneInfo("Asia/Kolkata")
 _DEFAULT_WARN_IST = "09:12"
 _DEFAULT_CRIT_IST = "09:15"
 
-# egress IP proof is a network call — cache it briefly so the 20s tick doesn't hammer it.
-_egress_cache: dict[str, Any] = {"at": 0.0, "value": None}
-_EGRESS_TTL_SEC = 300.0
-
-
 def _hhmm_to_min(s: str) -> int:
     try:
         h, m = str(s).split(":")
@@ -170,23 +165,14 @@ def _check_risk_config() -> tuple[bool, bool, str]:
 
 
 async def _check_static_ip() -> tuple[bool | None, bool, str]:
-    """(ok|None, recoverable, message). Cached egress IP proof."""
-    import time
-    now = time.monotonic()
-    cached = _egress_cache.get("value")
-    if cached is not None and (now - _egress_cache["at"]) < _EGRESS_TTL_SEC:
-        proof = cached
-    else:
-        try:
-            from app.services.m2_preflight import egress_ip_proof
-            proof = await asyncio.to_thread(egress_ip_proof)
-        except Exception:
-            proof = {"match": None, "error": "EGRESS_PROOF_ERROR"}
-        _egress_cache["value"] = proof
-        _egress_cache["at"] = now
-    if proof.get("error"):
+    """(ok|None, recoverable, message). LIVE-15 — consumes the SINGLE managed M2 proof
+    via ``m2_proof.ensure_fresh()``, which owns freshness/TTL/refresh/locking/persistence.
+    No independent egress check or cache lives here."""
+    from app.services import m2_proof
+    proof = await m2_proof.ensure_fresh()
+    if proof is None:
         return None, False, "Static IP is not allowlisted."
-    ok = bool(proof.get("match"))
+    ok = bool(proof.get("staticIpv4Ok"))
     return (True, False, "Static IP allowlisted.") if ok else (False, False, "Static IP is not allowlisted.")
 
 

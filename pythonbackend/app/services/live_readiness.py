@@ -19,18 +19,19 @@ _BACKEND = pathlib.Path(__file__).resolve().parents[2]
 
 
 def collect_runtime_readiness_facts(
-    *, runner: Any = None, allow_network_egress: bool = False,
+    *, runner: Any = None,
 ) -> dict[str, Any]:
-    """LIVE-14 — the SINGLE source of the three caller-injected runtime readiness
-    facts, so the UI/orchestrator readiness route AND ExecutionService (the submit
-    path) evaluate the SAME truth. There is no second readiness implementation; this
-    only *collects* facts to feed the existing ``evaluate_live_readiness`` authority.
+    """LIVE-14/LIVE-15 — the SINGLE source of the three caller-injected runtime
+    readiness facts, so the UI/orchestrator readiness route AND ExecutionService (the
+    submit path) evaluate the SAME truth. There is no second readiness implementation;
+    this only *collects* facts to feed the existing ``evaluate_live_readiness``.
 
       market_data_fresh : a running runner's last_data_received_at is within 360s.
       day_open_ok       : at least one running strike has a CONFIRMED day_open.
-      static_ipv4_ok    : allow_network_egress=True  → live egress proof (UI route);
-                          allow_network_egress=False → CACHED m2 proof ONLY (the
-                          submit path — NO network/HTTP). Stale/missing cache → None.
+      static_ipv4_ok    : read from the MANAGED m2 proof ONLY (single source of truth).
+                          NO network/HTTP here — deterministic and safe for the submit
+                          path. Freshness is owned by ``m2_proof.ensure_fresh()`` (which
+                          the readiness route + orchestrator call). Stale/missing → None.
 
     Fail-closed: any fact that cannot be determined stays None (= a blocker in
     evaluate_live_readiness). Collects only — evaluates nothing, enables nothing.
@@ -62,23 +63,22 @@ def collect_runtime_readiness_facts(
                                            for s in _with_open)
     except Exception as exc:  # fail-closed: leave facts None
         facts["evidence"]["runtimeFactsError"] = type(exc).__name__
-    # ── static egress IPv4 ──────────────────────────────────────────────────
+    # ── static egress IPv4 — MANAGED m2 proof ONLY (single source of truth) ───
+    # NO network here (deterministic; identical for UI and submit). Freshness is owned
+    # by m2_proof.ensure_fresh(); a missing/stale proof leaves static_ipv4_ok=None →
+    # readiness NO-GO (fail-closed).
     try:
-        if allow_network_egress:
-            from app.services.m2_preflight import egress_ip_proof
-            egress = egress_ip_proof()
-            facts["static_ipv4_ok"] = (bool(egress.get("match"))
-                                       if egress.get("error") is None else None)
-            facts["evidence"]["egressIp"] = egress
+        from app.services import m2_proof
+        _p = m2_proof.load_proof()
+        if _p is not None and m2_proof.is_fresh(_p):
+            facts["static_ipv4_ok"] = bool(_p.get("staticIpv4Ok"))
+            facts["evidence"]["staticIpProofAgeSeconds"] = m2_proof.proof_age_seconds(_p)
+            facts["evidence"]["egressIp"] = {
+                "egressIp": _p.get("observedIp"), "expectedIp": _p.get("expectedIp"),
+                "match": bool(_p.get("staticIpv4Ok")),
+            }
         else:
-            # SUBMIT PATH — no network. Use the cached, FRESH m2 proof only.
-            from app.services import m2_proof
-            _p = m2_proof.load_proof()
-            if _p is not None and m2_proof.is_fresh(_p):
-                facts["static_ipv4_ok"] = bool(_p.get("staticIpv4Ok"))
-                facts["evidence"]["staticIpProofAgeSeconds"] = m2_proof.proof_age_seconds(_p)
-            else:
-                facts["evidence"]["staticIpProof"] = "MISSING_OR_STALE"
+            facts["evidence"]["staticIpProof"] = "MISSING_OR_STALE"
     except Exception as exc:  # fail-closed
         facts["evidence"]["egressError"] = type(exc).__name__
     return facts
