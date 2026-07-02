@@ -348,6 +348,9 @@ interface StrikeRow {
   ltp: number;
   ce: number;
   pe: number;
+  // LIVE-15 Task 1 — per-leg 09:15 day-open (ce_day_open/pe_day_open); null → "--"
+  ceOp: number | null;
+  peOp: number | null;
   change: number | null;
   lead: string;
   regime: string;
@@ -507,6 +510,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               ltp: s.ltp,
               ce: s.ce,
               pe: s.pe,
+              ceOp: s.ceOp ?? null,
+              peOp: s.peOp ?? null,
               change: s.change,
               lead: s.lead,
               regime: s.regime,
@@ -556,6 +561,8 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
               ltp: s.ltp,
               ce: s.ce,
               pe: s.pe,
+              ceOp: s.ceOp ?? null,
+              peOp: s.peOp ?? null,
               change: s.change,
               lead: s.lead,
               regime: s.regime,
@@ -705,7 +712,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
         <table className="w-full border-collapse">
           <thead>
             <tr>
-              {['STRIKE','OPEN','LTP','CE','PE','CHG','LEAD','REGIME','IND','T.MODE','T.TYPE','MANUAL'].map(h => (
+              {['STRIKE','OPEN','LTP','CE','PE','CE OP','PE OP','CHG','LEAD','REGIME','IND','T.MODE','T.TYPE','MANUAL'].map(h => (
                 <th key={h} className="tk-th">{h}</th>
               ))}
             </tr>
@@ -713,7 +720,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
           <tbody>
             {visibleStrikeData.length === 0 ? (
               <tr>
-                <td colSpan={12} className="px-4 py-8 text-center text-sm"
+                <td colSpan={14} className="px-4 py-8 text-center text-sm"
                   style={{ color: 'var(--tk-fg-3)', fontFamily: 'var(--tk-font-sans)' }}>
                   {engineRunning === null ? 'Loading strike data…' : 'No strike data available'}
                 </td>
@@ -760,6 +767,10 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                   </td>
                   <td className="tk-td" style={{ color: stale ? 'var(--tk-fg-4)' : 'var(--tk-accent)' }}>{stale ? '—' : row.ce}</td>
                   <td className="tk-td" style={{ color: stale ? 'var(--tk-fg-4)' : 'var(--tk-down)' }}>{stale ? '—' : row.pe}</td>
+                  {/* LIVE-15 Task 1 — per-leg 09:15 day-open (ce_day_open/pe_day_open).
+                      Observability only, NOT tick-stale gated (fixed session value). */}
+                  <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>{row.ceOp == null ? '--' : row.ceOp}</td>
+                  <td className="tk-td" style={{ color: 'var(--tk-fg-3)' }}>{row.peOp == null ? '--' : row.peOp}</td>
                   <td className="tk-td font-semibold"
                     style={{ color: stale ? 'var(--tk-fg-4)' : row.change == null ? 'var(--tk-fg-4)' : row.change >= 0 ? 'var(--tk-up)' : 'var(--tk-down)' }}>
                     {stale ? '—' : row.change == null ? '—' : `${row.change >= 0 ? '+' : ''}${row.change}`}

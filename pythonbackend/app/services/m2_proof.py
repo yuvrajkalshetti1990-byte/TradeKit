@@ -12,6 +12,7 @@ HARD GUARANTEES:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 PROOF_TTL_SECONDS = 30 * 60  # 30 minutes — must be fresh for readiness to use it.
+# LIVE-15 — proactive refresh cadence (kept well under the TTL) so the managed proof
+# never drifts near expiry. ensure_fresh() refreshes when older than this.
+PROOF_REFRESH_INTERVAL_SECONDS = 10 * 60  # 10 minutes
 _SECRET_KEYS = {"token", "api_key", "apikey", "access_token", "accesstoken",
                 "password", "secret", "authorization"}
 
@@ -101,3 +105,62 @@ def clear_proof() -> None:
         _proof_path().unlink()
     except FileNotFoundError:
         pass
+
+
+# ── LIVE-15 — SINGLE OWNER of proof freshness ───────────────────────────────────
+# Freshness, TTL, the refresh decision, concurrency locking, persistence, validation,
+# and fail-closed handling live ONLY here. No consumer (readiness route, orchestrator,
+# live_preparation, execution_service) may re-implement any of the above.
+_refresh_lock = asyncio.Lock()
+
+
+def _all_proofs_ok(proof: dict[str, Any] | None) -> bool:
+    """A usable proof requires every read-only sub-proof to have passed."""
+    return bool(proof and proof.get("tokenValid") and proof.get("brokerSessionReady")
+                and proof.get("staticIpv4Ok") and proof.get("brokerValidationRecent"))
+
+
+def _needs_refresh(proof: dict[str, Any] | None,
+                   interval: int = PROOF_REFRESH_INTERVAL_SECONDS) -> bool:
+    """Refresh required when the proof is missing, has a failed sub-proof, or is older
+    than the proactive refresh interval."""
+    if not _all_proofs_ok(proof):
+        return True
+    age = proof_age_seconds(proof)  # type: ignore[arg-type]
+    return age is None or age > interval
+
+
+async def ensure_fresh(
+    *, refresh_interval: int = PROOF_REFRESH_INTERVAL_SECONDS
+) -> dict[str, Any] | None:
+    """THE single public entry for M2 proof freshness.
+
+    Loads the proof, checks TTL, decides whether a refresh is required, refreshes
+    (reusing the existing ``m2_preflight.build_and_write_proof`` — no duplicate proof
+    generation, same on-disk artifact), persists, validates, and returns the validated
+    proof — or ``None`` (fail closed). The caller never sees how the refresh happens.
+
+    Concurrency: an ``asyncio.Lock`` + double-checked freshness guarantees exactly ONE
+    refresh runs even under many concurrent callers; the rest reuse the just-written
+    proof (no duplicate writes). The refresh performs network I/O and MUST NOT be called
+    on the order-submit path — submit reads the managed proof via ``load_fresh_proof``.
+
+    Fail-closed: a failed refresh (exception, or a proof whose sub-proofs did not pass)
+    never fabricates success — it returns the validated proof if one is still fresh,
+    else ``None``.
+    """
+    proof = load_proof()
+    if not _needs_refresh(proof, refresh_interval):
+        return load_fresh_proof()
+    async with _refresh_lock:
+        # Double-checked: another caller may have refreshed while we awaited the lock.
+        proof = load_proof()
+        if not _needs_refresh(proof, refresh_interval):
+            return load_fresh_proof()
+        try:
+            from app.services.m2_preflight import build_and_write_proof
+            await asyncio.to_thread(build_and_write_proof)
+        except Exception:
+            # Fail closed — never fabricate a passing proof.
+            return load_fresh_proof()
+        return load_fresh_proof()

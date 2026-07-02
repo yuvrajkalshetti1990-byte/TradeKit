@@ -102,7 +102,10 @@ class ExecutionService:
         from app.services.live_readiness import (
             evaluate_live_readiness, collect_runtime_readiness_facts,
         )
-        facts = collect_runtime_readiness_facts(runner=self._runner, allow_network_egress=False)
+        # LIVE-15 — read the MANAGED M2 proof only. NO network egress at submit time and
+        # NO ensure_fresh() here (that refreshes over the network); freshness is owned by
+        # the readiness route + orchestrator. Deterministic submit latency, fail-closed.
+        facts = collect_runtime_readiness_facts(runner=self._runner)
         verdict = await evaluate_live_readiness(
             market_data_fresh=facts["market_data_fresh"],
             day_open_ok=facts["day_open_ok"],

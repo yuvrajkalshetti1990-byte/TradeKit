@@ -28,10 +28,13 @@ async def live_readiness() -> dict[str, Any]:
     from app.adapters.zerodha_live_adapter import is_live_execution_available
     from app.services.live_execution_arm import is_execution_armed
 
-    # LIVE-14 — source the three runtime facts via the SINGLE shared collector that
-    # ExecutionService also uses (no duplicate readiness logic). The UI route may do a
-    # live egress check; the submit path uses the cached proof. Fail-closed inside.
-    facts = collect_runtime_readiness_facts(allow_network_egress=True)
+    # LIVE-15 — the UI derives static-IP readiness from the SAME managed M2 proof the
+    # submit path reads. ensure_fresh() is the single owner of proof freshness/refresh
+    # (network refresh allowed here — this is NOT the submit path); the collector then
+    # reads that managed proof. No independent egress/readiness implementation remains.
+    from app.services import m2_proof
+    await m2_proof.ensure_fresh()
+    facts = collect_runtime_readiness_facts()
     verdict = await evaluate_live_readiness(
         market_data_fresh=facts["market_data_fresh"],
         day_open_ok=facts["day_open_ok"],
