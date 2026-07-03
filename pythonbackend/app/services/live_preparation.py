@@ -176,14 +176,30 @@ def warmup_warning(index: str, now: datetime | None = None) -> str | None:
 
 # ── Individual technical checks (reuse existing sources) ────────────────────────
 def _check_session() -> tuple[bool, bool, str]:
-    """(ok, recoverable, message). Zerodha execution session readiness."""
+    """(ok, recoverable, message). Zerodha execution session readiness.
+
+    LIVE-17 — readiness is the SINGLE Broker Capability Authority's verdict (login
+    AND the protected orderbook/tradebook/positions endpoints), NOT the profile-only
+    `connected` flag. Production proved /user/profile can be 200 while the trading
+    endpoints return 403; a login-only session must never read as ready here. Same
+    authority /auth/status, LIVE readiness, and runtime reconciliation consume."""
     try:
         from app.services.broker_registry import get_strategy_execution_session_status
+        from app.services.broker_capability_authority import evaluate_broker_capabilities
         ss = get_strategy_execution_session_status()
     except Exception:
         return False, False, "Broker login required."
-    if bool(ss.get("connected")):
-        return True, False, "Broker session connected."
+    try:
+        caps = evaluate_broker_capabilities("ZERODHA")
+    except Exception:
+        caps = {"liveReady": False, "loginOk": False, "tradingOk": False}
+    if caps.get("liveReady"):
+        return True, False, "Broker session connected (trading capabilities authorized)."
+    # Login exists but the protected trading endpoints are unauthorized (e.g. 403) —
+    # recoverable via re-auth; must never be reported as connected.
+    if caps.get("loginOk") and not caps.get("tradingOk"):
+        return False, True, ("Broker login OK but trading APIs unauthorized "
+                             "(orderbook/positions returned 403). Re-authenticate broker.")
     token_status = str(ss.get("tokenStatus") or "").upper()
     if token_status == "EXPIRED":
         return False, True, "Broker session expired. Automatic retry in progress."

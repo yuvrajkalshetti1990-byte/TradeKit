@@ -114,14 +114,18 @@ def test_failed_proof_blocked():
 
 @pytest.mark.asyncio
 async def test_readiness_sources_session_from_registry(db_ready, monkeypatch):
-    # LIVE-8C P2: session truth now comes from the LIVE registry (output of the real
-    # validate_zerodha_profile call), NOT the M2 proof artifact. A VALID + fresh
-    # registry session clears the session blockers.
+    # LIVE-8C P2: token/validation truth comes from the LIVE registry session status
+    # (output of the real validate_zerodha_profile call). LIVE-17: brokerSessionReady
+    # is now the Broker Capability Authority's verdict (login AND protected
+    # orderbook/tradebook/positions), NOT the registry `connected` flag — so patch both
+    # to clear the session blockers.
     from app.services import broker_registry as br
+    from app.services import broker_capability_authority as cap_auth
     monkeypatch.setattr(br, "get_strategy_execution_session_status",
                         lambda: {"present": True, "connected": True, "tokenStatus": "VALID",
                                  "lastValidatedAt": "x", "validationStaleHours": 0.0,
                                  "validationFresh": True, "clientId": "C"})
+    monkeypatch.setattr(cap_auth, "is_broker_live_ready", lambda *a, **k: True)
     r = await rd.evaluate_live_readiness()
     for k in ("tokenValid", "brokerSessionReady", "brokerValidationRecent"):
         assert not any(f"UNKNOWN_{k}" in b or f"NOT_READY_{k}" in b for b in r["blockers"]), k

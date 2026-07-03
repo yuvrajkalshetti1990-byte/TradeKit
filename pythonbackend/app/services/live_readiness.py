@@ -237,7 +237,20 @@ async def evaluate_live_readiness(
             if token_valid is None:
                 token_valid = (ss.get("tokenStatus") == "VALID")
             if broker_session_ready is None:
-                broker_session_ready = bool(ss.get("connected"))
+                # LIVE-17 — broker session readiness is the SINGLE Broker Capability
+                # Authority's verdict (login AND protected orderbook/tradebook/
+                # positions), NOT the profile-cached `connected` flag. Production
+                # proved profile can be 200 while the trading endpoints are 403; a
+                # login-only session can never mark the broker session ready. Same
+                # authority /auth/status and runtime reconciliation consume, so
+                # readiness cannot disagree with them. Fail-closed on any error.
+                try:
+                    import asyncio
+                    from app.services.broker_capability_authority import is_broker_live_ready
+                    caps_report = await asyncio.to_thread(is_broker_live_ready, "ZERODHA")
+                    broker_session_ready = bool(caps_report)
+                except Exception:
+                    broker_session_ready = False
             if broker_validation_recent is None:
                 broker_validation_recent = bool(ss.get("validationFresh"))
         except Exception as exc:
