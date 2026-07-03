@@ -23,3 +23,17 @@ def _reset_broker_rate_limiters():
         reset_all_limiters()
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def mock_execution_orchestrator_store_path(tmp_path, monkeypatch):
+    """LIVE-17 — Sand box the execution_orchestrator.json store to tmp_path to prevent
+    dirty local operator state from leaking across tests, while allowing set_selected_mode
+    and state changes to work correctly per-test."""
+    try:
+        from app.services import execution_orchestrator
+        monkeypatch.setattr(execution_orchestrator, "_store_path", lambda: tmp_path / "execution_orchestrator.json")
+    except Exception:
+        pass
+
+

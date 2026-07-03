@@ -222,17 +222,19 @@ async def run_position_reconciliation(
     DORMANT by default — nothing calls this automatically; it is invoked by the
     operator CLI / M2 proof / a future enable-gated scheduler."""
     from app.adapters.zerodha_readonly import (
-        get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook,
-        fetch_kite_positions, kite_order_to_simulated, kite_trade_to_simulated_fill,
-        kite_position_to_simulated,
+        get_readonly_zerodha_creds, kite_order_to_simulated,
+        kite_trade_to_simulated_fill, kite_position_to_simulated,
     )
     from app.adapters.live_reconciliation import (
         reconcile_live_state, persist_reconciliation_state,
         mark_manual_intervention_required,
     )
-    _ob = fetch_orderbook or fetch_kite_orderbook
-    _tb = fetch_tradebook or fetch_kite_tradebook
-    _pos = fetch_positions or fetch_kite_positions
+    # LIVE-17 — broker capability evaluation is owned by BrokerCapabilityAuthority.
+    # Reconciliation no longer calls the protected endpoints or classifies
+    # HTTP/TokenException itself; it CONSUMES the authority's trading-capability
+    # verdict + payloads. `fetch_*` injectors are passed through unchanged so this
+    # function's dependency injection and offline tests are preserved.
+    from app.services.broker_capability_authority import evaluate_trading_capabilities
 
     creds = get_readonly_zerodha_creds()
     if not creds:
@@ -243,22 +245,26 @@ async def run_position_reconciliation(
                 source="KITE_READONLY", mode="RUNTIME")
         return {"ok": False, "error": "NO_REGISTRY_CREDS", "blocked": True}
     api_key, access_token = creds
-    ob = _ob(api_key=api_key, access_token=access_token)
-    tb = _tb(api_key=api_key, access_token=access_token)
-    pos = _pos(api_key=api_key, access_token=access_token)
-    if not ob.get("ok") or not tb.get("ok") or not pos.get("ok"):
+
+    tc = evaluate_trading_capabilities(
+        api_key=api_key, access_token=access_token,
+        fetch_orderbook=fetch_orderbook, fetch_tradebook=fetch_tradebook,
+        fetch_positions=fetch_positions)
+    if not tc["tradingOk"]:
+        errs = tc["payloads"]["errors"]
         if persist:
             await mark_manual_intervention_required(
-                f"Position reconciliation fetch failed: ob={ob.get('error')} "
-                f"tb={tb.get('error')} pos={pos.get('error')}",
+                f"Position reconciliation fetch failed: ob={errs['orders']} "
+                f"tb={errs['fills']} pos={errs['positions']}",
                 broker=broker, execution_account_id=execution_account_id,
                 source="KITE_READONLY", mode="RUNTIME")
         return {"ok": False, "error": "FETCH_FAILED", "blocked": True,
-                "detail": {"ob": ob.get("error"), "tb": tb.get("error"),
-                           "pos": pos.get("error")}}
-    orders = [kite_order_to_simulated(o) for o in (ob.get("data") or [])]
-    fills = [kite_trade_to_simulated_fill(t) for t in (tb.get("data") or [])]
-    pdata = pos.get("data") or {}
+                "detail": {"ob": errs["orders"], "tb": errs["fills"],
+                           "pos": errs["positions"]}}
+    payloads = tc["payloads"]
+    orders = [kite_order_to_simulated(o) for o in (payloads["orders"] or [])]
+    fills = [kite_trade_to_simulated_fill(t) for t in (payloads["fills"] or [])]
+    pdata = payloads["positions"] or {}
     net = pdata.get("net") if isinstance(pdata, dict) else (pdata or [])
     positions = [kite_position_to_simulated(p) for p in (net or [])
                  if (p.get("quantity") or 0) != 0]
@@ -279,6 +285,7 @@ async def run_position_reconciliation(
 def validate_readonly_broker_access(
     *, http_get: Any = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+    fetch_positions: Any = None,
 ) -> dict[str, Any]:
     """Phase 8 — read-only broker orderbook/tradebook validation. NO mutation,
     NO DB write. Uses the registry strategyExecution creds (token source printed,
@@ -286,12 +293,19 @@ def validate_readonly_broker_access(
     fetch_* injectors) keep it fully offline in tests.
 
     Returns {"ok", "tokenSource", "orders": N|None, "trades": N|None, "error"}.
+
+    LIVE-17 — broker capability evaluation (endpoint calls + HTTP/TokenException
+    classification) is owned by BrokerCapabilityAuthority; this proof CONSUMES it via
+    ``evaluate_trading_capabilities`` and now includes POSITIONS in the verdict, so the
+    M2 broker proof is consistent with runtime reconciliation and LIVE readiness (was
+    orderbook+tradebook only). The legacy ``http_get`` seam is bridged into fetch
+    injectors so existing offline tests keep working unchanged.
     """
     from app.adapters.zerodha_readonly import (
         get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook,
+        fetch_kite_positions,
     )
-    _ob = fetch_orderbook or fetch_kite_orderbook
-    _tb = fetch_tradebook or fetch_kite_tradebook
+    from app.services.broker_capability_authority import evaluate_trading_capabilities
 
     creds = get_readonly_zerodha_creds()
     if not creds:
@@ -299,14 +313,31 @@ def validate_readonly_broker_access(
                 "error": "NO_REGISTRY_CREDS"}
     api_key, access_token = creds
     logger.info("READONLY_VALIDATE | tokenSource=BROKER_REGISTRY(strategyExecution)")
-    ob = _ob(api_key=api_key, access_token=access_token, http_get=http_get)
-    tb = _tb(api_key=api_key, access_token=access_token, http_get=http_get)
-    if not ob.get("ok") or not tb.get("ok"):
+
+    # Bridge the legacy http_get seam into the authority's fetch-injector contract
+    # so http_get-based offline tests remain fully offline.
+    if http_get is not None:
+        if fetch_orderbook is None:
+            fetch_orderbook = lambda *, api_key, access_token: fetch_kite_orderbook(
+                api_key=api_key, access_token=access_token, http_get=http_get)
+        if fetch_tradebook is None:
+            fetch_tradebook = lambda *, api_key, access_token: fetch_kite_tradebook(
+                api_key=api_key, access_token=access_token, http_get=http_get)
+        if fetch_positions is None:
+            fetch_positions = lambda *, api_key, access_token: fetch_kite_positions(
+                api_key=api_key, access_token=access_token, http_get=http_get)
+
+    tc = evaluate_trading_capabilities(
+        api_key=api_key, access_token=access_token, fetch_orderbook=fetch_orderbook,
+        fetch_tradebook=fetch_tradebook, fetch_positions=fetch_positions)
+    if not tc["tradingOk"]:
+        e = tc["payloads"]["errors"]
         return {"ok": False, "tokenSource": "BROKER_REGISTRY",
                 "orders": None, "trades": None,
-                "error": f"ORDERBOOK:{ob.get('error')}|TRADEBOOK:{tb.get('error')}"}
+                "error": f"ORDERBOOK:{e['orders']}|TRADEBOOK:{e['fills']}|POSITIONS:{e['positions']}"}
+    p = tc["payloads"]
     return {"ok": True, "tokenSource": "BROKER_REGISTRY",
-            "orders": len(ob.get("data") or []), "trades": len(tb.get("data") or []),
+            "orders": len(p["orders"] or []), "trades": len(p["fills"] or []),
             "error": None}
 
 

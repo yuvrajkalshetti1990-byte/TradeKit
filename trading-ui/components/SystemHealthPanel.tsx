@@ -13,6 +13,8 @@
 
 import React, { useState } from 'react';
 import { usePolling } from '@/hooks/usePolling';
+import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
+import SystemDiagnostics from '@/components/SystemDiagnostics';
 
 interface AnchorRow {
   label: string;
@@ -374,6 +376,9 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         </div>
       </div>
 
+      {/* System Diagnostics — consolidated read-only status board (presentation only) */}
+      <SystemDiagnostics indexName={indexName} pollMs={pollMs} />
+
       {/* Top-level status cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <StatusCard title="Engine"           badge={engine.text} tone={engine.tone} detail={engine.detail} />
@@ -507,6 +512,11 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
       {/* Broker Readiness section */}
       <section className="bg-gray-800 border border-gray-700 rounded-md p-4">
         <h3 className="text-sm font-semibold mb-3">Broker Readiness</h3>
+        {/* LIVE-17 — capability-based broker authentication (single authority via
+            /auth/status brokerCapabilities). Login-only can never read as ready. */}
+        <div className="mb-3">
+          <BrokerAuthCapabilities />
+        </div>
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
           <KV k="overallStatus" v={readiness?.overallStatus} />
           <KV k="tokenPresent" v={fmtBool(readiness?.auth?.tokenPresent)} />

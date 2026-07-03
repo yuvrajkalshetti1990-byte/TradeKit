@@ -115,10 +115,16 @@ async def test_validate_readonly_broker_access_mocked():
     def _tb(*, api_key, access_token, http_get=None):
         return {"ok": True, "data": [{"trade_id": "t1"}, {"trade_id": "t2"}], "error": None}
 
+    # LIVE-17 — the broker proof now also validates positions (via the single
+    # BrokerCapabilityAuthority); inject an offline positions fetcher too.
+    def _pos(*, api_key, access_token, http_get=None):
+        return {"ok": True, "data": {"net": [], "day": []}, "error": None}
+
     with patch.object(rt, "validate_readonly_broker_access", wraps=rt.validate_readonly_broker_access):
         with patch("app.adapters.zerodha_readonly.get_readonly_zerodha_creds",
                    return_value=("k", "t")):
-            res = rt.validate_readonly_broker_access(fetch_orderbook=_ob, fetch_tradebook=_tb)
+            res = rt.validate_readonly_broker_access(
+                fetch_orderbook=_ob, fetch_tradebook=_tb, fetch_positions=_pos)
     assert res["ok"] is True and res["orders"] == 1 and res["trades"] == 2
     assert res["tokenSource"] == "BROKER_REGISTRY"
 

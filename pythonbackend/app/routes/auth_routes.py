@@ -106,16 +106,35 @@ async def status_payload():
     # Zerodha account. The legacy module-global `zerodha_model._access_token` diverged
     # from the registry (registry token VALID while the global was None → false
     # "disconnected"). The legacy flag is retained only as a diagnostic field.
+    import asyncio
     from app.services import broker_registry as reg
+    from app.services import broker_capability_authority as cap_auth
 
     # LIVE-13 — the legacy file token (zerodha_model._access_token / zerodha-token.json)
     # was removed; the Broker Registry is the sole authority. Retained as a False
     # diagnostic so the /auth/status response shape is unchanged.
     legacy_zerodha_token = False
+
+    # LIVE-17 — Zerodha connectivity is CAPABILITY-BASED. A valid login session
+    # (GET /user/profile) alone can NEVER report Connected: production proved the
+    # profile endpoint can return 200 while the protected trading endpoints
+    # (orders/trades/positions) return 403. `zerodhaConnected` now requires the
+    # protected trading capabilities, evaluated by the SINGLE Broker Capability
+    # Authority — the same authority runtime reconciliation and LIVE readiness use,
+    # so the UI and the runtime cannot disagree. Fail-closed on any error.
+    broker_caps = None
     try:
-        zerodha_connected = reg.zerodha_connected()
+        broker_caps = await asyncio.to_thread(cap_auth.public_capability_report, "ZERODHA")
+        zerodha_connected = bool(broker_caps.get("liveReady"))
     except Exception:
-        zerodha_connected = False  # fail-closed if the registry read fails
+        zerodha_connected = False  # fail-closed if capability evaluation fails
+
+    # Diagnostic only: does the login/profile session exist? This is retained so the
+    # UI can show "login OK but trading not authorized" — it must NEVER gate Connected.
+    try:
+        zerodha_login_session_valid = reg.zerodha_connected()
+    except Exception:
+        zerodha_login_session_valid = False
 
     fyers_connected = fyers_model._access_token is not None
     connected = fyers_connected or zerodha_connected
@@ -132,6 +151,11 @@ async def status_payload():
         "broker": broker if connected else None,
         "fyersConnected": fyers_connected,
         "zerodhaConnected": zerodha_connected,
+        # LIVE-17 capability report {capabilities{loginSession,orderBook,tradeBook,
+        # positions:{status,httpCode,error,timestamp}}, loginOk, tradingOk, liveReady}.
+        "brokerCapabilities": broker_caps,
+        # Diagnostic only — login/profile session exists but is NOT sufficient for LIVE.
+        "zerodhaLoginSessionValid": zerodha_login_session_valid,
         # Diagnostic only — legacy module-global token presence (not the authority).
         "zerodhaLegacyTokenPresent": legacy_zerodha_token,
     }
