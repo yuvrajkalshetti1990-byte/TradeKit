@@ -92,6 +92,17 @@ async def system_info() -> dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _OK, _WARN, _BLOCKED, _STOPPED, _UNKNOWN = "OK", "WARN", "BLOCKED", "STOPPED", "UNKNOWN"
+# LIVE-19 — informational (non-error) status for facts that cannot be evaluated
+# while the market is closed. NOT a safety verdict; the LIVE gates are unchanged.
+_WAITING = "WAITING"
+
+# Readiness blockers that are market-data-derived — unevaluable while the market is
+# closed, so at market-closed they are informational (WAITING_FOR_MARKET), not errors.
+_MARKET_GATED_BLOCKER_KEYS = ("marketDataFresh", "dayOpenOk", "dayOpen")
+
+
+def _is_market_gated_blocker(b: str) -> bool:
+    return any(k.lower() in str(b).lower() for k in _MARKET_GATED_BLOCKER_KEYS)
 
 
 def _item(component: str, status: str, reason: str,
@@ -187,6 +198,17 @@ async def system_diagnostics(index: str = "NIFTY") -> dict[str, Any]:
     strikes = status_data.get("strikes", {}) or {}
     atm = strikes.get("S3", {}) or {}
 
+    # LIVE-19 — market-open truth for market-closed classification. Prefer the
+    # runner's marketOpen; fall back to the shared market calendar (never fabricate).
+    market_open = status_data.get("marketOpen")
+    if market_open is None:
+        try:
+            from app.models.market_model import is_market_open
+            market_open = bool(is_market_open())
+        except Exception:
+            market_open = None
+    market_closed = market_open is False
+
     items: list[dict[str, Any]] = []
 
     # ── 1. Engine ────────────────────────────────────────────────────────────
@@ -205,13 +227,23 @@ async def system_diagnostics(index: str = "NIFTY") -> dict[str, Any]:
     ))
 
     # ── 2. Market ────────────────────────────────────────────────────────────
+    # LIVE-19 — market data freshness is only meaningful while the market is open.
+    # When closed, "not fresh" is EXPECTED (not an error) → WAITING_FOR_MARKET.
     feed_fresh = ev.get("marketDataFresh")
+    if market_closed:
+        market_status, market_reason = _WAITING, "WAITING_FOR_MARKET"
+    elif feed_fresh:
+        market_status, market_reason = _OK, "FEED_FRESH"
+    elif feed_fresh is False:
+        market_status, market_reason = _WARN, "FEED_STALE"
+    else:
+        market_status, market_reason = _UNKNOWN, "NO_FEED_FACT"
     items.append(_item(
         "Market",
-        _OK if feed_fresh else (_UNKNOWN if feed_fresh is None else _WARN),
-        "FEED_FRESH" if feed_fresh else ("FEED_STALE" if feed_fresh is False else "NO_FEED_FACT"),
+        market_status,
+        market_reason,
         {"lastTick": last_data, "marketDataFresh": feed_fresh,
-         "marketOpen": status_data.get("marketOpen"),
+         "marketOpen": market_open,
          "dayOpen": atm.get("dayOpen"),
          "dayOpenSource": atm.get("dayOpenSource"),
          "dayOpenTimestamp": atm.get("dayOpenTimestamp")},
@@ -275,36 +307,82 @@ async def system_diagnostics(index: str = "NIFTY") -> dict[str, Any]:
         broker.get("checkedAt") or (max(cap_ts) if cap_ts else None),
     ))
 
-    # ── 6. Reconciliation ────────────────────────────────────────────────────
-    if not recon:
+    # ── 6. Reconciliation (LIVE-19 — session-aware; current vs historical) ─────
+    # The persisted row holds the LAST verdict and survives across sessions. The
+    # LIVE submit gate (is_live_entry_blocked_by_reconciliation) already requires a
+    # CLEAN verdict recorded in the CURRENT IST session, so a prior-session verdict
+    # is NOT a live blocker — it will be re-verified by the startup reconciliation
+    # (main.py → run_position_reconciliation) on the next LIVE start. Diagnostics
+    # must therefore distinguish a CURRENT-session blocker from a HISTORICAL one so
+    # the operator can tell whether Monday will trade. Freshness uses the SAME
+    # helper the submit gate uses — no duplicated session logic.
+    if not recon or recon.get("_error"):
         items.append(_item(
-            "Reconciliation", _OK, "NO_BLOCKING_STATE",
-            {"state": None, "blockingReasons": []}, None,
+            "Reconciliation", _WARN, "NOT_RUN",
+            {"status": None, "blockingReasons": [], "error": (recon or {}).get("_error")},
+            None,
         ))
     else:
-        r_state = recon.get("state") or recon.get("status")
+        try:
+            from app.adapters.live_reconciliation import _recon_is_same_ist_session
+            current_session = _recon_is_same_ist_session(recon.get("checked_at"))
+        except Exception:
+            current_session = False
+        r_status = recon.get("status")
         blocking = recon.get("blocking_reasons", []) or []
-        is_blocking = bool(recon.get("blocking")) or bool(blocking) or (
-            r_state not in (None, "", "CLEAN", "OK", "RESOLVED"))
+        is_clean = (r_status == "CLEAN")
+        if is_clean and current_session:
+            r_stat, r_reason = _OK, "CLEAN"
+        elif is_clean and not current_session:
+            # Submit gate blocks a stale CLEAN; startup recon will re-verify.
+            r_stat, r_reason = _WAITING, "STALE_CLEAN_REVERIFY_AT_STARTUP"
+        elif not is_clean and current_session:
+            r_stat, r_reason = _BLOCKED, (blocking[0] if blocking else (r_status or "BLOCKED"))
+        else:  # not clean, prior session → historical, not a current blocker
+            r_stat, r_reason = _WARN, "LAST_SESSION_PENDING"
         items.append(_item(
             "Reconciliation",
-            _BLOCKED if is_blocking else _OK,
-            (blocking[0] if blocking else (r_state or "CLEAN")),
-            {"state": r_state, "blockingReasons": blocking,
+            r_stat,
+            r_reason,
+            {"status": r_status, "blockingReasons": blocking,
+             "currentSession": current_session,
+             "historical": (not current_session),
+             "checkedAt": recon.get("checked_at"),
+             "source": recon.get("source"), "mode": recon.get("mode"),
              "executionAccountId": recon.get("execution_account_id")},
-            recon.get("updated_at") or recon.get("recorded_at"),
+            recon.get("checked_at"),
         ))
 
-    # ── 7. Readiness (live_readiness authority — verbatim) ───────────────────
+    # ── 7. Readiness (live_readiness authority — verbatim liveReady) ─────────
+    # LIVE-19 — the liveReady verdict and the blockers list are the authority's,
+    # UNCHANGED (safety gate untouched). Only the DISPLAY is refined: while the
+    # market is closed, market-data-derived blockers (marketDataFresh / dayOpen)
+    # are EXPECTED and must not read as errors — they are split out as
+    # WAITING_FOR_MARKET. Real, non-market blockers still drive BLOCKED.
     live_ready = bool(readiness.get("liveReady"))
     blockers = readiness.get("blockers", []) or []
     egress = ev.get("egressIp") or {}
+    market_gated = [b for b in blockers if _is_market_gated_blocker(b)] if market_closed else []
+    real_blockers = [b for b in blockers if b not in market_gated]
+    if live_ready:
+        r_status, r_reason = _OK, "LIVE_READY"
+    elif real_blockers:
+        r_status, r_reason = _BLOCKED, real_blockers[0]
+    elif market_gated:
+        # The only thing holding readiness back is market-data freshness, which
+        # cannot be evaluated while the market is closed.
+        r_status, r_reason = _WAITING, "WAITING_FOR_MARKET"
+    else:
+        r_status, r_reason = _BLOCKED, "NO_GO"
     items.append(_item(
         "Readiness",
-        _OK if live_ready else _BLOCKED,
-        "LIVE_READY" if live_ready else (blockers[0] if blockers else "NO_GO"),
+        r_status,
+        r_reason,
         {"liveReady": live_ready,
          "blockers": blockers,
+         "realBlockers": real_blockers,
+         "marketGatedBlockers": market_gated,
+         "marketOpen": market_open,
          "killSwitchEngaged": readiness.get("killSwitchEngaged"),
          "executionArmed": readiness.get("executionArmed"),
          "staticIp": {"detected": egress.get("egressIp"),

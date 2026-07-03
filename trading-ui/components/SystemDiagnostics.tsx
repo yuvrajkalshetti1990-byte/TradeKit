@@ -13,11 +13,11 @@
 
 import { useEffect, useState } from 'react';
 
-type Tone = 'ok' | 'bad' | 'warn' | 'neutral';
+type Tone = 'ok' | 'bad' | 'warn' | 'info' | 'neutral';
 
 type DiagItem = {
   component: string;
-  status: string; // OK | WARN | BLOCKED | STOPPED | UNKNOWN
+  status: string; // OK | WARN | BLOCKED | WAITING | STOPPED | UNKNOWN
   reason: string;
   evidence: Record<string, unknown>;
   lastUpdated: string | null;
@@ -31,6 +31,8 @@ function toneFor(status: string): Tone {
       return 'bad';
     case 'WARN':
       return 'warn';
+    case 'WAITING':
+      return 'info'; // informational — not an error (e.g. market closed)
     default:
       return 'neutral'; // STOPPED / UNKNOWN
   }
@@ -43,10 +45,20 @@ const toneClass = (t: Tone) =>
     ? 'text-red-300'
     : t === 'warn'
     ? 'text-yellow-300'
+    : t === 'info'
+    ? 'text-blue-300'
     : 'text-gray-300';
 
 const statusGlyph = (status: string) =>
-  status === 'OK' ? '✅' : status === 'BLOCKED' ? '✗' : status === 'WARN' ? '⚠' : '•';
+  status === 'OK'
+    ? '✅'
+    : status === 'BLOCKED'
+    ? '✗'
+    : status === 'WARN'
+    ? '⚠'
+    : status === 'WAITING'
+    ? '⏳'
+    : '•';
 
 /** Compact one-line evidence summary — shows the operationally meaningful fields
  *  per component. Never fabricates: missing values render as "—". */
@@ -74,8 +86,10 @@ function evidenceLine(it: DiagItem): string {
       return `mode ${g('selectedMode')} · status ${g('executionStatus')} · eStop=${g('emergencyStop')}`;
     case 'Broker':
       return `login ${cap('loginSession')} · OB ${cap('orderBook')} · TB ${cap('tradeBook')} · POS ${cap('positions')} · acct ${g('clientId')}`;
-    case 'Reconciliation':
-      return `state ${g('state')} · blockers ${g('blockingReasons')}`;
+    case 'Reconciliation': {
+      const hist = e['historical'] === true ? ' · HISTORICAL (re-verified at LIVE startup)' : '';
+      return `status ${g('status')} · blockers ${g('blockingReasons')} · checked ${fmtTs((e['checkedAt'] as string) ?? null)}${hist}`;
+    }
     case 'Readiness': {
       const ip = e['staticIp'] as { detected?: string; expected?: string; match?: boolean } | undefined;
       const ipStr = ip ? `IP ${ip.detected ?? '—'}${ip.match === true ? ' ✓' : ip.match === false ? ' ✗' : ''}` : 'IP —';
