@@ -149,10 +149,11 @@ async def test_engine_breach_blocks(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reconciliation_blocking_and_readiness_nogo(monkeypatch):
+    from datetime import datetime, timezone
     _patch_all(monkeypatch,
-               recon={"state": "MANUAL_INTERVENTION_REQUIRED",
+               recon={"status": "MANUAL_INTERVENTION_REQUIRED",
                       "blocking_reasons": ["ZERODHA_TRADING_APIS_UNAUTHORIZED"],
-                      "blocking": True, "updated_at": "2026-07-03T09:17:00Z"},
+                      "checked_at": datetime.now(timezone.utc).isoformat()},  # current session → real blocker
                readiness=_readiness(live_ready=False, blockers=["NOT_READY_brokerSessionReady"]))
     out = await sd.system_diagnostics("NIFTY")
     recon = _by(out["data"]["components"], "Reconciliation")
@@ -164,11 +165,14 @@ async def test_reconciliation_blocking_and_readiness_nogo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_reconciliation_state_is_clean(monkeypatch):
+async def test_no_reconciliation_state_is_not_run_not_clean(monkeypatch):
+    # LIVE-19 — a never-run reconciliation must NOT read as CLEAN/OK (the submit gate
+    # fails closed on a missing row). Diagnostics shows NOT_RUN (WARN), never a
+    # fabricated CLEAN.
     _patch_all(monkeypatch, recon=None)
     out = await sd.system_diagnostics("NIFTY")
     recon = _by(out["data"]["components"], "Reconciliation")
-    assert recon["status"] == "OK" and recon["reason"] == "NO_BLOCKING_STATE"
+    assert recon["status"] == "WARN" and recon["reason"] == "NOT_RUN"
 
 
 @pytest.mark.asyncio
@@ -179,3 +183,112 @@ async def test_strategy_surfaces_last_signal_and_rejection(monkeypatch):
     assert strat["evidence"]["lastSignal"] == "SHORT"
     assert strat["evidence"]["lastRejection"] == "RECONCILIATION_STATE_BLOCKING"
     assert strat["evidence"]["lastEvaluatedBar"] == 42
+
+
+# ── LIVE-19: reconciliation lifecycle — current vs historical ────────────────
+
+def _now_utc_iso():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+_PRIOR_SESSION = "2020-01-01T03:45:00+00:00"  # a definitively past IST session
+
+
+@pytest.mark.asyncio
+async def test_recon_current_session_manual_is_blocked(monkeypatch):
+    _patch_all(monkeypatch, recon={
+        "status": "MANUAL_INTERVENTION_REQUIRED",
+        "blocking_reasons": ["ZERODHA_TRADING_APIS_UNAUTHORIZED"],
+        "checked_at": _now_utc_iso()})
+    out = await sd.system_diagnostics("NIFTY")
+    r = _by(out["data"]["components"], "Reconciliation")
+    assert r["status"] == "BLOCKED"
+    assert r["reason"] == "ZERODHA_TRADING_APIS_UNAUTHORIZED"
+    assert r["evidence"]["currentSession"] is True
+
+
+@pytest.mark.asyncio
+async def test_recon_prior_session_blocker_is_historical_not_blocked(monkeypatch):
+    # A prior-session MANUAL/REQUIRED is NOT a current blocker — the startup
+    # reconciliation re-verifies it on the next LIVE start. Must not read BLOCKED.
+    _patch_all(monkeypatch, recon={
+        "status": "MANUAL_INTERVENTION_REQUIRED",
+        "blocking_reasons": ["ZERODHA_TRADING_APIS_UNAUTHORIZED"],
+        "checked_at": _PRIOR_SESSION})
+    out = await sd.system_diagnostics("NIFTY")
+    r = _by(out["data"]["components"], "Reconciliation")
+    assert r["status"] == "WARN"
+    assert r["reason"] == "LAST_SESSION_PENDING"
+    assert r["evidence"]["historical"] is True
+
+
+@pytest.mark.asyncio
+async def test_recon_current_session_clean_is_ok(monkeypatch):
+    _patch_all(monkeypatch, recon={
+        "status": "CLEAN", "blocking_reasons": [], "checked_at": _now_utc_iso()})
+    out = await sd.system_diagnostics("NIFTY")
+    r = _by(out["data"]["components"], "Reconciliation")
+    assert r["status"] == "OK" and r["reason"] == "CLEAN"
+
+
+@pytest.mark.asyncio
+async def test_recon_prior_session_clean_waits_for_reverify(monkeypatch):
+    # Stale CLEAN — the submit gate blocks it; Diagnostics shows WAITING (re-verify),
+    # NOT a false OK and NOT a hard error.
+    _patch_all(monkeypatch, recon={
+        "status": "CLEAN", "blocking_reasons": [], "checked_at": _PRIOR_SESSION})
+    out = await sd.system_diagnostics("NIFTY")
+    r = _by(out["data"]["components"], "Reconciliation")
+    assert r["status"] == "WAITING"
+    assert r["reason"] == "STALE_CLEAN_REVERIFY_AT_STARTUP"
+
+
+# ── LIVE-19: market-closed readiness ─────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_market_closed_shows_waiting_not_error(monkeypatch):
+    _patch_all(monkeypatch, status=_status(marketOpen=False))
+    out = await sd.system_diagnostics("NIFTY")
+    market = _by(out["data"]["components"], "Market")
+    assert market["status"] == "WAITING"
+    assert market["reason"] == "WAITING_FOR_MARKET"
+
+
+@pytest.mark.asyncio
+async def test_readiness_market_closed_freshness_not_a_blocker(monkeypatch):
+    # Market closed + the ONLY blocker is market-data freshness → WAITING_FOR_MARKET,
+    # never an error.
+    _patch_all(monkeypatch,
+               status=_status(marketOpen=False),
+               readiness=_readiness(live_ready=False, blockers=["NOT_READY_marketDataFresh"]))
+    out = await sd.system_diagnostics("NIFTY")
+    ready = _by(out["data"]["components"], "Readiness")
+    assert ready["status"] == "WAITING"
+    assert ready["reason"] == "WAITING_FOR_MARKET"
+    assert ready["evidence"]["marketGatedBlockers"] == ["NOT_READY_marketDataFresh"]
+
+
+@pytest.mark.asyncio
+async def test_readiness_real_blocker_still_blocks_when_market_closed(monkeypatch):
+    # Safety preserved: a real non-market blocker still drives BLOCKED even when closed.
+    _patch_all(monkeypatch,
+               status=_status(marketOpen=False),
+               readiness=_readiness(live_ready=False,
+                                    blockers=["NOT_READY_brokerSessionReady", "NOT_READY_marketDataFresh"]))
+    out = await sd.system_diagnostics("NIFTY")
+    ready = _by(out["data"]["components"], "Readiness")
+    assert ready["status"] == "BLOCKED"
+    assert ready["reason"] == "NOT_READY_brokerSessionReady"
+
+
+@pytest.mark.asyncio
+async def test_market_open_stale_feed_still_warns(monkeypatch):
+    # During market hours a stale feed is a REAL warning — market-closed leniency
+    # must not apply.
+    rd = _readiness()
+    rd["data"]["evidence"]["marketDataFresh"] = False
+    _patch_all(monkeypatch, status=_status(marketOpen=True), readiness=rd)
+    out = await sd.system_diagnostics("NIFTY")
+    market = _by(out["data"]["components"], "Market")
+    assert market["status"] == "WARN" and market["reason"] == "FEED_STALE"
