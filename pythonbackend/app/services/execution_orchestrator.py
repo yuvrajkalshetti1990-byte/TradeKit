@@ -543,22 +543,33 @@ def _derive(report: dict[str, Any], verdict: dict[str, Any],
     return "PAPER", STATUS_DEGRADED, reason
 
 
+# Grace (minutes AFTER market open) before slow LIVE preparation becomes a warning.
+# Some preparation (first tick, Day Open) can ONLY complete after the market opens, so
+# a warning anchored to a fixed clock deadline (~09:15 == open) would fire every day
+# during normal pre-market / at-open. Anchor to elapsed-since-open instead, and NEVER
+# warn before the market is open — pre-market "waiting for market open" is a normal
+# phase, not a failure.
+_MARKET_OPEN_MIN = 9 * 60 + 15          # 09:15 IST (all indices open at 09:15)
+_PREP_WARN_AFTER_OPEN_MIN = 3
+_PREP_CRIT_AFTER_OPEN_MIN = 5
+
+
 def _timeout_overlay(report: dict[str, Any], effective: str, status: str,
                      reason: str | None) -> list[str]:
-    """Add explicit timeout warnings so preparation never looks hung. Anchored to the
-    session clock (config: prepWarnTimeIst ~09:12, prepCriticalTimeIst ~09:15)."""
+    """Post-open-only preparation warnings. Returns [] while effective mode is LIVE and
+    (critically) BEFORE the market opens — normal pre-market waiting is never surfaced
+    as a warning. After open, a warning appears only once preparation exceeds a
+    reasonable grace, anchored to minutes-since-open, not a fixed clock deadline."""
     warnings: list[str] = []
-    if effective == "LIVE":
+    if effective == "LIVE" or not report.get("market_open"):
         return warnings
-    now_min = report["now_min_ist"]
-    warn_min = report["prep_warn_min"]
-    crit_min = report["prep_crit_min"]
-    pending = reason or "preparing LIVE"
-    if now_min >= crit_min:
-        warnings.append(f"LIVE preparation has not completed by {report['prep_crit_hhmm']} — {pending}")
-    elif now_min >= warn_min:
-        warnings.append(f"LIVE preparation taking longer than expected (past "
-                        f"{report['prep_warn_hhmm']}) — {pending}")
+    mins_since_open = max(0, int(report["now_min_ist"]) - _MARKET_OPEN_MIN)
+    pending = (reason or "completing LIVE preparation").rstrip(".")
+    if mins_since_open >= _PREP_CRIT_AFTER_OPEN_MIN:
+        warnings.append(f"Market has been open for {mins_since_open} min — LIVE preparation is "
+                        f"taking longer than expected. Still {pending.lower()}.")
+    elif mins_since_open >= _PREP_WARN_AFTER_OPEN_MIN:
+        warnings.append(f"Market has been open for {mins_since_open} min — still {pending.lower()}.")
     return warnings
 
 

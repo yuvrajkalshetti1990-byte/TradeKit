@@ -356,44 +356,56 @@ const StartupOrchestrator = ({
 
   // ── Execution Mode panel helpers ──────────────────────────────────────
 
-  // Color class for the effective status badge
-  const effectiveStatusTone = (em: ExecutionModeState): string => {
-    const s = em.status;
-    if (em.emergencyStop) return 'bg-red-600/30 text-red-300 border-red-600/50';
-    if (s === 'LIVE_ACTIVE') return 'bg-green-600/25 text-green-300 border-green-600/40';
-    if (s === 'DEGRADED_PAPER' || s === 'EMERGENCY_STOPPED') return 'bg-red-600/25 text-red-300 border-red-600/40';
-    if (s === 'PREPARING_LIVE' || s === 'WAITING_FOR_MARKET' ||
-        s === 'WAITING_FOR_DAY_OPEN' || s === 'WAITING_FOR_FIRST_TICK')
-      return 'bg-amber-500/20 text-amber-300 border-amber-500/35';
-    // PAPER or unknown
-    return 'bg-gray-600/20 text-gray-300 border-gray-600/35';
+  // ── Execution Status ───────────────────────────────────────────────────
+  // The single operator-facing answer to ONE question: "Can the next valid strategy
+  // signal place a real Zerodha order?" Exactly three LIVE states — Preparing / Ready /
+  // Blocked (+ Paper when simulated). No internal implementation terms exposed.
+  type ExecTone = 'ready' | 'prep' | 'blocked' | 'paper';
+
+  // Hard blockers spelled out for the operator: non-recoverable failed prerequisites,
+  // else the backend's operator reason.
+  const execBlockers = (em: ExecutionModeState): string[] => {
+    const out: string[] = [];
+    (em.preparation || []).forEach((s) => {
+      if (s.ok === false && !s.recoverable && s.message) out.push(s.message);
+    });
+    if (out.length === 0 && em.reason) out.push(em.reason);
+    return out;
   };
 
-  // Live-execution readiness (STATUS, not routing). Routing always follows selectedMode.
-  const isLiveReady = (em: ExecutionModeState): boolean => em.effectiveMode === 'LIVE';
-
-  const liveReadinessColor = (em: ExecutionModeState): string => {
-    if (em.emergencyStop) return 'text-red-400';
-    if (isLiveReady(em) && em.status === 'LIVE_ACTIVE') return 'text-green-400';
-    if (em.selectedMode === 'LIVE' && !isLiveReady(em)) return 'text-amber-400'; // preparing / blocked
-    return 'text-gray-300';
+  const execStatus = (em: ExecutionModeState): { state: string; detail: string; blockers: string[]; tone: ExecTone } => {
+    if (em.emergencyStop || em.status === 'EMERGENCY_STOPPED')
+      return { state: 'Blocked', detail: 'Emergency Stop engaged — new LIVE entries are frozen (open positions can still be exited).', blockers: ['Emergency Stop engaged'], tone: 'blocked' };
+    if (em.selectedMode !== 'LIVE')
+      return { state: 'Paper', detail: 'Simulated execution — no real Zerodha orders are placed.', blockers: [], tone: 'paper' };
+    switch (em.status) {
+      case 'LIVE_ACTIVE':
+        return { state: 'Ready', detail: 'The next valid strategy signal will immediately submit a LIVE Zerodha order. No action needed.', blockers: [], tone: 'ready' };
+      case 'WAITING_FOR_MARKET':
+        return { state: 'Preparing', detail: 'Setup complete — waiting for the market to open. The next valid signal will place the order automatically; nothing to switch.', blockers: [], tone: 'prep' };
+      case 'PREPARING_LIVE':
+        return { state: 'Preparing', detail: 'Setting up execution prerequisites before market open.', blockers: [], tone: 'prep' };
+      case 'WAITING_FOR_DAY_OPEN':
+        return { state: 'Preparing', detail: 'Market open — capturing Day Open. Orders begin automatically once it is captured.', blockers: [], tone: 'prep' };
+      case 'WAITING_FOR_FIRST_TICK':
+        return { state: 'Preparing', detail: 'Market open — waiting for the first live tick. Orders begin automatically once received.', blockers: [], tone: 'prep' };
+      case 'DEGRADED_PAPER':
+      case 'LIVE_DEGRADED_OPEN_POSITIONS':
+        return { state: 'Blocked', detail: 'Execution cannot proceed until the blocker(s) below are resolved.', blockers: execBlockers(em), tone: 'blocked' };
+      default:
+        return { state: 'Preparing', detail: 'Preparing execution…', blockers: [], tone: 'prep' };
+    }
   };
 
-  // Human-readable status. When LIVE is selected but not ready, the honest label is
-  // BLOCKED (orders are REJECTED, never silently paper-traded).
-  const statusLabel = (em: ExecutionModeState): string => {
-    if (em.emergencyStop || em.status === 'EMERGENCY_STOPPED') return 'EMERGENCY STOP';
-    if (em.selectedMode === 'PAPER') return 'PAPER';
-    if (em.status === 'LIVE_ACTIVE') return 'LIVE — READY';
-    if (em.status === 'DEGRADED_PAPER') return 'BLOCKED';
-    return em.status.replace(/_/g, ' ');
-  };
+  const execToneClass = (t: ExecTone): string =>
+    t === 'ready'   ? 'text-green-200 bg-green-500/10 border-green-500/25'
+    : t === 'blocked' ? 'text-red-200 bg-red-500/10 border-red-500/30'
+    : t === 'paper'   ? 'text-gray-300 bg-gray-600/10 border-gray-600/25'
+    :                   'text-blue-200 bg-blue-500/10 border-blue-500/25'; // preparing (neutral)
 
-  // Readiness tile value: READY / NOT READY (routing is shown separately as selectedMode).
-  const readinessLabel = (em: ExecutionModeState): string => {
-    if (em.selectedMode !== 'LIVE') return '—';
-    return isLiveReady(em) ? 'READY' : 'NOT READY';
-  };
+  const execStateColor = (t: ExecTone): string =>
+    t === 'ready' ? 'text-green-300' : t === 'blocked' ? 'text-red-300'
+    : t === 'paper' ? 'text-gray-300' : 'text-blue-300';
 
   const prepIcon = (step: PrepStep): string => {
     if (step.ok === true) return '✓';
@@ -412,10 +424,6 @@ const StartupOrchestrator = ({
   // ── Execution Mode panel (reused in both compact and full renders) ─────
   const ExecutionModePanel = () => {
     if (!execMode) return null;
-    const showReason = execMode.reason && (
-      execMode.reason.trim() !== '' &&
-      execMode.status !== 'PAPER'
-    );
     const hasPrep = execMode.preparation && execMode.preparation.length > 0;
     const hasWarnings = execMode.warnings && execMode.warnings.length > 0;
 
@@ -446,7 +454,7 @@ const StartupOrchestrator = ({
               <button
                 onClick={() => selectMode('LIVE')}
                 disabled={modeChanging || execMode.emergencyStop}
-                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select LIVE mode — backend validates readiness automatically'}
+                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select LIVE — execution is prepared automatically before market open; the next valid signal places a real Zerodha order'}
                 className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${
                   execMode.selectedMode === 'LIVE'
                     ? 'bg-green-600/25 text-green-300'
@@ -458,9 +466,9 @@ const StartupOrchestrator = ({
               </button>
             </div>
 
-            {/* Readiness status badge (routing follows Selected Mode; this is status only) */}
-            <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold border ${effectiveStatusTone(execMode)}`}>
-              {statusLabel(execMode)}
+            {/* Execution Status badge — the primary operator-facing state */}
+            <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold border ${execToneClass(execStatus(execMode).tone)}`}>
+              {execStatus(execMode).state}
             </span>
           </div>
 
@@ -472,44 +480,43 @@ const StartupOrchestrator = ({
           )}
         </div>
 
-        {/* Read-only info panel */}
+        {/* Execution Status — the PRIMARY operator-facing state. Answers one question:
+            can the next valid strategy signal place a real Zerodha order?
+            Preparing / Ready / Blocked (+ Paper when simulated). */}
         <div className="bg-gray-900/60 border border-gray-700/50 rounded-lg p-3 flex flex-col gap-2">
-          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
-            <div>
-              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Selected Mode (routing)</div>
-              <div className="font-bold text-gray-200">{execMode.selectedMode}</div>
-            </div>
-            <div>
-              <div className="text-gray-500 uppercase tracking-wide text-[9px]">Live Readiness</div>
-              <div className={`font-bold ${liveReadinessColor(execMode)}`}>{readinessLabel(execMode)}</div>
-            </div>
-          </div>
-
-          {/* Honesty banner: LIVE selected but not ready → orders are REJECTED, never paper-faked. */}
-          {execMode.selectedMode === 'LIVE' && !isLiveReady(execMode) && !execMode.emergencyStop && (
-            <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded px-2 py-1.5">
-              <span className="font-bold">LIVE selected — execution {statusLabel(execMode)}.</span>{' '}
-              Strategy signals are <span className="font-bold">rejected</span> (never paper-traded) until readiness is met.
-            </div>
-          )}
-          {execMode.emergencyStop && (
-            <div className="text-[11px] text-red-200 bg-red-500/10 border border-red-500/25 rounded px-2 py-1.5">
-              <span className="font-bold">Emergency Stop engaged.</span>{' '}
-              New LIVE entries are frozen; exits remain allowed to flatten open positions.
-            </div>
-          )}
-
-          {showReason && (
-            <div className="text-[11px] text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1.5">
-              {execMode.reason}
-            </div>
-          )}
+          {(() => {
+            const es = execStatus(execMode);
+            return (
+              <>
+                <div className={`rounded-lg border px-3 py-2.5 flex flex-col gap-1.5 ${execToneClass(es.tone)}`}>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="uppercase tracking-widest text-[9px] opacity-70">Execution Status</span>
+                    <span className={`text-sm font-extrabold ${execStateColor(es.tone)}`}>{es.state}</span>
+                  </div>
+                  <div className="text-[11px] leading-snug opacity-90">{es.detail}</div>
+                  {es.blockers.length > 0 && (
+                    <ul className="mt-0.5 pt-1 border-t border-current/20 flex flex-col gap-0.5">
+                      {es.blockers.map((b, i) => (
+                        <li key={i} className="text-[11px] flex gap-1.5">
+                          <span className="opacity-60">•</span><span>{b}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div className="text-[10px] text-gray-500">
+                  Routing: <span className="font-bold text-gray-300">{execMode.selectedMode}</span>
+                  <span className="text-gray-600"> · execution follows Selected Mode</span>
+                </div>
+              </>
+            );
+          })()}
         </div>
 
         {/* Preparation checklist */}
         {hasPrep && (
           <div className="flex flex-col gap-1">
-            <div className="text-[9px] font-bold uppercase tracking-widest text-gray-500">Preparation</div>
+            <div className="text-[9px] font-bold uppercase tracking-widest text-gray-500">Preparation (diagnostics)</div>
             <div className="flex flex-col gap-1">
               {execMode.preparation.map((step, i) => (
                 <div key={i} className="flex items-start gap-2 text-[11px]">
@@ -524,7 +531,7 @@ const StartupOrchestrator = ({
         {/* Warnings / automatic recovery notice */}
         {hasWarnings && (
           <div className="bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 flex flex-col gap-1">
-            <div className="text-[9px] font-bold uppercase tracking-widest text-amber-400">Automatic Recovery</div>
+            <div className="text-[9px] font-bold uppercase tracking-widest text-amber-400">Attention</div>
             {execMode.warnings.map((w, i) => (
               <div key={i} className="text-[11px] text-amber-200/80">{w}</div>
             ))}

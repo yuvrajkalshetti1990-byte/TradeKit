@@ -218,15 +218,30 @@ def test_select_paper_immediately_effective_paper(monkeypatch):
     assert orch.get_effective_mode() == "PAPER"
 
 
-# ── Timeout overlay: past critical deadline surfaces a warning ──────────────────
+# ── Timeout overlay: warning only AFTER market open + grace (elapsed-since-open) ────
 def test_prep_timeout_critical_warning(monkeypatch):
-    rep = _report(market_open=False, day_open_ok=False, first_tick_ok=False,
-                  now_min_ist=556)  # past 09:15 critical
+    # Market OPEN and preparation still pending past the grace → warning anchored to
+    # minutes-since-open (NOT a fixed clock deadline).
+    rep = _report(market_open=True, day_open_ok=False, first_tick_ok=False,
+                  now_min_ist=555 + 6)  # 6 min after 09:15 open
     monkeypatch.setattr(prep, "assess", _make_async(rep))
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert any("has not completed by 09:15" in w for w in st["warnings"])
+    assert any("taking longer than expected" in w for w in st["warnings"])
+
+
+def test_no_prep_warning_before_market_open(monkeypatch):
+    # Pre-market: waiting for the market to open is normal — NEVER a timeout warning,
+    # even well "past" the old 09:12/09:15 clock thresholds.
+    rep = _report(market_open=False, day_open_ok=False, first_tick_ok=False,
+                  now_min_ist=556)
+    monkeypatch.setattr(prep, "assess", _make_async(rep))
+    _set_readiness(monkeypatch, True)
+    orch.set_selected_mode("LIVE")
+    st = asyncio.run(orch.evaluate("NIFTY"))
+    assert st["warnings"] == []
+    assert st["status"] == "WAITING_FOR_MARKET"
 
 
 # ── Default posture: effective mode is PAPER before any evaluation ──────────────
