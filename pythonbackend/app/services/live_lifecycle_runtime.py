@@ -42,8 +42,11 @@ def is_runtime_reconciliation_enabled() -> bool:
 
 async def scan_in_flight_live_orders() -> dict[str, Any]:
     """DB-READ-ONLY scan. Returns a summary of non-terminal live orders.
-    Makes NO broker call. Idempotent — pure read."""
-    from db.live_models import get_all_live_orders
+    Makes NO broker call. Idempotent — pure read.
+
+    LIVE-20 — scoped to the CURRENT IST session: prior-day rows are history (archived
+    at startup) and must not count as in-flight against today's readiness."""
+    from db.live_models import get_current_session_live_orders as get_all_live_orders
 
     active: list[dict[str, Any]] = []
     unknown = 0

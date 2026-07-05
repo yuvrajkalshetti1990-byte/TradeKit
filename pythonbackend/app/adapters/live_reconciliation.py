@@ -133,7 +133,14 @@ async def reconcile_live_state(
     flagged POSITION_LOCAL_ORPHAN (BLOCKING). Default False preserves the legacy
     behaviour where ``[]`` means "positions not fetched" (the CLI's historical call),
     so no local-orphan is inferred from absent position data."""
-    from db.live_models import get_all_live_orders, get_all_broker_fills
+    # LIVE-20 — reconcile TODAY's broker state against TODAY's runtime only. Prior
+    # IST-session rows are history (the broker's live book owns any still-open
+    # position); using all-time DB rows made yesterday's unresolved fills net to a
+    # phantom position against a broker that is flat today (Rule #4 violation).
+    from db.live_models import (
+        get_current_session_live_orders as get_all_live_orders,
+        get_current_session_broker_fills as get_all_broker_fills,
+    )
 
     simulated_orders = simulated_orders or []
     simulated_fills = simulated_fills or []

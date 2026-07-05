@@ -47,6 +47,22 @@ async def lifespan(app: FastAPI):
     # Initialize SQLite database on startup
     await init_db()
     await ensure_manual_trades_table()
+    # LIVE-20 — daily source-of-truth reset. BEFORE any recovery scan or
+    # reconciliation, archive prior-IST-session unresolved live_orders so yesterday's
+    # runtime can never block today. DB-only write (reconciliation_status →
+    # ARCHIVED_PRIOR_DAY); no broker call; never closes a real position (still-open
+    # exposure lives in the broker book and is recovered from there). Runs on every
+    # startup regardless of mode so the system converges to the broker's truth.
+    try:
+        from db.live_models import archive_prior_day_open_orders
+        _arch = await archive_prior_day_open_orders()
+        import logging
+        logging.getLogger(__name__).warning(
+            "LIVE_DAILY_RESET | archived_prior_day_orders=%s", _arch.get("archived_count"))
+    except Exception as _exc:  # never block app startup on the daily reset
+        import logging
+        logging.getLogger(__name__).warning(
+            "LIVE_DAILY_RESET_SKIPPED | %s", type(_exc).__name__)
     # LIVE-lifecycle startup recovery scan — DB-READ-ONLY and fail-closed by
     # default (no broker call unless LIVE_LIFECYCLE_RUNTIME_ENABLED=true). Logs
     # clean state or records in-flight live orders so a FUTURE live submit path
@@ -96,6 +112,16 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning(
             "LIVE_ORDER_POLLER_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    # SCOPE 3 — runtime configuration parity snapshot. Captures git SHA, config hash,
+    # strategy hash, broker account, selected mode, and runtime versions at startup.
+    # Surfaced at GET /api/v1/live/diagnostics for operator verification before market open.
+    try:
+        from app.services.runtime_diagnostics import log_startup_diagnostics
+        log_startup_diagnostics()
+    except Exception as _exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            "RUNTIME_DIAGNOSTICS_STARTUP_SKIPPED | %s", type(_exc).__name__)
     yield
     # Shutdown: stop the scheduler + poller cleanly.
     try:

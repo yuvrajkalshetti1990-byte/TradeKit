@@ -740,6 +740,91 @@ async def get_all_broker_fills() -> list[dict[str, Any]]:
             return [dict(r) for r in await cursor.fetchall()]
 
 
+# ════════════════════════════════════════════════════════════════════════════
+# LIVE-20 — Current-IST-session scoping (broker is the source of truth)
+# ════════════════════════════════════════════════════════════════════════════
+# Runtime reconciliation must compare TODAY's broker state against TODAY's runtime
+# ONLY (never yesterday's). The broker's live position book authoritatively holds
+# every still-open position (overnight NRML appears there; closed intraday MIS does
+# not), so any prior-IST-session DB row not reflected there is HISTORY — it must not
+# feed reconciliation, readiness, or execution blocking. These helpers scope the DB
+# side to the current IST trading session. Read-only; small tables (LIVE orders are
+# rare), so Python-side date filtering is exact and cheap.
+
+def _ist_session_date(created_at_iso: str | None) -> str | None:
+    """IST calendar date (YYYY-MM-DD) of a stored timestamp. `created_at` is stored
+    as an ISO string (usually UTC, sometimes naive). Naive → assume UTC. None/bad →
+    None (caller treats as NOT current session → excluded, fail-closed toward
+    history)."""
+    if not created_at_iso:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.fromisoformat(str(created_at_iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    except Exception:
+        return None
+
+
+def _is_current_ist_session(created_at_iso: str | None) -> bool:
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    return _ist_session_date(created_at_iso) == today
+
+
+async def get_current_session_live_orders() -> list[dict[str, Any]]:
+    """live_orders created in the CURRENT IST trading session only. Prior-day rows
+    are history and must never enter today's reconciliation/readiness."""
+    return [o for o in await get_all_live_orders()
+            if _is_current_ist_session(o.get("created_at"))]
+
+
+async def get_current_session_broker_fills() -> list[dict[str, Any]]:
+    """broker_fills recorded in the CURRENT IST trading session only. This is what
+    fixes the phantom-position leak: net-position truth is derived from TODAY's fills,
+    so a prior-day BUY never nets against a broker that is flat today."""
+    return [f for f in await get_all_broker_fills()
+            if _is_current_ist_session(f.get("created_at"))]
+
+
+# Order statuses that are already terminal (no live exposure) — left untouched.
+_ARCHIVE_SKIP_RECON = {"ARCHIVED_PRIOR_DAY"}
+
+
+async def archive_prior_day_open_orders() -> dict[str, Any]:
+    """Mark prior-IST-session, still-unresolved live_orders as historical so they
+    leave reconciliation/readiness/UI automatically — the daily source-of-truth
+    reset. Idempotent: only rows from a PRIOR IST session whose reconciliation_status
+    is unresolved (NULL/empty or RECONCILIATION_REQUIRED) are stamped
+    'ARCHIVED_PRIOR_DAY'. Already-resolved (RESOLVED_*) and already-archived rows are
+    left as-is. Records are RETAINED for reporting — only their runtime participation
+    is removed. This NEVER touches the broker and NEVER closes a real position: a
+    still-open overnight position lives in the broker book and is recovered from
+    there, not from these rows."""
+    from db.database import get_db_connection
+    archived: list[str] = []
+    async with get_db_connection() as db:
+        async with db.execute("SELECT id, created_at, reconciliation_status FROM live_orders") as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        for o in rows:
+            if _is_current_ist_session(o.get("created_at")):
+                continue  # today's rows stay live
+            rs = (o.get("reconciliation_status") or "").strip()
+            if rs in _ARCHIVE_SKIP_RECON or (rs and rs != "RECONCILIATION_REQUIRED"):
+                continue  # already resolved/archived → keep
+            archived.append(o["id"])
+        if archived:
+            ts = datetime.now(timezone.utc).isoformat()
+            await db.executemany(
+                "UPDATE live_orders SET reconciliation_status='ARCHIVED_PRIOR_DAY', "
+                "updated_at=? WHERE id=?",
+                [(ts, oid) for oid in archived])
+            await db.commit()
+    return {"archived_count": len(archived), "archived_ids": archived}
+
+
 async def get_live_order_events(
     trade_id: str | None = None, broker_order_id: str | None = None
 ) -> list[dict[str, Any]]:

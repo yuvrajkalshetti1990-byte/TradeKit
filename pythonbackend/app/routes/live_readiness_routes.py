@@ -103,3 +103,77 @@ async def session_status() -> dict[str, Any]:
     POST /api/v1/broker/accounts/{account_id}/validate (broker_account_routes)."""
     from app.services.broker_registry import get_strategy_execution_session_status
     return {"status": "success", "data": get_strategy_execution_session_status()}
+
+
+@router.get("/diagnostics")
+async def live_diagnostics() -> dict[str, Any]:
+    """SCOPE 3+5 — Runtime diagnostics for operator verification before market open.
+
+    Returns:
+      - startup: git SHA, config hash, strategy hash, broker account, selected mode,
+                 runtime version (Python, FastAPI). For config parity verification.
+      - blockers: per-blocker explanation with failing layer, evidence, owner file,
+                  remediation. No generic warnings — every blocker is fully explained.
+      - ready: True only if evaluate_live_readiness() returns strategyRunnerLiveAllowed.
+
+    Read-only. No state mutation. No broker calls. Safe to poll.
+    """
+    from app.services.runtime_diagnostics import get_startup_snapshot, explain_blockers
+    from app.services.live_readiness import evaluate_live_readiness, collect_runtime_readiness_facts
+    from app.services import m2_proof
+
+    # Refresh M2 proof so staticIpv4Ok is current (same as /readiness does).
+    await m2_proof.ensure_fresh()
+    facts = collect_runtime_readiness_facts()
+
+    verdict = await evaluate_live_readiness(
+        market_data_fresh=facts["market_data_fresh"],
+        day_open_ok=facts["day_open_ok"],
+        static_ipv4_ok=facts["static_ipv4_ok"],
+    )
+
+    blockers = verdict.get("blockers", [])
+    warnings = list(verdict.get("warnings", []))
+    ready = bool(verdict.get("strategyRunnerLiveAllowed"))
+
+    # Per-blocker explanations with layer/evidence/owner/remediation.
+    explained = explain_blockers(blockers)
+
+    # Authority gap check — operator capability is NOT a hard readiness blocker
+    # (by design: it is an authorization concern surfaced as evidence only). But it
+    # IS a hard gate at submit_live_order() gate 2a. If ready=true but capability is
+    # disabled, every order is blocked at gate 2a despite the readiness verdict.
+    # Surface this explicitly so the operator has full visibility.
+    evidence = verdict.get("evidence", {})
+    capability_ok = bool(evidence.get("operatorCapabilityEnabled"))
+    if ready and not capability_ok:
+        warnings.append(
+            "AUTHORITY_GAP: ready=true but operatorCapabilityEnabled=false — "
+            "orders will be blocked at submit boundary gate 2a (is_capability_enabled). "
+            "The orchestrator re-enables capability on its next tick when technical_ready holds. "
+            "Owner: app/services/live_capability.py + app/services/live_execution_service.py:89"
+        )
+
+    # Preparation steps from live_preparation.assess() — per-step ok/recoverable/message.
+    prep_steps: list[dict[str, Any]] = []
+    try:
+        from app.services.live_preparation import assess
+        from app.services import automation_settings as au
+        idx = str((au.load_settings() if hasattr(au, "load_settings") else {}).get("defaultIndex", "NIFTY"))
+        report = await assess(idx)
+        prep_steps = report.get("steps", [])
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "data": {
+            "ready": ready,
+            "authorityAligned": ready and capability_ok,
+            "startup": get_startup_snapshot(),
+            "blockers": explained,
+            "warnings": warnings,
+            "preparationSteps": prep_steps,
+            "evidence": evidence,
+        },
+    }

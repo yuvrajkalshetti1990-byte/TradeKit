@@ -704,43 +704,6 @@ class PaperExecutionAdapter(ExecutionAdapter):
         return CancelResult(cancelled=False, error_code="NOT_APPLICABLE_PAPER")
 
 
-class LiveExecutionAdapter(ExecutionAdapter):
-    """
-    LIVE execution — NOT IMPLEMENTED.
-
-    All methods return LIVE_REQUIRES_BROKER_EXECUTION until the following
-    are in place (none of which exist yet):
-      - broker authentication verified
-      - place_order() calling real broker API with order_id tracking
-      - fill confirmation before any DB mutation
-      - get_order_status() polling loop
-      - partial-fill handling
-      - position reconciliation on restart
-
-    This mirrors the existing production guard in strategy_runner.book_trade():
-      if self.config.execution_mode == "LIVE":
-          return {"error": "LIVE_BOOK_REQUIRES_BROKER_EXECUTION", ...}
-    """
-
-    _GUARD = "LIVE_REQUIRES_BROKER_EXECUTION"
-    _MSG = "LIVE execution not implemented. No DB mutation performed."
-
-    async def place_order(self, order: OrderRequest) -> OrderResult:
-        return OrderResult(accepted=False, error_code=self._GUARD, message=self._MSG)
-
-    async def square_off(self, position_ref: str) -> OrderResult:
-        return OrderResult(accepted=False, error_code=self._GUARD, message=self._MSG)
-
-    async def get_order_status(self, order_id: str) -> OrderStatus:
-        return OrderStatus(order_id=order_id, status="UNKNOWN")
-
-    async def get_fills(self, order_id: str | None = None) -> list[Fill]:
-        return []
-
-    async def cancel_order(self, order_id: str) -> CancelResult:
-        return CancelResult(cancelled=False, error_code=self._GUARD)
-
-
 class BacktestExecutionAdapter(ExecutionAdapter):
     """
     Backtest execution — FUTURE STUB (Phase 5).
