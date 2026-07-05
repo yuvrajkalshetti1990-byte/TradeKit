@@ -79,7 +79,8 @@ async def lifespan(app: FastAPI):
     # live-lifecycle layer — structural-containment invariant) to this app-lifespan hook.
     # Read-only; runs only when the operator's SELECTED mode is LIVE. It reconciles broker
     # positions vs DB and persists a verdict; if dirty, the readiness gate
-    # (scan_in_flight_live_orders) keeps EFFECTIVE mode = PAPER until it clears.
+    # (scan_in_flight_live_orders) keeps new LIVE order submissions REJECTED (not
+    # re-routed to PAPER — routing remains LIVE per selectedMode) until it clears.
     try:
         from app.services.execution_orchestrator import get_selected_mode
         if get_selected_mode() == "LIVE":
@@ -101,10 +102,11 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning(
             "AUTO_SCHEDULER_STARTUP_SKIPPED | %s", type(_exc).__name__)
-    # LIVE-13 — runtime order-status poller. Self-gating: a no-op unless EFFECTIVE
-    # execution mode is LIVE. Read-only against the broker (order history + tradebook
-    # GETs); advances ACK→FILLED and drives the fill→trade→P&L bridge during a live
-    # session. Never places/cancels/modifies an order.
+    # LIVE-13 — runtime order-status poller. Self-gating: a no-op unless SELECTED
+    # execution mode is LIVE (see live_order_poller.py — gates on get_selected_mode()).
+    # Read-only against the broker (order history + tradebook GETs); advances
+    # ACK→FILLED and drives the fill→trade→P&L bridge during a live session.
+    # Never places/cancels/modifies an order.
     try:
         from app.services.live_order_poller import start_poller
         start_poller()

@@ -504,10 +504,27 @@ const StartupOrchestrator = ({
                     </ul>
                   )}
                 </div>
-                <div className="text-[10px] text-gray-500">
-                  Routing: <span className="font-bold text-gray-300">{execMode.selectedMode}</span>
-                  <span className="text-gray-600"> · execution follows Selected Mode</span>
-                </div>
+                {execMode.status === 'LIVE_ACTIVE' ? (
+                  <div className="flex gap-5 text-[10px]">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="uppercase tracking-widest text-gray-600">Execution Status</span>
+                      <span className="font-bold text-green-300">LIVE READY</span>
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="uppercase tracking-widest text-gray-600">Waiting For</span>
+                      <span className="font-bold text-blue-300">Strategy Signal</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-gray-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span>Routing Authority: <span className={`font-bold ${execMode.selectedMode === 'LIVE' ? 'text-green-300' : 'text-amber-300'}`}>{execMode.selectedMode}</span></span>
+                    <span className="text-gray-700">·</span>
+                    <span>Ready to Execute: <span className="font-bold text-amber-300">NO</span></span>
+                    {execMode.selectedMode === 'LIVE' && execMode.status && (
+                      <span className="text-gray-600">— {execMode.status.replace(/_/g, ' ')}</span>
+                    )}
+                  </div>
+                )}
               </>
             );
           })()}
