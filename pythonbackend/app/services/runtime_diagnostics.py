@@ -57,7 +57,7 @@ def capture_startup_snapshot() -> dict[str, Any]:
     try:
         from app.services.broker_registry import get_strategy_execution_zerodha_account
         acct = get_strategy_execution_zerodha_account()
-        broker_account = acct.get("account_id") if acct else "NOT_CONFIGURED"
+        broker_account = (acct.get("clientId") or acct.get("id") or acct.get("account_id")) if acct else "NOT_CONFIGURED"
     except Exception:
         broker_account = "UNKNOWN"
 

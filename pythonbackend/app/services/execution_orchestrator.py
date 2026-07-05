@@ -15,11 +15,12 @@ Two distinct concepts:
                     execution is technically ready right now", else ``PAPER``). It is
                     ``LIVE`` only when SELECTED is LIVE *and* every prerequisite is
                     healthy *and* the market / day-open / first-tick gates are
-                    satisfied. It is surfaced for status/observability (and gates the
-                    read-only order poller) — it is NOT an execution routing input.
-                    ``ExecutionService`` routes on SELECTED mode and lets the readiness
-                    gate REJECT (never re-route) a not-ready LIVE order. NEVER
-                    persisted, NEVER trusted from disk — recomputed each tick.
+                    satisfied. It is surfaced for status/observability only (the
+                    read-only order poller gates on SELECTED mode, not this) — it is
+                    NOT an execution routing input. ``ExecutionService`` routes on
+                    SELECTED mode and lets the readiness gate REJECT (never re-route)
+                    a not-ready LIVE order. NEVER persisted, NEVER trusted from disk —
+                    recomputed each tick.
 
 The orchestrator is the only caller of the retained enforcement services
 (``live_capability``, ``live_execution_arm``, ``live_kill_switch``): when LIVE is
@@ -150,8 +151,10 @@ def get_selected_mode() -> str:
 
 
 def get_effective_mode() -> str:
-    """Runtime routing decision: 'PAPER' | 'LIVE'. Every routing/behavior site reads
-    THIS. Defaults to PAPER until the first successful LIVE evaluation."""
+    """READINESS STATUS signal — NOT a routing input. Returns 'LIVE' when all
+    prerequisites are met and market gates are satisfied, else 'PAPER'.
+    ``get_selected_mode()`` is the sole routing authority (see ExecutionService._mode).
+    Retained for status/observability and UI compatibility only."""
     with _lock:
         return _rt.effective_mode
 
