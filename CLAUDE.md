@@ -4,7 +4,7 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-05-28 (Session 19 content; structure-optimized pass)
+> Last updated: 2026-07-06 (LIVE-21: context-aware execution readiness for forced entries)
 
 ---
 
@@ -255,6 +255,30 @@ Broker-specific logic lives in broker adapters. The strategy runner must NOT cal
 
 ---
 
+## 13.5 LIVE Execution Readiness Rule (LIVE-21 — DO NOT REVERT)
+
+Two entry paths exist. Readiness requirements differ by path. Never unify them.
+
+**Normal signal entry** (candle loop, `sell_cond=True` from `proc_signal`):
+- Requires full candle/indicator pipeline: `day_open_confirmed=True`, `market_data_fresh`, static IP, broker session, kill switch, reconciliation, capability, risk limits.
+- `day_open_ok` gate enforced — ensures the 09:18 candle confirmed the open before a signal-triggered LIVE order is sent.
+
+**Forced/timed entry** (`ignore_logic=True`, tick loop, exact-time path at `config.short.start_time ± 7s`):
+- Does NOT require `day_open_confirmed`. The forced entry legitimately fires at 09:15:30, three minutes before the 09:18 candle can confirm `day_open`. Requiring `day_open_ok` here means a feature designed for market-open entries can never work in LIVE mode — a direct contradiction.
+- DOES require: `market_data_fresh`, static IP, broker session, kill switch, reconciliation, capability, risk limits, execution arm, operator authorization.
+- DOES require (at tick-loop level, before ExecutionService): `ce_session_tick_valid AND pe_session_tick_valid` (both legs have a real today-session tick, not yesterday's WS snapshot), tick freshness gate (CE/PE not older than 60s).
+- Entry price: `ce_first_session_ltp + pe_first_session_ltp` (first valid session tick per leg) — never candle data.
+
+**Implementation** (`execution_service.py`): `is_forced_entry` flag threaded through `execute_entry → _live_entry → _live_two_leg → _readiness_ok`. Inside `_readiness_ok`: `day_open_ok_for_gate = True if is_forced_entry else facts["day_open_ok"]`. All other facts unchanged. EXIT path unchanged. PAPER path unchanged.
+
+**Immutability invariant**: `day_open_confirmed` becoming True at 09:18 MUST NOT mutate any field of a trade that was already opened at 09:15. The day-open confirmation path writes only `day_open*` metadata and OHLC fields — never `strike.ep`, `strike.ll`, `trade.entry_price`, `trade.trigger`, SL, target, or `current_trade_id`. Verified: `_update_strike_data` and the anchor acquirers (`_acquire_candle_0915_open`, `_acquire_broker_option_open`, Tier1, Tier2 reconciliation) have no active-trade write paths.
+
+**Forced entry is one-shot per strike per session**: `strike.forced_entry_used=True` is set immediately when the window fires (or expires). After that, `can_enter_short/long` falls through to the normal `sell_cond` check — the checkbox does NOT block subsequent normal signal entries. A 2nd or 3rd trade on the same strike after the forced entry exits works on normal signal logic regardless of `ignore_logic` checkbox state.
+
+**Tests**: `pythonbackend/tests/test_live_forced_entry_readiness.py` — 7 tests. Do not delete or skip.
+
+---
+
 ## 14. Token Discipline
 
 Do not re-audit already-proven areas. For every audit/task: reuse known proven facts, state what is already proven, investigate only the unresolved ownership layer, do not expand scope, do not recommend unrelated improvements. Use narrow owner-focused searches first; broaden only if the owner is unknown. Keep narrow output for narrow targets.
@@ -360,6 +384,7 @@ cd pythonbackend && python scratch/monitor_pnl.py        # tails trades every 30
 4. **No undocumented fallback logic.** No silent retries, no stale cache replay, no mock defaults. Existing documented fallback exceptions must not be expanded without approval. (The one documented, intentional exception — the unreachable `tick_high or tick_price` type-guard — is noted in Constants & Candle Facts.)
 5. **Engine must be deterministic.** Replay-safe, restart-safe, order-consistent.
 6. **ATM is always S3.** `is_atm = (label.value == "S3")` — never infer ATM from spot price rounding.
+7. **Execution readiness is context-aware for forced entries.** Normal signal entries require the candle/indicator pipeline to be ready (`day_open_confirmed`). Forced/timed entries (`ignore_logic=True`, exact-time path) require fresh session ticks and all LIVE broker safety gates, but do NOT require `day_open_confirmed` — they legitimately fire before the 09:18 candle. Do not add `day_open_confirmed` as a prerequisite for forced entries. Do not remove the `day_open_ok` gate for normal entries. Implemented: `execution_service._readiness_ok(is_forced_entry=True)` overrides only `day_open_ok=True`; every other gate applies to both paths. Broker safety gates (kill switch, reconciliation, capability, risk, static IP, broker session, market-data freshness) always apply. See §13.5 for the complete rule.
 
 ---
 
@@ -554,6 +579,7 @@ tradingUi-main 2/
 - **Manual Closed Trades scope mismatch** (Session 19, known/audited): `GET /api/v1/manual-trades` returns ALL historical closed trades (no date filter in SQL). Frontend "Closed Trades (Session)" sums all of them. MTM `manual.realized` (`_get_manual_pnl`) filters by `entry_time[:10] == today`. Discrepancy = prior-day realized P&L included in frontend sum but excluded from MTM. Not a bug in MTM — the frontend "Session P&L" label is misleading (it shows all-time). Fix: filter `closedTrades` by today's `entry_time` in `OngoingTradesTable.tsx` before summing, or add `?date=today` to the API.
 - **BOOK button in AccountSummary P&L table** (Session 19): `AccountSummary.tsx` P&L table now has a BOOK column (last column). Handler: `POST /api/v1/strategy/trades/${tradeId}/book` with `{ index }` prop. Button shows for rows where `trade.isActive && trade.tradeId` (active strategy trades only); closed rows show `—`. `fetchLiveTrades` in `AccountSummary.tsx` is still hardcoded to `index=NIFTY` in both API calls (lines ~337, ~372) — `index` prop is not yet wired to the fetch; this is a known limitation, do NOT silently fix it without user instruction.
 - **TIMED_ENTRY_WINDOW_SECONDS = 7** (Session 19): Forced-entry ignore_logic bypass is gated to a 7-second window around `config.short.start_time`. `_is_within_timed_entry_window(now, start_time_str, window_seconds)` helper in `strategy_runner.py`. Prevents late-session phantom forced entries that would have fired throughout the session under the old 360s window.
+- **`forced_entry_used` is a one-shot session flag — does NOT block subsequent normal signal entries** (LIVE-21 proof): `entry_engine.can_enter_short/long` (frozen) evaluates `ignore_logic and not forced_entry_used` FIRST. Once `forced_entry_used=True` (set immediately when the tick-loop window fires or expires), that branch is permanently dead for the strike. Subsequent calls from the candle loop with `sell_cond=True` fall through to `return True, "short_entry_allowed"` — normal behavior. `ignore_logic=True` in config does not prevent 2nd, 3rd, or later signal-driven entries. The checkbox only controls whether the FIRST entry requires a signal; after `forced_entry_used=True`, all entries require a real signal regardless of the checkbox state. Do NOT interpret `ignore_logic=True` as "always bypass signals" — it is "bypass the signal for the FIRST entry only, within the 7-second start-time window."
 - **09:15 provisional day_open anchor** (Session 19): If both CE and PE first-session ticks arrive within 5s of 09:15:00 IST, `strike.day_open` is seeded provisionally (`day_open_source="LIVE_TICK_0915_PROVISIONAL"`, `day_open_confirmed=False`). REST candle at 09:18 confirms or corrects it. `open` and `change` in `table-snapshot` are `None` (shown as `—` in UI) when `open_reliable=False`; `openReliable`, `dayOpenSource`, `dayOpenTimestamp`, `dayOpenConfirmed`, `dayOpenMismatch` are now fields in the snapshot response.
 
 ---
