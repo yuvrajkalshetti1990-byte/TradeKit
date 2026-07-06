@@ -98,7 +98,14 @@ class ExecutionService:
         reason when a prerequisite is unmet — it NEVER silently downgrades to PAPER.
 
         Emergency Stop freezes new LIVE entries (exits stay allowed): a LIVE entry under
-        E-Stop is rejected with an explicit EMERGENCY_STOP reason, not paper-faked."""
+        E-Stop is rejected with an explicit EMERGENCY_STOP reason, not paper-faked.
+
+        LIVE-21 — ``is_forced_entry`` (default False) is popped here and threaded to the
+        readiness gate. It relaxes ONLY the ``day_open_ok`` entry-readiness fact for a
+        forced 09:15 timed entry (which fires before the 09:18 candle confirms day_open);
+        EVERY other gate — market-data freshness, static IP, kill switch, arm, capability,
+        session, risk — is enforced unchanged. It is NOT forwarded to the PAPER adapter."""
+        is_forced_entry = bool(kwargs.pop("is_forced_entry", False))
         if not self._is_live():
             return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
         if self._emergency_stopped():
@@ -108,7 +115,7 @@ class ExecutionService:
                 "LIVE entry rejected: Emergency Stop engaged. Clear Emergency Stop to "
                 "resume LIVE entries.",
                 {"blockers": ["EMERGENCY_STOP"]})
-        return await self._live_entry(**kwargs)
+        return await self._live_entry(is_forced_entry=is_forced_entry, **kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────
     async def execute_exit(self, **kwargs: Any) -> Any:
@@ -123,7 +130,7 @@ class ExecutionService:
         return await self._live_exit(**kwargs)
 
     # ── LIVE (dormant / fail-closed) ─────────────────────────────────────────
-    async def _readiness_ok(self) -> tuple[bool, list[str]]:
+    async def _readiness_ok(self, is_forced_entry: bool = False) -> tuple[bool, list[str]]:
         """ENTRY readiness — the full entry-grade gate (live_readiness), evaluated
         with the SAME runtime facts the UI/orchestrator readiness uses.
 
@@ -133,7 +140,18 @@ class ExecutionService:
         the UNKNOWN_* blockers that previously rejected every LIVE entry even when the
         UI showed READY. Fail-closed: any fact genuinely unavailable stays a blocker.
         Returns explicit operator reasons (never a bare UNKNOWN_* when the value is
-        actually available)."""
+        actually available).
+
+        LIVE-21 — ``is_forced_entry=True`` overrides ONLY the ``day_open_ok`` fact to
+        True for the readiness verdict. Rationale: a forced 09:15 timed entry (ignore-
+        logic exact-time path) legitimately fires BEFORE the ~09:18 candle confirms
+        day_open, and the normal candle-signal entry path does NOT require day_open to
+        be *confirmed* (it gates on day_open being present via ``signal_ready``, not on
+        ``day_open_confirmed``). day_open_ok in the readiness gate is a proxy for
+        "indicators warmed"; a forced timed entry is intentionally pre-warmup, so this
+        single fact is relaxed. Every OTHER fact (market_data_fresh, static_ipv4_ok) is
+        passed through UNCHANGED from the collector, and every internal gate (kill
+        switch, arm, capability, session, risk, DB-clean) is enforced unchanged."""
         from app.services.live_readiness import (
             evaluate_live_readiness, collect_runtime_readiness_facts,
         )
@@ -141,9 +159,11 @@ class ExecutionService:
         # NO ensure_fresh() here (that refreshes over the network); freshness is owned by
         # the readiness route + orchestrator. Deterministic submit latency, fail-closed.
         facts = collect_runtime_readiness_facts(runner=self._runner)
+        # LIVE-21 — forced entry relaxes ONLY day_open_ok. All other facts unchanged.
+        day_open_ok_for_gate = True if is_forced_entry else facts["day_open_ok"]
         verdict = await evaluate_live_readiness(
             market_data_fresh=facts["market_data_fresh"],
-            day_open_ok=facts["day_open_ok"],
+            day_open_ok=day_open_ok_for_gate,
             static_ipv4_ok=facts["static_ipv4_ok"],
         )
         allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
@@ -151,10 +171,12 @@ class ExecutionService:
         reasons = _map_block_reasons(raw_blockers)
         if not allowed:
             logger.warning(
-                "LIVE entry blocked | reasons=%s | runtimeFacts: marketDataFresh=%s "
-                "dayOpenOk=%s staticIpv4Ok=%s | rawBlockers=%s | factEvidence=%s",
-                reasons, facts["market_data_fresh"], facts["day_open_ok"],
-                facts["static_ipv4_ok"], raw_blockers, facts.get("evidence"),
+                "LIVE entry blocked | reasons=%s | forced=%s | runtimeFacts: "
+                "marketDataFresh=%s dayOpenOk=%s(gate=%s) staticIpv4Ok=%s | "
+                "rawBlockers=%s | factEvidence=%s",
+                reasons, is_forced_entry, facts["market_data_fresh"],
+                facts["day_open_ok"], day_open_ok_for_gate, facts["static_ipv4_ok"],
+                raw_blockers, facts.get("evidence"),
             )
         return allowed, reasons
 
@@ -301,16 +323,23 @@ class ExecutionService:
                              "succeededLeg": succeeded.get("leg"), "failedLeg": failed.get("leg"),
                              "cancel": cancel_res, "blockFurtherSubmits": True})
 
-    async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any) -> Any:
+    async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any,
+                            is_forced_entry: bool = False) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
         partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
 
         ENTRY uses the full entry-grade readiness gate; EXIT uses the minimal
         transmit-only readiness (LIVE-13 P0) so an open position is never trapped by
-        entry-grade conditions (stale market data, day-open, risk, in-flight, ...)."""
+        entry-grade conditions (stale market data, day-open, risk, in-flight, ...).
+
+        LIVE-21 — ``is_forced_entry`` is forwarded to the ENTRY readiness gate only
+        (EXIT path unaffected). It relaxes solely the day_open_ok fact (see
+        ``_readiness_ok``)."""
         if str(intent).upper() == "EXIT":
             ok, blockers = await self._exit_readiness_ok()
+        elif is_forced_entry:
+            ok, blockers = await self._readiness_ok(is_forced_entry=True)
         else:
             ok, blockers = await self._readiness_ok()
         if not ok:
@@ -411,11 +440,17 @@ class ExecutionService:
         trade row via the SAME persistence the PAPER path uses (execution-agnostic
         position tracking — identical trades-row shape), (3) join both live_orders to
         the trade so fills reconcile. The entry price is provisional (combined LTP)
-        until the poller confirms fills and locks it to the broker average."""
+        until the poller confirms fills and locks it to the broker average.
+
+        LIVE-21 — ``is_forced_entry`` (popped in ``execute_entry``) is forwarded to the
+        two-leg readiness gate only; it is NOT passed to the PAPER trade-row creation
+        (paper_execution_adapter.open_strategy_trade) below, whose kwargs are unchanged."""
+        is_forced_entry = bool(kwargs.pop("is_forced_entry", False))
         label = kwargs.get("label")
         is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
         leg_result = await self._live_two_leg(
-            label=label, is_long=is_long, intent="ENTRY", time_tag=kwargs.get("current_time"))
+            label=label, is_long=is_long, intent="ENTRY", time_tag=kwargs.get("current_time"),
+            is_forced_entry=is_forced_entry)
         if not getattr(leg_result, "accepted", False):
             return leg_result
         trade_result = await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
