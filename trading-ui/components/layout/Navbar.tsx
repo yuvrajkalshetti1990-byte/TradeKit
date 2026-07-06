@@ -82,11 +82,19 @@ const Navbar: React.FC<NavbarProps> = ({
           setNiftyChange(null);
         }
 
-        // Load trading mode from localStorage (synced with modal)
-        const savedSettings = localStorage.getItem('tradingSettings');
-        if (savedSettings) {
-          const settings = JSON.parse(savedSettings);
-          setTradingMode(settings.tradingMode || 'paper');
+        // Execution mode — authoritative from this environment's backend only.
+        // Each deployment (local: 127.0.0.1:8000, production: 72.60.202.180:8000)
+        // has its own persisted selectedMode. Never read from localStorage — that
+        // would let one environment's UI preference bleed into the other.
+        try {
+          const modeRes = await fetch('/api/v1/live/execution-mode');
+          if (modeRes.ok) {
+            const modeJson = await modeRes.json();
+            const selected = modeJson?.data?.selectedMode;
+            setTradingMode(selected === 'LIVE' ? 'live' : 'paper');
+          }
+        } catch {
+          // non-fatal — keep showing last known state
         }
       } catch (error) {
         console.error('Error fetching nav data:', error);
