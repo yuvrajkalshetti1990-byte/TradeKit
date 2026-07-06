@@ -2636,7 +2636,7 @@ class StrategyRunner:
                             f"latest_cache_entry_price={tick_price:.2f} | "
                             f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
                         )
-                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price, is_forced_entry=True)
                         continue
 
                 # Long forced entry: reuses frozen can_enter_long()
@@ -2707,7 +2707,7 @@ class StrategyRunner:
                             f"latest_cache_entry_price={tick_price:.2f} | "
                             f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
                         )
-                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price)
+                        await self._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price, is_forced_entry=True)
 
         # Persist tick-updated floating P&L for all active trades to DB
         date_str = now.strftime("%Y-%m-%d")
@@ -3821,8 +3821,15 @@ class StrategyRunner:
         current_time: datetime,
         bar: BarData,
         override_entry_price: float | None = None,
+        is_forced_entry: bool = False,
     ) -> None:
-        """Canonical entry execution logic."""
+        """Canonical entry execution logic.
+
+        LIVE-21 — ``is_forced_entry`` (default False) is passed through to
+        ExecutionService.execute_entry so the LIVE readiness gate can relax ONLY the
+        day_open_ok fact for a forced 09:15 timed entry. Signal/backfill callers omit
+        it → default False → behavior byte-identical. It does not alter any strike-state
+        mutation, entry price, or trade metadata below."""
         # --- Hard Execution Guard ---
         # Runtime config scope sync guard (fail closed). One cached-boolean read —
         # validated only at start / hot reload, never recomputed here. Blocks ALL
@@ -3908,6 +3915,7 @@ class StrategyRunner:
             regime_str=regime_str,
             mode_str=mode_str,
             t_type=t_type,
+            is_forced_entry=is_forced_entry,
         )
         if not adapter_result.accepted:
             # Same Guard-B rollback semantics as before. Reset strike state to allow
