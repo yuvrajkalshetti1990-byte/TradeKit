@@ -237,6 +237,7 @@ def test_no_prep_warning_before_market_open(monkeypatch):
     rep = _report(market_open=False, day_open_ok=False, first_tick_ok=False,
                   now_min_ist=556)
     monkeypatch.setattr(prep, "assess", _make_async(rep))
+    monkeypatch.setattr(prep, "warmup_warning", lambda idx: None)
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
