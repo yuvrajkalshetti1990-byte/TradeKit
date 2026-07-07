@@ -75,10 +75,19 @@ async def unresolved_live_exposure(index: str) -> dict[str, Any]:
     Checks three independent signals (fail-CLOSED — an unknown/unreadable signal counts
     as blocking, never as "flat"):
       1. OPEN_LIVE_POSITIONS      — runtime active trades (real open broker positions).
-      2. PENDING_LIVE_ORDERS      — non-terminal ``live_orders`` (in-flight / pending).
-      3. RECONCILIATION_REQUIRED  — any ``live_orders`` row escalated to
+      2. PENDING_LIVE_ORDERS      — non-terminal ``live_orders`` in the CURRENT IST session.
+      3. RECONCILIATION_REQUIRED  — any current-session ``live_orders`` row escalated to
                                     RECONCILIATION_REQUIRED (it is an OPEN state, so it
                                     is surfaced here and reported distinctly).
+
+    LIVE-20 SESSION SCOPE: only orders created in the current IST trading session are
+    live exposure. Prior-session rows are history — they are archived to
+    reconciliation_status='ARCHIVED_PRIOR_DAY' by startup and must not trigger the
+    PAPER→LIVE auto-heal.  Using the all-time get_open_live_orders() previously caused
+    stale rows from prior dev/test sessions to force selectedMode=LIVE on every
+    orchestrator tick, overriding an explicit PAPER selection. The session-scoped query
+    uses the same LIVE-20 infrastructure as reconcile_live_state() so there is a single
+    source of session truth — this class of drift cannot reappear.
 
     Returns ``{"blocked": bool, "reasons": [...], "evidence": {...}}``. ``reasons`` are
     stable codes; the caller maps them to an operator-facing message. This is the ONLY
@@ -95,11 +104,26 @@ async def unresolved_live_exposure(index: str) -> dict[str, Any]:
     if pos:
         reasons.append("OPEN_LIVE_POSITIONS")
 
-    # 2 + 3. Non-terminal live_orders (get_open_live_orders includes
-    #        RECONCILIATION_REQUIRED — an OPEN state). Unknown → fail-closed.
+    # 2 + 3. Non-terminal live_orders — CURRENT SESSION ONLY (LIVE-20).
+    #
+    #  Before (bug): get_open_live_orders() — ALL-TIME non-terminal rows. Prior-session
+    #    rows from dev/test runs triggered EXEC_MODE_INVARIANT_HEAL every 20 s, forcing
+    #    selectedMode PAPER → LIVE even when operator explicitly selected PAPER.
+    #
+    #  After (fix): get_current_session_live_orders() → filter non-terminal. Reuses the
+    #    LIVE-20 session-scoped helper also used by reconcile_live_state(), giving a
+    #    SINGLE session-truth source. Prior-day rows are already archived on startup by
+    #    archive_prior_day_open_orders() (main.py lifespan) but even if that step is
+    #    skipped, the date filter here prevents them from blocking the invariant.
+    #
+    # Unknown / unreadable → fail-closed (block, never assume flat).
     try:
-        from db.live_models import get_open_live_orders
-        open_orders = await get_open_live_orders()
+        from db.live_models import (
+            get_current_session_live_orders,
+            _OPEN_LIVE_ORDER_STATES,
+        )
+        all_today = await get_current_session_live_orders()
+        open_orders = [o for o in all_today if o.get("status") in _OPEN_LIVE_ORDER_STATES]
     except Exception:
         evidence["openOrders"] = None
         reasons.append("LIVE_ORDER_STATE_UNKNOWN")
