@@ -2,6 +2,8 @@
 
 > **Purpose.** Single, persistent navigation map for this repo. Future sessions read this **first** before re-scanning the tree. Update this file when folders move, not on every code change.
 >
+> **Part I (§1–§9)** is the navigation map. **Part II (§10–§17, added 2026-07-07, Phase 0)** is the **architectural contract** — ownership map, invariants, dependency rules, and the baseline audit that all modernization phases are measured against. Part II is binding; Part I is descriptive.
+>
 > **Authoritative sources:** `pythonbackend/docs/pinescript_row.pine` (Pine baseline) and `pythonbackend/parity/reference_pine.py` (Pine-parity ground truth in Python). If Python diverges, Python changes.
 >
 > **Snapshot contract:** Frontend consumes one engine snapshot endpoint — `GET /api/v1/strategy/table-snapshot`. No fallback, no frontend derivation. Deprecated market strike routes must hard-fail instead of serving alternate data paths.
@@ -349,4 +351,315 @@ Every step above ships independently. None of them touch Pine logic.
 - **When you change Pine-touching code:** update §6 (parity risk register) and re-run `pythonbackend/parity/test_restart_parity.py`.
 - **When you discover a new risk:** add it to §5 with severity (CRITICAL / HIGH / MED) and a fix owner.
 
-Last verified against repo state: 2026-06-16 (R9 added from graphify trace at commit c0a67cc).
+Part I last verified against repo state: 2026-06-16 (R9 added from graphify trace at commit c0a67cc). Known-stale Part I entries are listed in §15.6 and will be reconciled in Phase 11.
+
+---
+---
+
+# PART II — ARCHITECTURAL CONTRACT (Phase 0 baseline, 2026-07-07)
+
+> Scope: the approved architecture-modernization program (Phases 0, 1, 2, 3, 11).
+> Runtime behavior is FROZEN for the duration of the program: no change to strategy
+> behavior, signal timing, indicator outputs, Pine parity, replay outputs, DB schema,
+> broker behavior, or API contracts. Every phase ships as one PR and must pass the
+> verification harness in §17.3 before the next phase starts.
+
+---
+
+## 10. System Overview & Runtime Flow
+
+### 10.1 Process model
+
+One FastAPI process (`pythonbackend/main.py`, port 8000). Engines are in-process:
+one `StrategyRunner` per index, held in a module-level registry
+(`strategy_runner.py` bottom — moves to `app/runtime/` in Phase 3). SQLite (WAL) at
+repo root is the single persistent store. The Next.js frontend (port 3000) is a
+view-only renderer.
+
+### 10.2 Startup sequence (verified against `main.py` lifespan, 2026-07-07)
+
+1. `fyers_model.load_token()` (module import time)
+2. `init_db()` — create tables, `PRAGMA journal_mode=WAL`
+3. `ensure_manual_trades_table()`
+4. LIVE-20 daily reset — `archive_prior_day_open_orders()` (DB-only)
+5. `startup_recovery_scan()` — live-lifecycle in-flight order scan (fail-closed)
+6. If selected mode is LIVE: `run_position_reconciliation()` (read-only)
+7. `start_scheduler()` — auto start/strike scheduler (PAPER-only)
+8. `start_poller()` — live order-status poller (self-gating on LIVE mode)
+9. `log_startup_diagnostics()` — config/git/runtime parity snapshot
+10. Routers mounted; `ApiAuthMiddleware` inside `CORSMiddleware` (order is load-bearing)
+
+Every lifespan step is individually fail-open for app startup (never blocks boot)
+and fail-closed for trading (a failed step leaves its gate blocking).
+
+### 10.3 Engine lifecycle (per index)
+
+`POST /strategy/start` → `start_runner(config)` → warmup/backfill
+(`_backfill_strikes` → `bootstrap_from_series`) → `is_ready_for_market=True` →
+two concurrent loops:
+
+- **Candle loop** (`_run_loop`, 3-min grid) — sole authority for indicators,
+  regime, signal generation. Fyers history REST, serialized by `_history_semaphore(1)`.
+- **Tick loop** (`_tick_loop` → `_tick_update`, 1 Hz) — sole authority for
+  execution controls: fixed SL/TGT, trailing, time exit, forced entry window.
+
+`POST /strategy/stop` → cancel tick task → cancel main task → optional square-off →
+runner removed from registry. Restart rehydrates P&L and (on crash) positions from
+DB (`_sync_strike_state_from_db`).
+
+### 10.4 Execution lifecycle
+
+```
+entry/exit decision (runner)
+  → ExecutionService.execute_entry/execute_exit        [single dispatch point]
+      → PAPER: PaperExecutionAdapter                    [no broker I/O]
+      → LIVE:  _readiness_ok (live_readiness facts)     [fail-closed gates]
+               → live_execution_service.submit           [order build + guards]
+                   → adapter.place_order                 [ONLY call site: live_execution_service.py]
+  → live_order_poller (LIVE, read-only)                 [ACK→FILLED, fill→trade→P&L bridge]
+  → trade_state / db.models persistence
+```
+
+---
+
+## 11. Ownership Map
+
+Single owner per subsystem. Anything not listed here is owned by the module that
+defines it; overlapping ownership is a contract violation.
+
+| Subsystem | Owner (sole authority) | Consumers (read-only) |
+|---|---|---|
+| Broker order submission | `services/live_execution_service.py` (only `place_order` call site), dispatched exclusively via `services/execution_service.py` | — |
+| Execution-mode routing (`selectedMode`) | `services/execution_orchestrator.py` | routes, runner, poller |
+| LIVE entry/exit readiness | `services/live_readiness.py` (facts: `collect_runtime_readiness_facts`; verdict: `evaluate_live_readiness` / `evaluate_exit_readiness`) | `execution_service._readiness_ok` (consumes, never re-implements) |
+| Broker capability | `services/broker_capability_authority.py` | `live_capability` routes |
+| Broker account registry / roles | `services/broker_registry.py` | routes, adapters |
+| Kill switch | `adapters/live_kill_switch.py` | orchestrator, execution services |
+| Regime / T.MODE / T.TYPE | `strategy/regime_engine.py` — **currently violated by duplicate `_calc_*` copies in `strategy_runner.py`; consolidated in Phase 2** | runner, `strategy_routes` snapshot |
+| Signal generation | `strategy/signal_engine.py` (`proc_signal`) | runner candle loop |
+| Entry/exit conditions | `strategy/entry_engine.py` / `strategy/exit_engine.py` (FROZEN) | runner |
+| Indicators (values) | `strategy/incremental_engine.py` + `strategy/indicators.py` | runner; UI displays only |
+| Candle construction / straddle | `strategy/data_engine.py` | runner, replay |
+| Fyers symbols | `data_engine.build_fyers_symbol()` | 42 call sites (R9) |
+| Zerodha instrument resolution | `adapters/zerodha_resolver.py` | LTP, readiness, order build |
+| Per-strike runtime state | `strategy/strike_state.py` | snapshot route |
+| Trade lifecycle + persistence | `strategy/trade_state.py` + `db/models.py` (FROZEN) | routes |
+| Manual/QTP trades | `routes/manual_trade_routes.py` + `db/manual_models.py` (PAPER-only, isolated from auto strategy state) | `OngoingTradesTable` |
+| MTM evaluation + scope state | `StrategyRunner` (`_evaluate_mtm`, `_mtm_*`) — extraction to `MtmSupervisor` deferred (Phase 4, not yet approved) | `routes/mtm_routes.py` reads |
+| Day-open acquisition | `StrategyRunner` anchor methods — extraction to `DayOpenService` deferred (Phase 5, not yet approved) | snapshot fields `dayOpen*` |
+| Runner registry | module functions at bottom of `strategy_runner.py` — moves to `app/runtime/registry.py` in Phase 3 | services, routes |
+| Strategy config | `strategy/config.py` (`StrategyConfig.load_from_disk/save_to_disk`) | all |
+| Auth / token state | Fyers: `models/fyers_model.py`; Zerodha: broker registry | `/auth/status` is the sole connection truth for the UI |
+| Frontend strike table data | `GET /api/v1/strategy/table-snapshot` (single-sourced) | `StrikePricesTable.tsx` (pure renderer) |
+
+**Readiness domain disambiguation** (the word "readiness" appears in 7 modules —
+these are *different domains*, not duplicates):
+`live_readiness` = LIVE order gate (authoritative for order submission) ·
+`broker_registry.get_readiness` = account/role wiring status ·
+`broker_capability_authority` = broker API capability probe ·
+`zerodha_resolver.resolver_readiness` = instrument-master file health ·
+`m2_preflight.readiness_report` = static-IP/M2 proof ·
+route-level `*_readiness` endpoints = read-only aggregation for the UI.
+
+---
+
+## 12. Architectural Invariants (binding)
+
+Status is as-verified on 2026-07-07. Phases may only move a ✗ to ✓, never the reverse.
+
+| # | Invariant | Status | Evidence / enforcement |
+|---|---|---|---|
+| I1 | `ExecutionService` is the only broker execution boundary; the only `adapter.place_order()` call site is `live_execution_service.py` | ✓ | grep-proof in §15.4; re-proven every phase |
+| I2 | `selectedMode` (execution_orchestrator) is the routing authority | ✓ | LIVE-16 |
+| I3 | `effectiveMode` is informational only — never used for routing | ✓ | LIVE-16 |
+| I4 | `RegimeEngine` is the only authority for regime/mode/trade-type | ✗ → Phase 2 | duplicate `_calc_*` in runner (§15.2) |
+| I5 | `SignalEngine` is the only signal-generation authority | ✓ | candle loop only |
+| I6 | No duplicated business logic (one rule, one home) | ✗ → Phase 2 | §15.2 register |
+| I7 | `StrategyRunner` orchestrates; business logic lives in engines/services | partial | decomposition = Phases 4–7 (not yet approved) |
+| I8 | Day-open acquisition writes only `day_open*` metadata — never active-trade fields (LIVE-21 immutability) | ✓ | CLAUDE.md §13.5; tests |
+| I9 | One readiness implementation per domain (§11 disambiguation) | ✓ | `_readiness_ok` delegates |
+| I10 | One runtime-state authority per concern; no new module-level mutable singletons | partial | registry move = Phase 3 |
+| I11 | One broker-capability authority | ✓ | `broker_capability_authority.py` |
+| I12 | One persistence owner per entity: trades/state → `db/models.py`, manual → `db/manual_models.py`, live orders → `db/live_models.py` | ✓ | — |
+| I13 | No NEW import cycles and no NEW layering violations | ✓ (ratchet) | `tools/arch_audit.py --check` gate |
+| I14 | Candle/tick authority split (indicators=candle, execution controls=tick) | ✓ | CLAUDE.md Live Data Health |
+| I15 | Frontend computes no strategy state; strike table single-sourced from table-snapshot | ✓ | Architecture Law #1 |
+
+---
+
+## 13. Dependency Rules
+
+### 13.1 Layers
+
+`main` → `routes` → `services` → (`adapters`, `strategy`) → (`models`, `db`, `config`)
+plus side layers: `replay`/`parity` (offline, may read `strategy`), `middleware`,
+`ai_analysis`, and (Phase 3) `runtime` — a leaf layer holding the runner registry.
+
+### 13.2 Target matrix (strict — where we are going)
+
+| From \ may import | routes | services | adapters | strategy | models | db | config | runtime |
+|---|---|---|---|---|---|---|---|---|
+| main | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | ✓ |
+| routes | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| services | ✗ | ✓ | ✓ | ✗* | ✓ | ✓ | ✓ | ✓ |
+| adapters | ✗ | ✗* | ✓ | ✗* | ✓ | ✓ | ✓ | ✓ |
+| strategy | ✗ | ✗* | ✗* | ✓ | ✓ | ✓ | ✓ | ✓ |
+| models | ✗ | ✗* | ✗ | ✗* | ✓ | ✓ | ✓ | — |
+| db | ✗ | ✗* | ✗ | ✗* | ✗ | ✓ | ✓ | — |
+| runtime | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ |
+
+`✗*` = currently violated (grandfathered — see 13.3). `runtime` must stay a leaf:
+if it imports upward the Phase 3 cycle-break is undone.
+
+### 13.3 Grandfathered debt (allowed today, ratcheted down)
+
+The regression gate (`tools/arch_audit.py --check` vs `tools/arch_baseline.json`)
+fails only on NEW cycles/violations, so this debt does not block work but cannot grow:
+
+- 12-module cycle: `strategy_runner ↔ execution_service ↔ execution_orchestrator ↔ live_execution_service ↔ live_readiness ↔ live_preparation ↔ live_risk_enforcement ↔ auto_schedule ↔ zerodha_live_adapter ↔ live_kill_switch ↔ m2_preflight ↔ m2_proof` — all edges deferred imports; back-edges into the runner are `get_runner()` lookups. **Phase 3 target.**
+- 3-module cycle: `models/fyers_model ↔ services/broker_registry ↔ db/models`. **Phase 3 target (same registry extraction).**
+- 2-module cycle: `db/database ↔ db/live_models`. **Phase 3 target.**
+- `db/models`, `db/manual_models` → `app/services` (persistence importing a service). **Phase 3 or later.**
+- `services/strike_selection_master` → `routes/auto_strike_routes` (service importing a route). **Phase 8 (not yet approved).**
+
+### 13.4 Always illegal (no grandfathering)
+
+- Any module importing `main`.
+- `db/*` importing `app/*` beyond the grandfathered two.
+- `strategy_runner` importing the live-lifecycle layer at module top level (structural containment; today's deferred imports are the grandfathered ceiling).
+- Routes importing other routes.
+- Frontend computing indicators/strategy state.
+- Any new `place_order` call site (I1).
+
+### 13.5 Enforcement
+
+`cd pythonbackend && python3 tools/arch_audit.py --check` — run in every phase PR.
+After a phase removes debt: `--write-baseline` in the same PR to ratchet down.
+
+---
+
+## 14. Module Responsibilities (must-never register)
+
+| Module / layer | Purpose | Must NEVER |
+|---|---|---|
+| `routes/*` | HTTP I/O: validate, call services, map DTOs | own business rules; call brokers directly; compute strategy values beyond display assembly (snapshot assembly moves out in Phase 8) |
+| `services/execution_service.py` | Single order dispatch (PAPER/LIVE) | re-implement readiness rules; bypass kill switch/risk gates |
+| `services/live_execution_service.py` | LIVE order build + submit | be called by anything but `ExecutionService` |
+| `services/execution_orchestrator.py` | Mode selection + runtime facts | place orders |
+| `services/live_readiness.py` | Readiness facts + verdicts | submit orders; mutate runner state |
+| `adapters/*` | Broker-specific I/O behind interfaces | import strategy logic; make routing decisions |
+| `strategy/strategy_runner.py` | Orchestrate loops, delegate to engines | grow new business logic (extract instead); import live-lifecycle at top level |
+| `strategy/{entry,exit}_engine.py` | Pine-parity conditions (FROZEN) | be edited without explicit user instruction |
+| `strategy/regime_engine.py` | Sole regime/mode/ttype authority (post-Phase 2) | — |
+| `strategy/data_engine.py` | Candles, straddle build, Fyers symbols | trade decisions |
+| `db/*` | Persistence only | import app services (grandfathered exceptions aside); own business rules |
+| `parity/*`, `replay/*` | Offline ground truth / replay | be imported by runtime request paths |
+| `tools/*` | Dev/audit tooling | be imported by app code |
+| frontend components | Render API responses | compute strategy state; hardcode strikes; substitute wall-clock for data timestamps |
+
+---
+
+## 15. Phase 0 Baseline Audit (2026-07-07)
+
+All numbers from `tools/arch_audit.py` and the baseline test run on branch
+`feature/arch-phase-0-baseline` (parent: `main` @ `9b88c41`).
+
+### 15.1 Graph metrics
+
+- 147 backend modules, 536 import edges.
+- Cycles (incl. deferred edges): 12-module SCC, 3-module SCC, 2-module SCC (§13.3).
+- Layering violations outside the allowed matrix: 5 (§13.3).
+- Top fan-in: `strategy/types` (35), `app.config`, `db.database`, `strategy/constants` (17 each).
+- Top fan-out: `main` (34), `strategy_runner` (28), `strategy_routes` (18).
+- `strategy_runner.py`: 5,820 lines; largest methods `_tick_update` 653, `_backfill_strikes` 462, `_update_strike_data` 454, `_process_bar` 453, `_sync_strike_state_from_db` 290.
+
+### 15.2 Duplicate-business-logic register
+
+| Rule | Copy A (engine path) | Copy B (UI path) | Resolution |
+|---|---|---|---|
+| Pine `calcRegime()` | `strategy_runner._calc_regime_str` (:4408) | `regime_engine.classify_price_regime` | Phase 2: runner consumes regime_engine |
+| Pine `getMode()` | `strategy_runner._calc_mode_str` (:4436) | `regime_engine` (via routes) | Phase 2 |
+| Pine `calcTType()` | `strategy_runner._calc_trade_type` (:4452) | `regime_engine.classify_trade_type` | Phase 2 |
+
+Supporting evidence: `strategy_runner.py:43-44` imports `classify_price_regime`
+and `classify_trade_type` and never uses them (dead imports from an unfinished
+consolidation). Engine call sites: `:908`, `:3093`, `:3897`.
+
+### 15.3 Dead-code register
+
+- `classify_*` dead imports (above) — removed in Phase 2.
+- `fetch_option_ltp_dhan` + dhan/hdfc strings in `services/option_ltp.py` (HDFC removed 2026-06-11) — Phase 9 (not yet approved).
+- 11 loose `audit_*/test_*/verify_*.py` at `pythonbackend/` root — declared non-runtime; relocation deferred (Phase 9).
+
+### 15.4 Execution-authority proof (I1)
+
+`grep -rn "place_order(" app/` → the only invocation is
+`app/services/live_execution_service.py:155` (`await adapter.place_order(order)`).
+All other hits are definitions, docstrings, or the PAPER adapter's guard raise.
+Re-run and restate this proof in every phase's verification report.
+
+### 15.5 Test baseline
+
+- Suite: `python -m pytest tests/` → **1140 passed, 1 failed, 3 subtests passed** (~62s).
+- The single failure is PRE-EXISTING on `main` and data-dependent, not code-dependent:
+  `tests/characterization/test_api_contracts.py::test_api_contract[strategy_status-/api/v1/strategy/status]` —
+  stored snapshot (captured at LIVE-16, `c7180e7`) records `config.strikes[].price`
+  as `int`; the live config file now holds float prices, so the derived shape says
+  `float`. The characterization shape is derived from *values*, so this flips with
+  saved config data. Fix (recapture or normalize price typing) needs its own
+  decision — NOT silently fixed in any modernization phase.
+- Environment note: run on a scratch venv (Python 3.12.1, Intel mac). The committed
+  root `.venv` contains arm64 wheels and cannot run tests on this machine. Broker
+  SDKs (`fyers-apiv3`, `kiteconnect`) pin a source-only `cryptography`; install
+  with `--no-deps` + binary `cryptography` for local test runs.
+- Replay/restart parity: not exercised in Phase 0 (docs-only; no engine files
+  touched — nothing to certify against). Phase 2 must run the full battery.
+
+### 15.6 Part I staleness register (reconcile in Phase 11)
+
+- `app/models/auth_model.py`, `app/models/hdfc_sky_model.py`, `app/strategy/symbol_generator.py` no longer exist (listed in §2).
+- §2 omits post-LIVE-13 additions: `app/services/` (27 modules), `app/replay/`, `db/live_models.py`, `db/manual_models.py`, ~14 new route modules.
+- §4 Mermaid still shows HDFC Sky as a broker.
+- R4 (duplicate `parity_diff.py`) still open: `app/strategy/parity_diff.py` and `parity/parity_diff.py` both exist.
+
+---
+
+## 16. Extension Guide
+
+- **New broker**: implement the adapter interface in `app/adapters/`; register in `broker_registry`; capability via `broker_capability_authority`. Never import the adapter from strategy code; `ExecutionService` reaches it through the LIVE service only.
+- **New index/strategy instance**: `StrategyConfig` + registry `start_runner()`. No new module globals.
+- **New indicator**: `strategy/indicators.py` (+ `incremental_engine` recursive state + `reference_pine.py` ground truth + parity certs). Never in the frontend or routes.
+- **New readiness check**: add a fact to `live_readiness.collect_runtime_readiness_facts` and gate it in `evaluate_live_readiness`. Never add a second gate inside `ExecutionService` or a route.
+- **New route**: new module under `app/routes/`, mounted in `main.py`; thin controller only.
+- **New execution mode**: extend `execution_orchestrator` routing; `ExecutionService` remains the single dispatch point.
+
+## 17. Refactoring Rules & Program Log
+
+### 17.1 Rules for every contributor
+
+1. No duplicate business logic — consult §11 before writing a rule anywhere.
+2. No bypassing ownership — consumers read owners' outputs, never re-derive.
+3. No new hidden globals — new shared state goes to the `runtime` layer (post-Phase 3).
+4. No new import cycles or layering violations — `tools/arch_audit.py --check` must pass.
+5. No direct broker calls outside adapters; no `place_order` outside `live_execution_service`.
+6. Frozen files (CLAUDE.md §16) require explicit user instruction.
+7. Engine-touching changes require replay cert + restart parity + warmup verification.
+
+### 17.2 Approved program
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | This contract + baseline + `tools/arch_audit.py` gate | delivered, pending review |
+| 1 | DB robustness (`busy_timeout`, `synchronous`) + `main.py` startup hygiene | approved, not started |
+| 2 | Regime/mode/ttype single source (runner consumes `regime_engine`) | approved, not started |
+| 3 | `app/runtime/` registry — dissolve the 3 cycles | approved, not started |
+| 11 | Finalize this contract post-refactor; reconcile §15.6 | approved, not started |
+| 4–10 | Runner decomposition, thin routes, dead code, frontend polling | NOT approved — do not start |
+
+### 17.3 Per-phase verification harness
+
+1. `python3 tools/arch_audit.py --check` — no new cycles/violations (I13).
+2. Execution-authority grep proof (I1) restated in the PR.
+3. `pytest tests/` — no regressions vs §15.5 baseline (1140 pass / 1 known pre-existing fail).
+4. Engine-touching phases only: 4 golden-scenario SHA-256 replay cert + `python -m parity.test_restart_parity` + `tv_parity_diff` zero-FAIL where indicators are in blast radius.
+5. PR includes: blast radius, before/after architecture, dependency-graph delta, rollback plan (single-commit revert), and the §12 invariant table with statuses.
