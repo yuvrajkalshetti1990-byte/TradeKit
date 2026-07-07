@@ -1,8 +1,7 @@
 {
   "cycles": [
-    "app.adapters.live_kill_switch|app.adapters.zerodha_live_adapter|app.services.auto_schedule|app.services.execution_orchestrator|app.services.execution_service|app.services.live_execution_service|app.services.live_preparation|app.services.live_readiness|app.services.live_risk_enforcement|app.services.m2_preflight|app.services.m2_proof|app.strategy.strategy_runner",
-    "app.models.fyers_model|app.services.broker_registry|db.models",
-    "db.database|db.live_models"
+    "app.adapters.live_kill_switch|app.adapters.zerodha_live_adapter|app.services.live_execution_service",
+    "app.services.execution_orchestrator|app.services.execution_service|app.services.live_preparation|app.services.live_readiness|app.services.m2_preflight|app.services.m2_proof"
   ],
   "layer_violations": [
     "app.services.strike_selection_master -> app.routes.auto_strike_routes  [services->routes]",

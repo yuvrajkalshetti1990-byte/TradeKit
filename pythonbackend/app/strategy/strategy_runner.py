@@ -43,6 +43,7 @@ from app.strategy.regime_engine import (
     classify_price_regime,
     classify_trade_type,
 )
+from app.runtime import registry as runtime_registry
 from app.strategy.signal_engine import proc_signal, BarData, SignalResult
 from app.strategy.strike_state import StrikeState, PINE_LABEL_MAP
 from app.strategy.manual_price_resolver import resolve_manual_ltp
@@ -5750,10 +5751,13 @@ class StrategyRunner:
             await db.commit()
 
 # ---------------------------------------------------------------------------
-# Module-level singleton for the running engine
+# Runner registry — state moved to app.runtime.registry (Phase 3, invariant
+# I10). The leaf registry is the single runtime-state authority; services
+# import IT, never this module. The names below remain as thin delegates for
+# existing forward importers (routes, scripts, tests). Lifecycle
+# implementations stay here (they construct StrategyRunner) and are injected
+# into the registry at import time (dependency inversion).
 # ---------------------------------------------------------------------------
-
-_active_runners: dict[str, StrategyRunner] = {}
 
 
 def _cleanup_runner_registry(index_key: str, runner: StrategyRunner, reason: str) -> None:
@@ -5765,23 +5769,22 @@ def _cleanup_runner_registry(index_key: str, runner: StrategyRunner, reason: str
     mutate trades, and does NOT call stop_runner() (no recursion / double-pop).
     The public user/API stop path remains stop_runner().
     """
-    if _active_runners.get(index_key) is runner:
-        _active_runners.pop(index_key, None)
+    if runtime_registry.remove_if_current(index_key, runner):
         logger.info("LIFECYCLE_REGISTRY_CLEANUP | index=%s | reason=%s | removed", index_key, reason)
     # else: already removed or replaced by a newer runner — no-op (idempotent).
 
 
 def get_runner(index: IndexType) -> StrategyRunner | None:
-    return _active_runners.get(index.value)
+    return runtime_registry.get_runner(index)
 
 
-async def start_runner(config: StrategyConfig) -> StrategyRunner:
+async def _start_runner_impl(config: StrategyConfig) -> StrategyRunner:
     key = config.index.value
-    existing = _active_runners.get(key)
+    existing = runtime_registry.get_runner(key)
     if existing:
         await existing.stop()
     runner = StrategyRunner(config)
-    _active_runners[key] = runner
+    runtime_registry.register(key, runner)
     try:
         await runner.start()
     except BaseException:
@@ -5806,11 +5809,25 @@ async def start_runner(config: StrategyConfig) -> StrategyRunner:
     return runner
 
 
-async def stop_runner(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
-    runner = _active_runners.pop(index.value, None)
+async def _stop_runner_impl(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
+    runner = runtime_registry.pop(index)
     if runner:
         await runner.stop(square_off=square_off, shutdown_reason=shutdown_reason)
 
 
+async def start_runner(config: StrategyConfig) -> StrategyRunner:
+    return await _start_runner_impl(config)
+
+
+async def stop_runner(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
+    await _stop_runner_impl(index, square_off=square_off, shutdown_reason=shutdown_reason)
+
+
 def get_all_runners() -> dict[str, StrategyRunner]:
-    return dict(_active_runners)
+    return runtime_registry.get_all_runners()
+
+
+# Dependency inversion (Phase 3): inject the lifecycle into the leaf registry
+# at import time. strategy_routes imports this module during app boot, so the
+# lifecycle is always set before any service can call registry.start_runner.
+runtime_registry.set_lifecycle(_start_runner_impl, _stop_runner_impl)

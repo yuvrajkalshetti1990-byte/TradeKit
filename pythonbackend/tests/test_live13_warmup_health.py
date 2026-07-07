@@ -27,32 +27,32 @@ class _Runner:
 
 
 def test_warn_when_engine_not_running_past_deadline(monkeypatch):
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: True)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: True)
     monkeypatch.setattr(lp, "_get_runner", lambda i: None)          # no runner → not running
     w = lp.warmup_warning("NIFTY", now=_dt(9, 13))
     assert w is not None and "Day Open" in w and "IND/T.MODE/T.TYPE" in w
 
 
 def test_no_warn_when_engine_running(monkeypatch):
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: True)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: True)
     monkeypatch.setattr(lp, "_get_runner", lambda i: _Runner(True))
     assert lp.warmup_warning("NIFTY", now=_dt(9, 13)) is None
 
 
 def test_no_warn_before_deadline(monkeypatch):
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: True)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: True)
     monkeypatch.setattr(lp, "_get_runner", lambda i: None)
     assert lp.warmup_warning("NIFTY", now=_dt(9, 5)) is None        # 09:05 < 09:12 deadline
 
 
 def test_no_warn_after_market_close(monkeypatch):
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: True)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: True)
     monkeypatch.setattr(lp, "_get_runner", lambda i: None)
     assert lp.warmup_warning("NIFTY", now=_dt(16, 0)) is None
 
 
 def test_no_warn_on_non_market_day(monkeypatch):
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: False)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: False)
     monkeypatch.setattr(lp, "_get_runner", lambda i: None)
     assert lp.warmup_warning("NIFTY", now=_dt(9, 13)) is None
 
@@ -62,5 +62,5 @@ def test_never_raises_on_error(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("x")
     monkeypatch.setattr(lp, "_get_runner", _boom)
-    monkeypatch.setattr("app.services.auto_schedule._is_market_day", lambda i, n: True)
+    monkeypatch.setattr("app.models.market_session.is_market_day", lambda i, n: True)
     assert lp.warmup_warning("NIFTY", now=_dt(9, 13)) is None

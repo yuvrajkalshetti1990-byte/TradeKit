@@ -70,16 +70,11 @@ def _hhmm_to_min(s: str) -> int:
 
 
 def _is_market_day(index: str, now: datetime) -> bool:
-    """True on non-holiday weekdays. Uses the existing session model (weekend +
-    declared holiday → HOLIDAY). Fail-open to weekday-only if the model errors."""
-    try:
-        from app.models.market_session import compute_session_state
-        state = compute_session_state(index, now).get("state")
-        if state == "HOLIDAY":
-            return False
-        return True
-    except Exception:
-        return now.weekday() < 5  # at minimum, skip weekends
+    """Delegates to app.models.market_session.is_market_day (moved there in
+    Phase 3 — calendar rules belong to the models layer). Kept as an alias so
+    existing callers/tests keep working."""
+    from app.models.market_session import is_market_day
+    return is_market_day(index, now)
 
 
 def _apply_strikes_to_config(config: Any, strikes: list[dict[str, Any]]) -> int:
@@ -150,7 +145,7 @@ async def _apply_and_start(index: str, selection: dict[str, Any], today: str) ->
     engine. Fail-closed if a running engine has an ACTIVE trade."""
     from app.strategy.config import StrategyConfig
     from app.strategy.types import IndexType
-    from app.strategy.strategy_runner import get_runner, start_runner
+    from app.runtime.registry import get_runner, start_runner
 
     idx = IndexType(index)
     runner = get_runner(idx)
@@ -225,7 +220,7 @@ async def _reconstruct_fired(index: str, today: str) -> None:
         ):
             _state.fired.add(f"select:{index}")
         from app.strategy.types import IndexType
-        from app.strategy.strategy_runner import get_runner
+        from app.runtime.registry import get_runner
         runner = get_runner(IndexType(index))
         if runner is not None and getattr(runner.state, "engine_running", False):
             _state.fired.add(f"prepare:{index}")

@@ -43,7 +43,7 @@ def collect_runtime_readiness_facts(
     try:
         _runner = runner
         if _runner is None:
-            from app.strategy.strategy_runner import get_all_runners
+            from app.runtime.registry import get_all_runners
             for _r in get_all_runners().values():
                 if getattr(getattr(_r, "state", None), "engine_running", False):
                     _runner = _r
