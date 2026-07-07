@@ -35,6 +35,8 @@ from db.manual_models import ensure_manual_trades_table
 from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse
 from fastapi import Request
+import inspect
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -42,38 +44,43 @@ fyers_model.load_token()
 # LIVE-13 — Zerodha no longer uses a legacy file token; the Broker Registry is the
 # single source of truth (no zerodha-token.json to load).
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Initialize SQLite database on startup
-    await init_db()
-    await ensure_manual_trades_table()
+
+async def _startup_step(name: str, fn: Callable[[], Any]) -> Any:
+    """Run one lifespan startup step. Never blocks app boot: on failure, logs
+    `{name}_SKIPPED | {ExcType}` (same greppable event names as before) plus the
+    full traceback, and returns None. Each step's own gate stays fail-closed."""
+    try:
+        result = fn()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+    except Exception as exc:
+        logger.warning("%s_SKIPPED | %s", name, type(exc).__name__, exc_info=True)
+        return None
+
+
+async def _daily_reset_step() -> None:
     # LIVE-20 — daily source-of-truth reset. BEFORE any recovery scan or
     # reconciliation, archive prior-IST-session unresolved live_orders so yesterday's
     # runtime can never block today. DB-only write (reconciliation_status →
     # ARCHIVED_PRIOR_DAY); no broker call; never closes a real position (still-open
     # exposure lives in the broker book and is recovered from there). Runs on every
     # startup regardless of mode so the system converges to the broker's truth.
-    try:
-        from db.live_models import archive_prior_day_open_orders
-        _arch = await archive_prior_day_open_orders()
-        import logging
-        logging.getLogger(__name__).warning(
-            "LIVE_DAILY_RESET | archived_prior_day_orders=%s", _arch.get("archived_count"))
-    except Exception as _exc:  # never block app startup on the daily reset
-        import logging
-        logging.getLogger(__name__).warning(
-            "LIVE_DAILY_RESET_SKIPPED | %s", type(_exc).__name__)
+    from db.live_models import archive_prior_day_open_orders
+    arch = await archive_prior_day_open_orders()
+    logger.warning("LIVE_DAILY_RESET | archived_prior_day_orders=%s", arch.get("archived_count"))
+
+
+async def _recovery_scan_step() -> None:
     # LIVE-lifecycle startup recovery scan — DB-READ-ONLY and fail-closed by
     # default (no broker call unless LIVE_LIFECYCLE_RUNTIME_ENABLED=true). Logs
     # clean state or records in-flight live orders so a FUTURE live submit path
     # refuses to send. Never mutates broker; never enables StrategyRunner LIVE.
-    try:
-        from app.services.live_lifecycle_runtime import startup_recovery_scan
-        await startup_recovery_scan()
-    except Exception as _exc:  # never block app startup on the recovery scan
-        import logging
-        logging.getLogger(__name__).warning(
-            "LIVE_RECOVERY_SCAN_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    from app.services.live_lifecycle_runtime import startup_recovery_scan
+    await startup_recovery_scan()
+
+
+async def _live_startup_recon_step() -> None:
     # LIVE-13 (Finding 3) — Zerodha EXECUTION-account position reconciliation at process
     # startup. Relocated OUT of strategy_runner.py (which must not import the
     # live-lifecycle layer — structural-containment invariant) to this app-lifespan hook.
@@ -81,49 +88,54 @@ async def lifespan(app: FastAPI):
     # positions vs DB and persists a verdict; if dirty, the readiness gate
     # (scan_in_flight_live_orders) keeps new LIVE order submissions REJECTED (not
     # re-routed to PAPER — routing remains LIVE per selectedMode) until it clears.
-    try:
-        from app.services.execution_orchestrator import get_selected_mode
-        if get_selected_mode() == "LIVE":
-            from app.services.live_lifecycle_runtime import run_position_reconciliation
-            _recon = await run_position_reconciliation()
-            logging.getLogger(__name__).warning(
-                "LIVE_STARTUP_RECON | ok=%s | blocked=%s | status=%s",
-                _recon.get("ok"), _recon.get("blocked"), _recon.get("overallStatus"))
-    except Exception as _exc:  # never block app startup on reconciliation
-        import logging
-        logging.getLogger(__name__).warning(
-            "LIVE_STARTUP_RECON_SKIPPED | %s", type(_exc).__name__)
+    from app.services.execution_orchestrator import get_selected_mode
+    if get_selected_mode() == "LIVE":
+        from app.services.live_lifecycle_runtime import run_position_reconciliation
+        recon = await run_position_reconciliation()
+        logger.warning(
+            "LIVE_STARTUP_RECON | ok=%s | blocked=%s | status=%s",
+            recon.get("ok"), recon.get("blocked"), recon.get("overallStatus"))
+
+
+def _scheduler_step() -> None:
     # Auto Start + Auto Strike scheduler (PAPER-only, IST-aware, fail-closed).
     # Background asyncio task — never a browser timer. No broker mutation.
-    try:
-        from app.services.auto_schedule import start_scheduler
-        start_scheduler()
-    except Exception as _exc:  # never block app startup on the scheduler
-        import logging
-        logging.getLogger(__name__).warning(
-            "AUTO_SCHEDULER_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    from app.services.auto_schedule import start_scheduler
+    start_scheduler()
+
+
+def _order_poller_step() -> None:
     # LIVE-13 — runtime order-status poller. Self-gating: a no-op unless SELECTED
     # execution mode is LIVE (see live_order_poller.py — gates on get_selected_mode()).
     # Read-only against the broker (order history + tradebook GETs); advances
     # ACK→FILLED and drives the fill→trade→P&L bridge during a live session.
     # Never places/cancels/modifies an order.
-    try:
-        from app.services.live_order_poller import start_poller
-        start_poller()
-    except Exception as _exc:  # never block app startup on the poller
-        import logging
-        logging.getLogger(__name__).warning(
-            "LIVE_ORDER_POLLER_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    from app.services.live_order_poller import start_poller
+    start_poller()
+
+
+def _diagnostics_step() -> None:
     # SCOPE 3 — runtime configuration parity snapshot. Captures git SHA, config hash,
     # strategy hash, broker account, selected mode, and runtime versions at startup.
     # Surfaced at GET /api/v1/live/diagnostics for operator verification before market open.
-    try:
-        from app.services.runtime_diagnostics import log_startup_diagnostics
-        log_startup_diagnostics()
-    except Exception as _exc:
-        import logging
-        logging.getLogger(__name__).warning(
-            "RUNTIME_DIAGNOSTICS_STARTUP_SKIPPED | %s", type(_exc).__name__)
+    from app.services.runtime_diagnostics import log_startup_diagnostics
+    log_startup_diagnostics()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initialize SQLite database on startup (NOT wrapped: a failed DB init must
+    # block boot — unchanged behavior).
+    await init_db()
+    await ensure_manual_trades_table()
+    # Fail-open for boot, fail-closed for trading — order is load-bearing:
+    # daily reset MUST precede the recovery scan and reconciliation.
+    await _startup_step("LIVE_DAILY_RESET", _daily_reset_step)
+    await _startup_step("LIVE_RECOVERY_SCAN_STARTUP", _recovery_scan_step)
+    await _startup_step("LIVE_STARTUP_RECON", _live_startup_recon_step)
+    await _startup_step("AUTO_SCHEDULER_STARTUP", _scheduler_step)
+    await _startup_step("LIVE_ORDER_POLLER_STARTUP", _order_poller_step)
+    await _startup_step("RUNTIME_DIAGNOSTICS_STARTUP", _diagnostics_step)
     yield
     # Shutdown: stop the scheduler + poller cleanly.
     try:
@@ -162,28 +174,34 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(auth_router, prefix="/auth")
-app.include_router(api_router, prefix="/api/v1")
-app.include_router(strategy_router)
-app.include_router(ai_analysis_router, prefix="/api/v1/ai-analysis", tags=["AI Analysis"])
-app.include_router(manual_trade_router)
-app.include_router(mtm_router)
-app.include_router(market_data_health_router)
-app.include_router(broker_readiness_router)
-app.include_router(live_readiness_router)
-app.include_router(live_risk_router)
-app.include_router(live_capability_router)
-app.include_router(system_info_router)
-app.include_router(live_execution_arm_router)
-app.include_router(live_execution_mode_router)
-app.include_router(broker_account_router)
-app.include_router(symbol_validate_router)
-app.include_router(auto_strike_router)
-app.include_router(symbol_master_health_router)
-app.include_router(market_session_router)
-app.include_router(market_quotes_router)
-app.include_router(backtest_router)
-app.include_router(automation_router)
+# Mount order is preserved exactly — route resolution order can matter for
+# overlapping paths. Add new routers at the end unless overlap requires otherwise.
+ROUTERS: list[tuple[Any, dict[str, Any]]] = [
+    (auth_router, {"prefix": "/auth"}),
+    (api_router, {"prefix": "/api/v1"}),
+    (strategy_router, {}),
+    (ai_analysis_router, {"prefix": "/api/v1/ai-analysis", "tags": ["AI Analysis"]}),
+    (manual_trade_router, {}),
+    (mtm_router, {}),
+    (market_data_health_router, {}),
+    (broker_readiness_router, {}),
+    (live_readiness_router, {}),
+    (live_risk_router, {}),
+    (live_capability_router, {}),
+    (system_info_router, {}),
+    (live_execution_arm_router, {}),
+    (live_execution_mode_router, {}),
+    (broker_account_router, {}),
+    (symbol_validate_router, {}),
+    (auto_strike_router, {}),
+    (symbol_master_health_router, {}),
+    (market_session_router, {}),
+    (market_quotes_router, {}),
+    (backtest_router, {}),
+    (automation_router, {}),
+]
+for _router, _kwargs in ROUTERS:
+    app.include_router(_router, **_kwargs)
 
 
 @app.get("/")
