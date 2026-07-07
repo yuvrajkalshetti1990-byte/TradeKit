@@ -4406,15 +4406,11 @@ class StrategyRunner:
         return None
 
     def _calc_regime_str(self, close: float, day_open: float, ce_gain: float, pe_gain: float) -> str:
-        """Pine's calcRegime(). Matches ternary order exactly."""
-        if close > day_open:
-            # Pine: if _strDir == "UP" and _dom == "CE" (where _dom is ce >= pe)
-            return "BULLISH" if ce_gain >= pe_gain else "SHORT COV"
-        elif close < day_open:
-            # Pine: if _strDir == "DOWN" and _dom == "PE" (where _dom is ce < pe)
-            # This means if ce_gain >= pe_gain, it's NOT BEARISH, it's DECAY
-            return "BEARISH" if pe_gain > ce_gain else "DECAY"
-        return "SIDEWAYS"
+        """Pine's calcRegime(). Delegates to regime_engine — the single authority
+        for regime rules (ARCHITECTURE.md invariant I4). Boundary adapter only:
+        RegimeState enum → legacy str. Output proven byte-identical to the
+        pre-Phase-2 inline implementation (tests/test_regime_single_source.py)."""
+        return classify_price_regime(close, day_open, ce_gain, pe_gain).value
 
     def _resolve_use_strict(self, volume: float | None) -> bool:
         """
@@ -4434,34 +4430,34 @@ class StrategyRunner:
             return False
 
     def _calc_mode_str(self, ind: IndicatorSnapshot) -> str:
-        """Pine's getMode()."""
-        rsi = ind.rsi or 0
-        adx = ind.adx or 0
-        di_p = ind.plus_di or 0
-        di_m = ind.minus_di or 0
-        if adx < 15:
-            return "SHORT"
-        if rsi > 50 and di_p > di_m:
-            return "BUY CE"
-        if rsi < 40 and di_m > di_p:
-            return "BUY PE"
-        if adx > 20 and 40 <= rsi <= 60:
-            return "LONG STR"
-        return "SHORT"
+        """Pine's getMode(). Delegates to regime_engine (invariant I4).
+
+        Boundary adapter: preserves the runner's historical None→0 coercion —
+        not-ready indicators classify as SHORT (adx 0 < 15), never WAIT. Do not
+        remove the coercion: classify_indicator_regime returns WAIT on None
+        inputs, which would change warmup-bar labels. Output proven byte-
+        identical to the pre-Phase-2 inline implementation
+        (tests/test_regime_single_source.py)."""
+        coerced = IndicatorSnapshot(
+            rsi=ind.rsi or 0,
+            adx=ind.adx or 0,
+            plus_di=ind.plus_di or 0,
+            minus_di=ind.minus_di or 0,
+        )
+        return classify_indicator_regime(coerced).value
 
     def _calc_trade_type(self, close: float, day_open: float, ce_gain: float, pe_gain: float, mode: str, chop: float) -> str:
-        """Pine's calcTType()."""
-        if chop > self.config.logic.chop_threshold or mode == "WAIT...":
-            return "NoTrade"
-        if mode == "SHORT" and close < day_open:
-            return "Sell Str"
-        if mode in ("BUY CE", "LONG STR", "BUY PE"):
-            if ce_gain >= pe_gain:
-                return "Buy CE"
-            elif pe_gain > ce_gain:
-                return "Buy PE"
-            return "Buy Str"
-        return "NoTrade"
+        """Pine's calcTType(). Delegates to regime_engine (invariant I4).
+
+        Boundary adapter: maps the legacy "WAIT..." sentinel to RegimeState.WAIT
+        (both yield "NoTrade"). `mode` only ever comes from _calc_mode_str, which
+        never emits WAIT (see None→0 coercion above). Output proven byte-identical
+        to the pre-Phase-2 inline implementation."""
+        mode_state = RegimeState.WAIT if mode == "WAIT..." else RegimeState(mode)
+        return classify_trade_type(
+            mode_state, chop, close, day_open, ce_gain, pe_gain,
+            chop_threshold=self.config.logic.chop_threshold,
+        )
 
     async def _square_off_all(self) -> None:
         """Phase 4E — Engine-stop full square-off of all active PAPER positions.
