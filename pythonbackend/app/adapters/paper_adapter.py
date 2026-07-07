@@ -219,7 +219,9 @@ class PaperExecutionAdapter(ExecutionAdapter):
             f"[{source.value}] ENTRY_EVIDENCE: {trade.trade_id} | Strike: {label.value} | "
             f"Price: {effective_price} | "
             f"Time: {current_time.strftime('%H:%M:%S')} | Trigger: {signal.trig} | "
-            f"Indicators: EMA={_ema:.2f} VWMA={_vwma:.2f} ADX={_adx_attr if _adx_attr is not None else '—'}"
+            f"Indicators: EMA={f'{_ema:.2f}' if _ema is not None else '—'} "
+            f"VWMA={f'{_vwma:.2f}' if _vwma is not None else '—'} "
+            f"ADX={_adx_attr if _adx_attr is not None else '—'}"
         )
 
         return OrderResult(
