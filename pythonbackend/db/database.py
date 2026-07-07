@@ -418,6 +418,11 @@ async def get_db_connection():
     conn = await aiosqlite.connect(DB_PATH)
     try:
         conn.row_factory = aiosqlite.Row
+        # Robustness under WAL with concurrent writers (tick loop, order poller,
+        # API): wait up to 5s for a lock instead of surfacing raw SQLITE_BUSY.
+        # synchronous=NORMAL is the documented safe level for WAL mode.
+        await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.execute("PRAGMA synchronous=NORMAL")
         yield conn
     finally:
         await conn.close()
