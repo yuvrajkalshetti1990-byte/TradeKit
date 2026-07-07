@@ -169,7 +169,7 @@ async def init_db() -> None:
 
             # LIVE-3: additive LIVE order/fill/event/reconciliation schema.
             # Idempotent (CREATE IF NOT EXISTS + ALTER-when-missing); inserts no rows.
-            from db.live_models import apply_live_schema
+            from db.live_schema import apply_live_schema
             await apply_live_schema(db)
             await db.commit()
 

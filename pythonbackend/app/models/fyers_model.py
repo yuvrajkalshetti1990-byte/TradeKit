@@ -164,7 +164,7 @@ def fetch_market_price(symbol: str):
                     "symbol": symbol
                 }
         elif response.get("code") == 403 or "blocked" in str(response).lower():
-            from db.models import save_operational_event
+            from db.audit import save_operational_event
             asyncio.create_task(save_operational_event(
                 event_type="CLOUDFLARE_BLOCK",
                 severity="CRITICAL",

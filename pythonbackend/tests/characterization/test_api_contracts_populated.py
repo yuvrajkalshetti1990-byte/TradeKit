@@ -20,6 +20,7 @@ import asyncio
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import app.strategy.strategy_runner as _sr_mod
+from app.runtime import registry as _registry
 from fastapi.testclient import TestClient
 from main import app
 from tests.characterization._harness import assert_or_capture, canonicalize_volatile
@@ -77,7 +78,7 @@ def test_populated_contracts_via_registered_runner(runner_for_scenario):
     _insert_synthetic_live_trade()
     runner = sr._runner
     key = runner.config.index.value
-    _sr_mod._active_runners[key] = runner
+    _registry.register(key, runner)
     try:
         c = TestClient(app)
         for name, ep in POPULATED:
@@ -89,4 +90,4 @@ def test_populated_contracts_via_registered_runner(runner_for_scenario):
                 {"status_code": r.status_code, "shape": _shape(payload)},
             )
     finally:
-        _sr_mod._active_runners.pop(key, None)
+        _registry.pop(key)
