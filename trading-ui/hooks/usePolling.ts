@@ -24,6 +24,13 @@ export interface UsePollingOptions {
   enabled?: boolean;
   /** Re-subscribe (and immediately re-fire) when any of these change. Default []. */
   deps?: unknown[];
+  /**
+   * When false, skip the immediate call on (re)subscribe — the first fire
+   * happens after `delayMs`. Matches the legacy interval-only pattern
+   * `useEffect(() => { const id = setInterval(fn, ms); ... })` used by pollers
+   * whose initial load is owned elsewhere. Default true.
+   */
+  immediate?: boolean;
 }
 
 export function usePolling(
@@ -31,13 +38,13 @@ export function usePolling(
   delayMs: number,
   opts: UsePollingOptions = {},
 ): void {
-  const { enabled = true, deps = [] } = opts;
+  const { enabled = true, deps = [], immediate = true } = opts;
 
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     const isCancelled = () => cancelled;
-    void cb(isCancelled);
+    if (immediate) void cb(isCancelled);
     const id = setInterval(() => {
       void cb(isCancelled);
     }, delayMs);

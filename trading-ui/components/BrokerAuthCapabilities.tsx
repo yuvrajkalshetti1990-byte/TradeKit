@@ -12,6 +12,7 @@
  * are unavailable — it renders exactly the authority's verdict.
  */
 
+import { usePolling } from '@/hooks/usePolling';
 import { useEffect, useState } from 'react';
 
 type Capability = {
@@ -63,27 +64,19 @@ export default function BrokerAuthCapabilities({ pollMs = 5000 }: { pollMs?: num
   const [caps, setCaps] = useState<BrokerCapabilities | null>(null);
   const [loaded, setLoaded] = useState(false);
 
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const res = await fetch('/auth/status');
-        const json = await res.json();
-        if (alive) {
-          setCaps(json.brokerCapabilities ?? null);
-          setLoaded(true);
-        }
-      } catch {
-        if (alive) setLoaded(true);
+  // Phase 10: shared polling hook; isCancelled() replaces the ad-hoc `alive` flag.
+  usePolling(async (isCancelled) => {
+    try {
+      const res = await fetch('/auth/status');
+      const json = await res.json();
+      if (!isCancelled()) {
+        setCaps(json.brokerCapabilities ?? null);
+        setLoaded(true);
       }
-    };
-    load();
-    const id = setInterval(load, pollMs);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, [pollMs]);
+    } catch {
+      if (!isCancelled()) setLoaded(true);
+    }
+  }, pollMs);
 
   const blocked = !caps?.liveReady;
 

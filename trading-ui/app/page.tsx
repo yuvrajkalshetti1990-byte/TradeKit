@@ -212,11 +212,8 @@ export default function Home() {
     } catch { /* non-fatal */ }
   };
 
-  useEffect(() => {
-    refreshMtmSummary();
-    const id = setInterval(refreshMtmSummary, 5000);
-    return () => clearInterval(id);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Phase 10: shared polling hook — identical semantics (immediate + 5s interval).
+  usePolling(refreshMtmSummary, 5000);
 
   // Hydrate all account MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {

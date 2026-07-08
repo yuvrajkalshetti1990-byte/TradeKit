@@ -11,6 +11,7 @@
  * Rows come straight from the endpoint's `components[]`.
  */
 
+import { usePolling } from '@/hooks/usePolling';
 import { useEffect, useState } from 'react';
 
 type Tone = 'ok' | 'bad' | 'warn' | 'info' | 'neutral';
@@ -118,31 +119,27 @@ export default function SystemDiagnostics({
   const [respIndex, setRespIndex] = useState<string>('');
   const [err, setErr] = useState<string>('');
 
+  // Phase 10: reset-on-resubscribe kept as its own effect (declared first, same
+  // deps) so the reset-then-load order matches the original single effect.
   useEffect(() => {
-    let alive = true;
     // Clear stale rows so an index switch never briefly shows the prior index's data.
     setItems([]);
-    const load = async () => {
-      try {
-        const r = await fetch(`/api/v1/system/diagnostics?index=${encodeURIComponent(indexName)}`);
-        const j = await r.json();
-        if (!alive) return;
-        const data = j?.data ?? {};
-        setItems(Array.isArray(data.components) ? data.components : []);
-        setGenAt(data.generatedAt || '');
-        setRespIndex(data.index || '');
-        setErr('');
-      } catch {
-        if (alive) setErr('unreachable');
-      }
-    };
-    load();
-    const id = setInterval(load, pollMs);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
   }, [indexName, pollMs]);
+
+  usePolling(async (isCancelled) => {
+    try {
+      const r = await fetch(`/api/v1/system/diagnostics?index=${encodeURIComponent(indexName)}`);
+      const j = await r.json();
+      if (isCancelled()) return;
+      const data = j?.data ?? {};
+      setItems(Array.isArray(data.components) ? data.components : []);
+      setGenAt(data.generatedAt || '');
+      setRespIndex(data.index || '');
+      setErr('');
+    } catch {
+      if (!isCancelled()) setErr('unreachable');
+    }
+  }, pollMs, { deps: [indexName] });
 
   return (
     <section className="bg-gray-800 border border-gray-700 rounded-md p-4">
