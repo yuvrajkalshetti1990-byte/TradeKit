@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from app.services import auto_schedule as sch
 from app.services import strike_selection_master as sm
+from app.runtime import registry
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -178,8 +179,8 @@ async def test_manual_selection_applies_s1_s5_to_strategy_config_and_trade_setti
     await sm.save_manual_selection("NIFTY", "2026-06-18", list(_S1_S5_SELECTION), "2026-06-23")
 
     monkeypatch.setattr(sm, "run_auto_strike_preview", _raises("manual row must bypass AUTO preview"))
-    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
-    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+    monkeypatch.setattr(registry, "start_runner", _start_runner_ready())
 
     result = await sch.run_tick(_at(9, 8))
     assert "select" in result["actions"]
@@ -211,8 +212,8 @@ async def test_auto_selection_applies_s1_s5_to_strategy_config(
     cfg.save_to_disk()
 
     monkeypatch.setattr(sm, "run_auto_strike_preview", _aresult(_PREVIEW_FRESH_S1_S5))
-    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
-    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+    monkeypatch.setattr(registry, "start_runner", _start_runner_ready())
 
     result = await sch.run_tick(_at(9, 8))
     assert "select" in result["actions"]
@@ -242,8 +243,8 @@ async def test_apply_updates_only_requested_index(db_ready, temp_strategy_config
     nifty.save_to_disk()
     banknifty.save_to_disk()
 
-    monkeypatch.setattr(sr, "get_runner", lambda idx: None)
-    monkeypatch.setattr(sr, "start_runner", _start_runner_ready())
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+    monkeypatch.setattr(registry, "start_runner", _start_runner_ready())
 
     await sch._apply_and_start("NIFTY", {"strikes": list(_S1_S5_SELECTION)}, "2026-06-18")
 
@@ -272,11 +273,11 @@ async def test_active_trade_blocks_config_save_and_applied_flag(
 
     fake_runner = SimpleNamespace(state=SimpleNamespace(
         engine_running=True, active_trades=[SimpleNamespace(is_active=True)], is_warming_up=False))
-    monkeypatch.setattr(sr, "get_runner", lambda idx: fake_runner)
+    monkeypatch.setattr(registry, "get_runner", lambda idx: fake_runner)
 
     def _boom(*a, **k):
         raise AssertionError("start_runner must NOT be called with an active trade")
-    monkeypatch.setattr(sr, "start_runner", _boom)
+    monkeypatch.setattr(registry, "start_runner", _boom)
 
     await sch._apply_and_start("NIFTY", {"strikes": list(_S1_S5_SELECTION)}, "2026-06-18")
 
@@ -327,11 +328,11 @@ async def test_active_trade_blocks_apply(monkeypatch):
     import app.strategy.strategy_runner as sr
     fake_runner = SimpleNamespace(state=SimpleNamespace(
         engine_running=True, active_trades=[SimpleNamespace(is_active=True)], is_warming_up=False))
-    monkeypatch.setattr(sr, "get_runner", lambda idx: fake_runner)
+    monkeypatch.setattr(registry, "get_runner", lambda idx: fake_runner)
 
     def _boom(*a, **k):
         raise AssertionError("start_runner must NOT be called with an active trade")
-    monkeypatch.setattr(sr, "start_runner", _boom)
+    monkeypatch.setattr(registry, "start_runner", _boom)
 
     await sch._apply_and_start("NIFTY", {"strikes": [{"label": "S3", "strike": 24050}]}, "2026-06-18")
     assert sch._state.warmup_status == "SKIPPED"

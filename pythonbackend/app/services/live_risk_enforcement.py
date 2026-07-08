@@ -48,7 +48,7 @@ async def _default_risk_state(straddle_group_id: str | None) -> dict[str, Any]:
         if not (straddle_group_id and o.get("straddle_group_id") == straddle_group_id)
     )
 
-    from app.strategy.strategy_runner import get_all_runners
+    from app.runtime.registry import get_all_runners
     realized = 0.0
     floating = 0.0
     for r in get_all_runners().values():

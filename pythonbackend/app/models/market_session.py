@@ -153,3 +153,20 @@ def compute_session_state(index: str, at_dt: datetime | None = None) -> dict[str
         "note": "session-level capabilities only; not a trading gate (MC1 is read-only)",
         "warnings": warnings,
     }
+
+
+def is_market_day(index: str, now: datetime) -> bool:
+    """True on non-holiday weekdays. Uses the session model (weekend + declared
+    holiday → HOLIDAY). Fail-open to weekday-only if the model errors.
+
+    Moved verbatim from app.services.auto_schedule._is_market_day (Phase 3) so
+    the calendar rule lives in the models layer; auto_schedule keeps a
+    delegating alias for compatibility.
+    """
+    try:
+        state = compute_session_state(index, now).get("state")
+        if state == "HOLIDAY":
+            return False
+        return True
+    except Exception:
+        return now.weekday() < 5  # at minimum, skip weekends

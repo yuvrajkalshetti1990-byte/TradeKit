@@ -43,6 +43,7 @@ from app.strategy.regime_engine import (
     classify_price_regime,
     classify_trade_type,
 )
+from app.runtime import registry as runtime_registry
 from app.strategy.signal_engine import proc_signal, BarData, SignalResult
 from app.strategy.strike_state import StrikeState, PINE_LABEL_MAP
 from app.strategy.manual_price_resolver import resolve_manual_ltp
@@ -4406,15 +4407,11 @@ class StrategyRunner:
         return None
 
     def _calc_regime_str(self, close: float, day_open: float, ce_gain: float, pe_gain: float) -> str:
-        """Pine's calcRegime(). Matches ternary order exactly."""
-        if close > day_open:
-            # Pine: if _strDir == "UP" and _dom == "CE" (where _dom is ce >= pe)
-            return "BULLISH" if ce_gain >= pe_gain else "SHORT COV"
-        elif close < day_open:
-            # Pine: if _strDir == "DOWN" and _dom == "PE" (where _dom is ce < pe)
-            # This means if ce_gain >= pe_gain, it's NOT BEARISH, it's DECAY
-            return "BEARISH" if pe_gain > ce_gain else "DECAY"
-        return "SIDEWAYS"
+        """Pine's calcRegime(). Delegates to regime_engine — the single authority
+        for regime rules (ARCHITECTURE.md invariant I4). Boundary adapter only:
+        RegimeState enum → legacy str. Output proven byte-identical to the
+        pre-Phase-2 inline implementation (tests/test_regime_single_source.py)."""
+        return classify_price_regime(close, day_open, ce_gain, pe_gain).value
 
     def _resolve_use_strict(self, volume: float | None) -> bool:
         """
@@ -4434,34 +4431,34 @@ class StrategyRunner:
             return False
 
     def _calc_mode_str(self, ind: IndicatorSnapshot) -> str:
-        """Pine's getMode()."""
-        rsi = ind.rsi or 0
-        adx = ind.adx or 0
-        di_p = ind.plus_di or 0
-        di_m = ind.minus_di or 0
-        if adx < 15:
-            return "SHORT"
-        if rsi > 50 and di_p > di_m:
-            return "BUY CE"
-        if rsi < 40 and di_m > di_p:
-            return "BUY PE"
-        if adx > 20 and 40 <= rsi <= 60:
-            return "LONG STR"
-        return "SHORT"
+        """Pine's getMode(). Delegates to regime_engine (invariant I4).
+
+        Boundary adapter: preserves the runner's historical None→0 coercion —
+        not-ready indicators classify as SHORT (adx 0 < 15), never WAIT. Do not
+        remove the coercion: classify_indicator_regime returns WAIT on None
+        inputs, which would change warmup-bar labels. Output proven byte-
+        identical to the pre-Phase-2 inline implementation
+        (tests/test_regime_single_source.py)."""
+        coerced = IndicatorSnapshot(
+            rsi=ind.rsi or 0,
+            adx=ind.adx or 0,
+            plus_di=ind.plus_di or 0,
+            minus_di=ind.minus_di or 0,
+        )
+        return classify_indicator_regime(coerced).value
 
     def _calc_trade_type(self, close: float, day_open: float, ce_gain: float, pe_gain: float, mode: str, chop: float) -> str:
-        """Pine's calcTType()."""
-        if chop > self.config.logic.chop_threshold or mode == "WAIT...":
-            return "NoTrade"
-        if mode == "SHORT" and close < day_open:
-            return "Sell Str"
-        if mode in ("BUY CE", "LONG STR", "BUY PE"):
-            if ce_gain >= pe_gain:
-                return "Buy CE"
-            elif pe_gain > ce_gain:
-                return "Buy PE"
-            return "Buy Str"
-        return "NoTrade"
+        """Pine's calcTType(). Delegates to regime_engine (invariant I4).
+
+        Boundary adapter: maps the legacy "WAIT..." sentinel to RegimeState.WAIT
+        (both yield "NoTrade"). `mode` only ever comes from _calc_mode_str, which
+        never emits WAIT (see None→0 coercion above). Output proven byte-identical
+        to the pre-Phase-2 inline implementation."""
+        mode_state = RegimeState.WAIT if mode == "WAIT..." else RegimeState(mode)
+        return classify_trade_type(
+            mode_state, chop, close, day_open, ce_gain, pe_gain,
+            chop_threshold=self.config.logic.chop_threshold,
+        )
 
     async def _square_off_all(self) -> None:
         """Phase 4E — Engine-stop full square-off of all active PAPER positions.
@@ -5754,10 +5751,13 @@ class StrategyRunner:
             await db.commit()
 
 # ---------------------------------------------------------------------------
-# Module-level singleton for the running engine
+# Runner registry — state moved to app.runtime.registry (Phase 3, invariant
+# I10). The leaf registry is the single runtime-state authority; services
+# import IT, never this module. The names below remain as thin delegates for
+# existing forward importers (routes, scripts, tests). Lifecycle
+# implementations stay here (they construct StrategyRunner) and are injected
+# into the registry at import time (dependency inversion).
 # ---------------------------------------------------------------------------
-
-_active_runners: dict[str, StrategyRunner] = {}
 
 
 def _cleanup_runner_registry(index_key: str, runner: StrategyRunner, reason: str) -> None:
@@ -5769,23 +5769,22 @@ def _cleanup_runner_registry(index_key: str, runner: StrategyRunner, reason: str
     mutate trades, and does NOT call stop_runner() (no recursion / double-pop).
     The public user/API stop path remains stop_runner().
     """
-    if _active_runners.get(index_key) is runner:
-        _active_runners.pop(index_key, None)
+    if runtime_registry.remove_if_current(index_key, runner):
         logger.info("LIFECYCLE_REGISTRY_CLEANUP | index=%s | reason=%s | removed", index_key, reason)
     # else: already removed or replaced by a newer runner — no-op (idempotent).
 
 
 def get_runner(index: IndexType) -> StrategyRunner | None:
-    return _active_runners.get(index.value)
+    return runtime_registry.get_runner(index)
 
 
-async def start_runner(config: StrategyConfig) -> StrategyRunner:
+async def _start_runner_impl(config: StrategyConfig) -> StrategyRunner:
     key = config.index.value
-    existing = _active_runners.get(key)
+    existing = runtime_registry.get_runner(key)
     if existing:
         await existing.stop()
     runner = StrategyRunner(config)
-    _active_runners[key] = runner
+    runtime_registry.register(key, runner)
     try:
         await runner.start()
     except BaseException:
@@ -5810,11 +5809,25 @@ async def start_runner(config: StrategyConfig) -> StrategyRunner:
     return runner
 
 
-async def stop_runner(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
-    runner = _active_runners.pop(index.value, None)
+async def _stop_runner_impl(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
+    runner = runtime_registry.pop(index)
     if runner:
         await runner.stop(square_off=square_off, shutdown_reason=shutdown_reason)
 
 
+async def start_runner(config: StrategyConfig) -> StrategyRunner:
+    return await _start_runner_impl(config)
+
+
+async def stop_runner(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
+    await _stop_runner_impl(index, square_off=square_off, shutdown_reason=shutdown_reason)
+
+
 def get_all_runners() -> dict[str, StrategyRunner]:
-    return dict(_active_runners)
+    return runtime_registry.get_all_runners()
+
+
+# Dependency inversion (Phase 3): inject the lifecycle into the leaf registry
+# at import time. strategy_routes imports this module during app boot, so the
+# lifecycle is always set before any service can call registry.start_runner.
+runtime_registry.set_lifecycle(_start_runner_impl, _stop_runner_impl)

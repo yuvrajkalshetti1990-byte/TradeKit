@@ -12,6 +12,7 @@ import warnings
 warnings.filterwarnings("ignore")
 import pytest
 import app.strategy.strategy_runner as _sr_mod
+from app.runtime import registry as _registry
 from fastapi.testclient import TestClient
 from main import app
 from tests.characterization._harness import assert_or_capture
@@ -22,7 +23,7 @@ def test_snapshot_rows_via_route(runner_for_scenario):
     sr.replay_session()
     runner = sr._runner
     key = runner.config.index.value
-    _sr_mod._active_runners[key] = runner
+    _registry.register(key, runner)
     try:
         c = TestClient(app)
         r = c.get(f"/api/v1/strategy/table-snapshot?index={key}")
@@ -43,4 +44,4 @@ def test_snapshot_rows_via_route(runner_for_scenario):
         assert_or_capture("snapshot_rows_high_vol_day", snap)
         assert len(rows) >= 1, "route returned no rows for a registered replayed runner"
     finally:
-        _sr_mod._active_runners.pop(key, None)
+        _registry.pop(key)

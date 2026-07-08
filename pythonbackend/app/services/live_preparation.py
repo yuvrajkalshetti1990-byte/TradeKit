@@ -45,7 +45,7 @@ def _index_enum(index: str):
 
 def _get_runner(index: str):
     try:
-        from app.strategy.strategy_runner import get_runner
+        from app.runtime.registry import get_runner
         return get_runner(_index_enum(index))
     except Exception:
         return None
@@ -150,7 +150,7 @@ async def ensure_engine_running(index: str) -> bool:
         return False
     try:
         from app.strategy.config import StrategyConfig
-        from app.strategy.strategy_runner import start_runner
+        from app.runtime.registry import start_runner
         config = StrategyConfig.load_from_disk(_index_enum(index))
         logger.warning("EXEC_ORCH_AUTOSTART_ENGINE | index=%s | reason=LIVE selected, engine not running", index)
         await start_runner(config)
@@ -179,7 +179,7 @@ def warmup_warning(index: str, now: datetime | None = None) -> str | None:
     try:
         now = now or datetime.now(_IST)
         try:
-            from app.services.auto_schedule import _is_market_day
+            from app.models.market_session import is_market_day as _is_market_day
             if not _is_market_day(index, now):
                 return None
         except Exception:
