@@ -55,6 +55,8 @@ def _bare_runner(monkeypatch) -> StrategyRunner:
     async def _noop_pnl(*a, **k):
         return None
     monkeypatch.setattr(runner_mod, "update_floating_pnl", _noop_pnl)
+    import app.strategy.tick_processor as _tp_mod
+    monkeypatch.setattr(_tp_mod, "update_floating_pnl", _noop_pnl)  # Phase 7: tick path consumes it here
     r = StrategyRunner.__new__(StrategyRunner)
     r._index_config = SimpleNamespace(lot_size=75)
     r.config = SimpleNamespace(

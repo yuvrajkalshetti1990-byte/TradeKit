@@ -200,6 +200,10 @@ class ScenarioRunner:
             return fake_result
 
         self._monkeypatch.setattr(_sr_mod, "fetch_all_strikes", _fake_fetch_all)
+        # Phase 7: _backfill_strikes lives in bar_processor now — patch its
+        # namespace too (same seam, new home).
+        import app.strategy.bar_processor as _bp_mod
+        self._monkeypatch.setattr(_bp_mod, "fetch_all_strikes", _fake_fetch_all)
 
         # Run _backfill_strikes() — this calls bootstrap_from_series() and the
         # full incremental replay loop, advancing strike.indicators and state.
@@ -266,6 +270,19 @@ class ScenarioRunner:
                 return fake_now
 
         self._monkeypatch.setattr(_sr_mod, "datetime", _FakeDatetime)
+        # Phase 4-7: runner code moved into collaborator modules — freeze their
+        # clocks with the same FakeDatetime so replay time semantics are
+        # identical to the pre-decomposition single-module behavior.
+        import app.strategy.bar_processor as _bp_mod
+        import app.strategy.tick_processor as _tp_mod
+        import app.strategy.entry_coordinator as _ec_mod
+        import app.strategy.exit_coordinator as _xc_mod
+        import app.strategy.day_open_service as _do_mod
+        import app.strategy.recovery_service as _rc_mod
+        import app.strategy.mtm_supervisor as _mt_mod
+        for _m in (_bp_mod, _tp_mod, _ec_mod, _xc_mod, _do_mod, _rc_mod, _mt_mod):
+            if hasattr(_m, "datetime"):
+                self._monkeypatch.setattr(_m, "datetime", _FakeDatetime)
 
         # ------------------------------------------------------------------
         # 3. Set trading_mode="replay" so the decision loop runs for today's
@@ -308,6 +325,10 @@ class ScenarioRunner:
             return fake_result
 
         self._monkeypatch.setattr(_sr_mod, "fetch_all_strikes", _fake_fetch_all)
+        # Phase 7: _backfill_strikes lives in bar_processor now — patch its
+        # namespace too (same seam, new home).
+        import app.strategy.bar_processor as _bp_mod
+        self._monkeypatch.setattr(_bp_mod, "fetch_all_strikes", _fake_fetch_all)
 
         # ------------------------------------------------------------------
         # 5. Mock fetch_quotes so _tick_loop and any quote calls stay offline.

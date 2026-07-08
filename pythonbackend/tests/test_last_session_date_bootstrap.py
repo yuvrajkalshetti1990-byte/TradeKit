@@ -161,7 +161,9 @@ async def test_unparseable_bar_timestamp_is_skipped():
 # ---------------------------------------------------------------------------
 def test_process_bar_still_owns_per_bar_persistence():
     import inspect
-    src = inspect.getsource(sr.StrategyRunner._process_bar)
+    # Phase 7: _process_bar logic lives in BarProcessor (runner delegates).
+    from app.strategy.bar_processor import BarProcessor
+    src = inspect.getsource(BarProcessor._process_bar)
     assert "save_strike_state(" in src, (
         "_process_bar no longer persists strike_state per bar — "
         "live-session last_session_date ownership broken"
@@ -173,5 +175,7 @@ def test_process_bar_still_owns_per_bar_persistence():
 # ---------------------------------------------------------------------------
 def test_backfill_calls_bootstrap_persist():
     import inspect
-    src = inspect.getsource(sr.StrategyRunner._backfill_strikes)
+    # Phase 7: _backfill_strikes logic lives in BarProcessor (runner delegates).
+    from app.strategy.bar_processor import BarProcessor
+    src = inspect.getsource(BarProcessor._backfill_strikes)
     assert "_persist_bootstrap_strike_state(" in src
