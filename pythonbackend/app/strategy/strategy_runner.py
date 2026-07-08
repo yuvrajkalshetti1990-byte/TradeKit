@@ -32,7 +32,6 @@ from app.strategy.constants import (
     get_index_config,
 )
 from app.strategy.directional_state import DirectionalEngine
-from app.strategy.data_engine import fetch_all_strikes
 from app.strategy.regime_engine import (
     classify_ind_reg,
     classify_indicator_regime,
@@ -63,7 +62,6 @@ from app.strategy.trade_state import (
     record_trade_exit,
     update_floating_pnl,
 )
-from app.models.market_model import is_trading_session
 from app.strategy.types import (
     ExitReason,
     IndicatorSnapshot,

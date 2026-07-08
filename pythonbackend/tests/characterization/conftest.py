@@ -199,9 +199,9 @@ class ScenarioRunner:
         async def _fake_fetch_all(config, from_dt, to_dt, use_snapshots=False):
             return fake_result
 
-        self._monkeypatch.setattr(_sr_mod, "fetch_all_strikes", _fake_fetch_all)
-        # Phase 7: _backfill_strikes lives in bar_processor now — patch its
-        # namespace too (same seam, new home).
+        # Cleanup PR 2: bar_processor is the sole consumer since Phase 7 — the
+        # old _sr_mod patch became a redundant no-op and the runner import was
+        # removed with it.
         import app.strategy.bar_processor as _bp_mod
         self._monkeypatch.setattr(_bp_mod, "fetch_all_strikes", _fake_fetch_all)
 
@@ -324,9 +324,9 @@ class ScenarioRunner:
         async def _fake_fetch_all(config, from_dt, to_dt, use_snapshots=False):
             return fake_result
 
-        self._monkeypatch.setattr(_sr_mod, "fetch_all_strikes", _fake_fetch_all)
-        # Phase 7: _backfill_strikes lives in bar_processor now — patch its
-        # namespace too (same seam, new home).
+        # Cleanup PR 2: bar_processor is the sole consumer since Phase 7 — the
+        # old _sr_mod patch became a redundant no-op and the runner import was
+        # removed with it.
         import app.strategy.bar_processor as _bp_mod
         self._monkeypatch.setattr(_bp_mod, "fetch_all_strikes", _fake_fetch_all)
 

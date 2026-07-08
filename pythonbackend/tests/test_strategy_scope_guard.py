@@ -87,7 +87,11 @@ class _RecordingAdapter:
 
 
 def _mock_runner(monkeypatch, short_scope, label):
-    monkeypatch.setattr(sr, "is_trading_session", lambda _t: True)
+    # Cleanup PR 2: since Phase 7 the entry path consumes is_trading_session
+    # from entry_coordinator's namespace — the old sr patch was a dead no-op
+    # (the test passed only because it supplies fixed in-session timestamps).
+    import app.strategy.entry_coordinator as _ec_mod
+    monkeypatch.setattr(_ec_mod, "is_trading_session", lambda _t: True)
     adapter = _RecordingAdapter()
     strike = types.SimpleNamespace(
         close=120.0, ce_close=60.0, pe_close=60.0, ce_day_open=55.0, pe_day_open=55.0,
