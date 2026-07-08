@@ -114,11 +114,21 @@ class EntryCoordinator:
             strike.cnt_short += 1
 
         # Calculate entry metadata
-        ce_gain = strike.ce_close - (strike.ce_day_open or 0)
-        pe_gain = strike.pe_close - (strike.pe_day_open or 0)
-        regime_str = self._r._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
         mode_str = self._r._calc_mode_str(strike.indicators)
-        t_type = self._r._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
+        if is_forced_entry:
+            # Persistence metadata ONLY (prev_regime column + entry_snapshot_json
+            # prevRegime/tType) — never read back into strategy or execution logic.
+            # A forced 09:15 entry fires before day_open exists; deriving regime /
+            # trade-type from day_open=0 would persist semantically wrong values,
+            # so store an explicit marker instead. Does not gate, price, or time
+            # the entry — execute_entry receives the same kwargs shape.
+            regime_str = "FORCED_ENTRY"
+            t_type = "FORCED_ENTRY"
+        else:
+            ce_gain = strike.ce_close - (strike.ce_day_open or 0)
+            pe_gain = strike.pe_close - (strike.pe_day_open or 0)
+            regime_str = self._r._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
+            t_type = self._r._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
 
         # ── Phase 4A — PAPER strategy entry persistence behind the adapter boundary ──
         # The runner has DECIDED the entry above (signal, gates, strike-state set,
