@@ -232,8 +232,13 @@ def test_paper_call_sites_routed_through_execution_service():
     """The _execute_entry/_execute_exit sites route through ExecutionService.
     (Other PAPER close paths — book_trade, MTM square-off — legitimately remain
     on the adapter and are out of scope for LIVE entry/exit wiring.)"""
-    src = (_BACKEND / "app/strategy/strategy_runner.py").read_text()
-    assert "self.execution_service.execute_entry(" in src
-    assert "self.execution_service.execute_exit(" in src
+    # Phase 7: entry/exit execution wiring lives in the coordinators (which
+    # operate on the runner as self._r); the boundary is unchanged.
+    entry_src = (_BACKEND / "app/strategy/entry_coordinator.py").read_text()
+    exit_src = (_BACKEND / "app/strategy/exit_coordinator.py").read_text()
+    assert "self._r.execution_service.execute_entry(" in entry_src
+    assert "self._r.execution_service.execute_exit(" in exit_src
     # the canonical entry site no longer calls the adapter's open directly
-    assert "self.paper_execution_adapter.open_strategy_trade(" not in src
+    assert "self._r.paper_execution_adapter.open_strategy_trade(" not in entry_src
+    runner_src = (_BACKEND / "app/strategy/strategy_runner.py").read_text()
+    assert "self.paper_execution_adapter.open_strategy_trade(" not in runner_src
