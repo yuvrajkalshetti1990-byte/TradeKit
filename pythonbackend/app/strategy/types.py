@@ -60,6 +60,11 @@ class StrikeLabel(str, enum.Enum):
     S5 = "S5"  # OTM2
 
 
+# Canonical strike iteration order (moved from strategy_runner in Phase 5 so
+# leaf services can share it without importing the runner).
+STRIKE_ORDER = [StrikeLabel.S1, StrikeLabel.S2, StrikeLabel.S3, StrikeLabel.S4, StrikeLabel.S5]
+
+
 class OptionType(str, enum.Enum):
     """Option leg type."""
     CE = "CE"
