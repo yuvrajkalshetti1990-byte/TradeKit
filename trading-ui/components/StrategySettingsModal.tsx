@@ -947,6 +947,15 @@ export default function StrategySettingsModal({
                   </div>
                 )}
 
+                {/* EXP-ROLL follow-up: surface backend expiry warnings (e.g.
+                    STALE_MASTER_SUSPECTED) so a stale symbol master can never
+                    silently misreport the current weekly. */}
+                {expiriesData && expiriesData.warnings && expiriesData.warnings.length > 0 && (
+                  <div className="mb-3 text-[11px] text-red-300 bg-red-500/10 border border-red-500/30 rounded px-3 py-2">
+                    {expiriesData.warnings.join(' · ')}
+                  </div>
+                )}
+
                 <div className="space-y-3">
                   {/* Strike Selection Mode */}
                   <div className="flex items-center gap-3">

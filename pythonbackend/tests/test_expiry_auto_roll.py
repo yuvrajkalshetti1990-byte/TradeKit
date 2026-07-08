@@ -134,3 +134,43 @@ async def test_apply_and_start_missing_expiry_fails_open(monkeypatch):
 
 async def _async_noop(*a, **k):
     return None
+
+
+# ── stale-master guard (broker_expiries warnings) ────────────────────────────
+
+@pytest.mark.asyncio
+async def test_stale_master_warning_fires_for_weekly_index(monkeypatch):
+    """Stale-master shape (only monthlies survive): currentWeekly falls back to
+    a monthly AND the STALE_MASTER_SUSPECTED warning must fire."""
+    stale = [date(2026, 7, 28), date(2026, 8, 25), date(2026, 12, 29)]
+    monkeypatch.setattr(asr.sm, "ensure_loaded", lambda: (True, None))
+    monkeypatch.setattr(asr.sm, "master_info", lambda: {"rowCount": 3})
+    monkeypatch.setattr(asr.sm, "list_expiry_dates", lambda idx: list(stale))
+    monkeypatch.setattr(asr, "_ist_today", lambda: date(2026, 7, 8))
+    res = await asr.broker_expiries(index="NIFTY")
+    assert res["status"] == "success"
+    assert res["data"]["currentWeekly"] == "2026-07-28"
+    assert any(w.startswith("STALE_MASTER_SUSPECTED") for w in res["data"]["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_no_stale_warning_with_fresh_master(monkeypatch):
+    monkeypatch.setattr(asr.sm, "ensure_loaded", lambda: (True, None))
+    monkeypatch.setattr(asr.sm, "master_info", lambda: {"rowCount": 9})
+    monkeypatch.setattr(asr.sm, "list_expiry_dates", lambda idx: list(_EXPIRIES))
+    monkeypatch.setattr(asr, "_ist_today", lambda: date(2026, 7, 8))
+    res = await asr.broker_expiries(index="NIFTY")
+    assert res["data"]["currentWeekly"] == "2026-07-14"
+    assert not any(w.startswith("STALE_MASTER_SUSPECTED") for w in res["data"]["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_no_stale_warning_for_monthly_only_banknifty(monkeypatch):
+    monthlies = [date(2026, 7, 28), date(2026, 8, 25)]
+    monkeypatch.setattr(asr.sm, "ensure_loaded", lambda: (True, None))
+    monkeypatch.setattr(asr.sm, "master_info", lambda: {"rowCount": 2})
+    monkeypatch.setattr(asr.sm, "list_expiry_dates", lambda idx: list(monthlies))
+    monkeypatch.setattr(asr, "_ist_today", lambda: date(2026, 7, 8))
+    res = await asr.broker_expiries(index="BANKNIFTY")
+    assert res["data"]["currentWeekly"] == "2026-07-28"
+    assert not any(w.startswith("STALE_MASTER_SUSPECTED") for w in res["data"]["warnings"])

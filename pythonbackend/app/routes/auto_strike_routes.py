@@ -103,6 +103,10 @@ def _ladder_offsets(atm: int) -> list[int]:
     return [-200, -100, 0, 100, 200]
 
 
+# Structurally monthly-only indices (FYERS-confirmed; mirrors the refresh
+# script constant). Missing weeklies here is expected, never staleness.
+_MONTHLY_ONLY_INDICES = {"BANKNIFTY"}
+
 _LABELS = ["S1", "S2", "S3", "S4", "S5"]
 _ROLES = ["ITM2", "ITM1", "ATM", "OTM1", "OTM2"]
 
@@ -187,6 +191,17 @@ async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
         warnings.append("NO_FUTURE_WEEKLY: no expiry >= today in master.")
     elif next_weekly is None:
         warnings.append("NO_NEXT_WEEKLY: only one future expiry available.")
+    # Stale-master guard (EXP-ROLL follow-up): with nearest-expiry semantics a
+    # stale master (all weeklies expired, monthlies surviving) would silently
+    # serve a far monthly as "current weekly". Surface it loudly instead.
+    # BANKNIFTY is structurally monthly-only — expected, not staleness.
+    _future_weekly_contracts = sorted(d for d in weeklies_all if d >= today)
+    if idx not in _MONTHLY_ONLY_INDICES and future and not _future_weekly_contracts:
+        warnings.append(
+            "STALE_MASTER_SUSPECTED: no weekly contracts >= today in master — "
+            "currentWeekly is falling back to a monthly. Refresh the symbol master "
+            "(scripts/monthly_refresh_symbol_master.py --replace-active) and restart the backend."
+        )
 
     # monthly: current-month monthly if not passed, else next available monthly.
     future_monthlies = sorted(d for d in monthlies_all if d >= today)
