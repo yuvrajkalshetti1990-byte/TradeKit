@@ -35,6 +35,7 @@ def _isolate(tmp_path, monkeypatch):
     async def _no_orders():
         return []
     monkeypatch.setattr(live_models, "get_open_live_orders", _no_orders)
+    monkeypatch.setattr(live_models, "get_current_session_live_orders", _no_orders)
     orch.reset_for_tests()
     yield
     orch.reset_for_tests()
@@ -50,6 +51,7 @@ def _open_orders(monkeypatch, orders):
     async def _fn():
         return orders
     monkeypatch.setattr(live_models, "get_open_live_orders", _fn)
+    monkeypatch.setattr(live_models, "get_current_session_live_orders", _fn)
 
 
 # ── Rejections ───────────────────────────────────────────────────────────────────
@@ -88,6 +90,7 @@ def test_reject_when_order_state_unknown_fail_closed(monkeypatch):
     async def _boom():
         raise RuntimeError("db down")
     monkeypatch.setattr(live_models, "get_open_live_orders", _boom)
+    monkeypatch.setattr(live_models, "get_current_session_live_orders", _boom)
     with pytest.raises(orch.ModeSwitchRejected) as ei:
         asyncio.run(orch.request_selected_mode("PAPER", index="NIFTY"))
     assert "LIVE_ORDER_STATE_UNKNOWN" in ei.value.reasons
