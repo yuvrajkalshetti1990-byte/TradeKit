@@ -348,7 +348,7 @@ def _resolve_expiry(
         return None, _err("NO_EXPIRY_AVAILABLE", f"No option expiries in symbol master for {idx}.")
 
     today = _ist_today()
-    weeklies_all, monthlies_all = _classify_expiries(all_expiries)
+    _, monthlies_all = _classify_expiries(all_expiries)
     future_monthlies = sorted(d for d in monthlies_all if d >= today)
     # Trading-expiry semantics (EXP-ROLL, 2026-07-08): CURRENT_WEEKLY means "the
     # expiry an intraday weekly trader trades TODAY" = the NEAREST future expiry.
