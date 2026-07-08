@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -164,6 +164,21 @@ async def _apply_and_start(index: str, selection: dict[str, Any], today: str) ->
     config = StrategyConfig.load_from_disk(idx)
     config.execution_mode = "PAPER"  # PAPER-only, always
     applied = _apply_strikes_to_config(config, selection.get("strikes", []))
+    # EXP-ROLL (2026-07-08): the selection's resolved expiry (CURRENT_WEEKLY =
+    # nearest future expiry; the monthly contract during the monthly-expiry
+    # week) is applied to config alongside the strikes, so the expiry rolls
+    # forward automatically every session — no manual date entry. Fail-open:
+    # a missing/invalid expiry leaves the saved config value unchanged.
+    _exp_raw = selection.get("expiry")
+    if _exp_raw:
+        try:
+            _exp = date.fromisoformat(str(_exp_raw).strip())
+            config.expiry_dd, config.expiry_mm, config.expiry_yy = _exp.day, _exp.month, _exp.year % 100
+            logger.info(f"AUTO_EXPIRY_APPLIED | index={index} | expiry={_exp.isoformat()}")
+        except ValueError:
+            logger.warning(f"AUTO_EXPIRY_INVALID | index={index} | expiry={_exp_raw!r} | config expiry unchanged")
+    else:
+        logger.warning(f"AUTO_EXPIRY_MISSING | index={index} | selection had no expiry | config expiry unchanged")
     config.save_to_disk()
 
     if runner is not None and getattr(runner.state, "engine_running", False):

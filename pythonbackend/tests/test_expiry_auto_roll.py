@@ -1,0 +1,136 @@
+"""EXP-ROLL (2026-07-08) — internal expiry management.
+
+1. Trading-expiry semantics: CURRENT_WEEKLY = nearest future expiry. In the
+   monthly-expiry week the nearest expiry IS the monthly contract, so the
+   monthly is auto-selected (previously skipped to next month's first weekly).
+   Monthly-only indices (BANKNIFTY) resolve instead of erroring.
+2. The 09:08 auto-apply writes the selection's expiry into the saved config
+   (previously only strikes were applied — the config expiry never rolled,
+   which is how it got stuck on an expired date).
+"""
+from __future__ import annotations
+
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+import app.routes.auto_strike_routes as asr
+import app.services.auto_schedule as sch
+
+
+# NIFTY-like master: Tuesday weeklies; monthly = last expiry of each month.
+# July 2026: weeklies 07,14,21 + monthly 28. August: 04,11,18 + monthly 25.
+_EXPIRIES = [
+    date(2026, 7, 7), date(2026, 7, 14), date(2026, 7, 21), date(2026, 7, 28),
+    date(2026, 8, 4), date(2026, 8, 11), date(2026, 8, 18), date(2026, 8, 25),
+    date(2026, 12, 29),  # far quarterly/LEAP-style monthly
+]
+
+
+def _resolve(monkeypatch, today: date, mode: str, expiries=None, custom=None):
+    monkeypatch.setattr(asr.sm, "list_expiry_dates", lambda idx: list(expiries or _EXPIRIES))
+    monkeypatch.setattr(asr, "_ist_today", lambda: today)
+    return asr._resolve_expiry("NIFTY", mode, custom)
+
+
+def test_normal_week_picks_current_weekly(monkeypatch):
+    d, err = _resolve(monkeypatch, date(2026, 7, 8), "CURRENT_WEEKLY")
+    assert err is None and d == date(2026, 7, 14)
+
+
+def test_monthly_week_picks_the_monthly_contract(monkeypatch):
+    """Jul 22–28 (after the 21st weekly): nearest expiry is the Jul-28 monthly.
+    The old classification-based logic skipped to Aug 4 — wrong for an
+    intraday weekly trader."""
+    d, err = _resolve(monkeypatch, date(2026, 7, 22), "CURRENT_WEEKLY")
+    assert err is None and d == date(2026, 7, 28)
+
+
+def test_expiry_day_itself_still_selects_that_expiry(monkeypatch):
+    d, err = _resolve(monkeypatch, date(2026, 7, 14), "CURRENT_WEEKLY")
+    assert err is None and d == date(2026, 7, 14)
+
+
+def test_next_weekly_is_second_nearest_across_monthly_boundary(monkeypatch):
+    # From Jul 22: nearest = Jul 28 (monthly), next = Aug 4 (weekly).
+    d, err = _resolve(monkeypatch, date(2026, 7, 22), "NEXT_WEEKLY")
+    assert err is None and d == date(2026, 8, 4)
+
+
+def test_monthly_only_index_resolves_instead_of_erroring(monkeypatch):
+    """BANKNIFTY has no weeklies — CURRENT_WEEKLY must resolve to the nearest
+    monthly (previously NO_EXPIRY_AVAILABLE)."""
+    monthlies_only = [date(2026, 7, 28), date(2026, 8, 25), date(2026, 9, 29)]
+    d, err = _resolve(monkeypatch, date(2026, 7, 8), "CURRENT_WEEKLY", expiries=monthlies_only)
+    assert err is None and d == date(2026, 7, 28)
+
+
+def test_monthly_mode_unchanged(monkeypatch):
+    d, err = _resolve(monkeypatch, date(2026, 7, 8), "MONTHLY")
+    assert err is None and d == date(2026, 7, 28)
+
+
+def test_no_future_expiry_still_errors(monkeypatch):
+    d, err = _resolve(monkeypatch, date(2031, 1, 1), "CURRENT_WEEKLY")
+    assert d is None and err["errorCode"] == "NO_EXPIRY_AVAILABLE"
+
+
+# ── auto-apply writes expiry into config ─────────────────────────────────────
+
+class _FakeConfig:
+    def __init__(self):
+        self.execution_mode = "PAPER"
+        self.expiry_dd, self.expiry_mm, self.expiry_yy = 7, 7, 26  # stale
+        self.saved = False
+        self.strikes = []
+        self.index = SimpleNamespace(value="NIFTY")
+
+    def save_to_disk(self):
+        self.saved = True
+
+
+@pytest.mark.asyncio
+async def test_apply_and_start_rolls_config_expiry(monkeypatch):
+    cfg = _FakeConfig()
+    from app.strategy.config import StrategyConfig
+    monkeypatch.setattr(StrategyConfig, "load_from_disk", classmethod(lambda cls, idx: cfg))
+    monkeypatch.setattr(sch, "_apply_strikes_to_config", lambda c, s: 5)
+
+    from app.runtime import registry
+    started = {}
+    async def _fake_start(config):
+        started["config"] = config
+        return SimpleNamespace(state=SimpleNamespace(is_warming_up=False))
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+    monkeypatch.setattr(registry, "start_runner", _fake_start)
+    monkeypatch.setattr(sch.sm, "mark_applied", _async_noop)
+
+    await sch._apply_and_start(
+        "NIFTY", {"strikes": [1, 2, 3, 4, 5], "expiry": "2026-07-14"}, "2026-07-09")
+
+    assert (cfg.expiry_dd, cfg.expiry_mm, cfg.expiry_yy) == (14, 7, 26)
+    assert cfg.saved and started["config"] is cfg
+
+
+@pytest.mark.asyncio
+async def test_apply_and_start_missing_expiry_fails_open(monkeypatch):
+    """No expiry in the selection → config expiry untouched (never corrupted)."""
+    cfg = _FakeConfig()
+    from app.strategy.config import StrategyConfig
+    monkeypatch.setattr(StrategyConfig, "load_from_disk", classmethod(lambda cls, idx: cfg))
+    monkeypatch.setattr(sch, "_apply_strikes_to_config", lambda c, s: 5)
+
+    from app.runtime import registry
+    async def _fake_start(config):
+        return SimpleNamespace(state=SimpleNamespace(is_warming_up=False))
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+    monkeypatch.setattr(registry, "start_runner", _fake_start)
+    monkeypatch.setattr(sch.sm, "mark_applied", _async_noop)
+
+    await sch._apply_and_start("NIFTY", {"strikes": [1, 2, 3, 4, 5]}, "2026-07-09")
+    assert (cfg.expiry_dd, cfg.expiry_mm, cfg.expiry_yy) == (7, 7, 26)
+
+
+async def _async_noop(*a, **k):
+    return None

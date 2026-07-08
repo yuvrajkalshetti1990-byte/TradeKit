@@ -175,17 +175,18 @@ async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
     today = _ist_today()
     weeklies_all, monthlies_all = _classify_expiries(all_expiries)
 
-    future = [d for d in all_expiries if d >= today]
+    future = sorted(d for d in all_expiries if d >= today)
     warnings: list[str] = []
 
-    # currentWeekly: nearest weekly expiry >= today.
-    future_weeklies = sorted(d for d in weeklies_all if d >= today)
-    current_weekly = future_weeklies[0] if future_weeklies else None
-    next_weekly = future_weeklies[1] if len(future_weeklies) > 1 else None
+    # currentWeekly: nearest expiry >= today (trading-expiry semantics, EXP-ROLL).
+    # In the monthly-expiry week this is the monthly contract itself — consistent
+    # with _resolve_expiry so the preview and this display can never disagree.
+    current_weekly = future[0] if future else None
+    next_weekly = future[1] if len(future) > 1 else None
     if current_weekly is None:
-        warnings.append("NO_FUTURE_WEEKLY: no weekly expiry >= today in master.")
+        warnings.append("NO_FUTURE_WEEKLY: no expiry >= today in master.")
     elif next_weekly is None:
-        warnings.append("NO_NEXT_WEEKLY: only one future weekly expiry available.")
+        warnings.append("NO_NEXT_WEEKLY: only one future expiry available.")
 
     # monthly: current-month monthly if not passed, else next available monthly.
     future_monthlies = sorted(d for d in monthlies_all if d >= today)
@@ -333,18 +334,24 @@ def _resolve_expiry(
 
     today = _ist_today()
     weeklies_all, monthlies_all = _classify_expiries(all_expiries)
-    future_weeklies = sorted(d for d in weeklies_all if d >= today)
     future_monthlies = sorted(d for d in monthlies_all if d >= today)
+    # Trading-expiry semantics (EXP-ROLL, 2026-07-08): CURRENT_WEEKLY means "the
+    # expiry an intraday weekly trader trades TODAY" = the NEAREST future expiry.
+    # In the monthly-expiry week the nearest expiry IS the monthly contract (NSE
+    # lists no separate weekly that week), so the monthly is auto-selected —
+    # previously this skipped ahead to next month's first weekly. Also fixes
+    # monthly-only indices (BANKNIFTY), which previously errored here.
+    future_all = sorted(d for d in all_expiries if d >= today)
 
     if mode == "CURRENT_WEEKLY":
-        if not future_weeklies:
-            return None, _err("NO_EXPIRY_AVAILABLE", f"No current weekly expiry >= today for {idx}.")
-        return future_weeklies[0], None
+        if not future_all:
+            return None, _err("NO_EXPIRY_AVAILABLE", f"No expiry >= today for {idx}.")
+        return future_all[0], None
 
     if mode == "NEXT_WEEKLY":
-        if len(future_weeklies) < 2:
-            return None, _err("NO_EXPIRY_AVAILABLE", f"No next weekly expiry available for {idx}.")
-        return future_weeklies[1], None
+        if len(future_all) < 2:
+            return None, _err("NO_EXPIRY_AVAILABLE", f"No next expiry available for {idx}.")
+        return future_all[1], None
 
     # MONTHLY
     current_month_monthly = next(
