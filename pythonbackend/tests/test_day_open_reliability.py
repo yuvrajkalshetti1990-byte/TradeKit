@@ -62,6 +62,8 @@ def _fake_runner(strikes: dict):
 async def _snapshot_live(monkeypatch, strike: StrikeState) -> dict:
     runner = _fake_runner({StrikeLabel.S3: strike})
     monkeypatch.setattr(sr, "get_runner", lambda idx: runner)
+    import app.services.snapshot_service as _snap_mod
+    monkeypatch.setattr(_snap_mod, "get_runner", lambda idx: runner)  # Phase 8: snapshot assembly consumes it here
     monkeypatch.setattr(sr, "is_market_open", lambda: False)  # skip fyers spot calls
     resp = await sr.get_table_snapshot(index="NIFTY")
     return resp["data"]["strikes"][0]
@@ -152,6 +154,8 @@ async def test_regime_and_ttype_unchanged_for_unconfirmed_open(monkeypatch):
 async def _snapshot_offline(monkeypatch, data_row: dict) -> dict:
     import db.models as dbm
     monkeypatch.setattr(sr, "get_runner", lambda idx: None)
+    import app.services.snapshot_service as _snap_mod
+    monkeypatch.setattr(_snap_mod, "get_runner", lambda idx: None)  # Phase 8: snapshot assembly consumes it here
 
     async def _load_last(*a, **k):
         return ("2026-06-16", [{"strike_price": 24050.0, "data": data_row}])
