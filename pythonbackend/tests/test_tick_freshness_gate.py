@@ -172,7 +172,11 @@ async def test_snapshot_exposes_tickstale_and_mtmtrusted(monkeypatch):
     st.tick_stale = True
     runner = _snapshot_runner(st, mtm_trusted=False)
     monkeypatch.setattr(sr, "get_runner", lambda idx: runner)
+    import app.services.snapshot_service as _snap_mod
+    monkeypatch.setattr(_snap_mod, "get_runner", lambda idx: runner)  # Phase 8: snapshot assembly consumes it here
     monkeypatch.setattr(sr, "is_market_open", lambda: False)
+    import app.services.snapshot_service as _snap_mod2
+    monkeypatch.setattr(_snap_mod2, "is_market_open", lambda: False)
     resp = await sr.get_table_snapshot(index="NIFTY")
     assert resp["data"]["mtmTrusted"] is False
     assert resp["data"]["strikes"][0]["tickStale"] is True

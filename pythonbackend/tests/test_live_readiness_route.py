@@ -62,7 +62,8 @@ def test_broker_routing_still_blocks_live():
 
 
 def test_status_execution_mode_is_backend_sourced_not_hardcoded_live():
-    src = (_BACKEND / "app/routes/strategy_routes.py").read_text()
+    # Phase 8: snapshot assembly moved to services/snapshot_service (thin routes)
+    src = (_BACKEND / "app/services/snapshot_service.py").read_text()
     # live runner path reads execution_mode from config (default PAPER), never hardcodes LIVE
     assert 'getattr(runner.config, "execution_mode", "PAPER")' in src
     assert '"executionMode":          "LIVE"' not in src
