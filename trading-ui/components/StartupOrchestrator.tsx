@@ -1,5 +1,6 @@
 'use client';
 
+import { usePolling } from '@/hooks/usePolling';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
@@ -122,10 +123,9 @@ const StartupOrchestrator = ({
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Poll execution mode every 4 seconds ────────────────────────────────
-  useEffect(() => {
-    const iv = setInterval(fetchExecMode, 4000);
-    return () => clearInterval(iv);
-  }, [fetchExecMode]);
+  // Phase 10: shared hook; immediate:false — initial fetch is owned by the
+  // mount effect above (interval-only semantics preserved).
+  usePolling(fetchExecMode, 4000, { immediate: false, deps: [fetchExecMode] });
 
   // ── OAuth: open Fyers in new tab + poll for callback ─────────────────
   const openFyersLogin = async () => {
@@ -311,9 +311,9 @@ const StartupOrchestrator = ({
   };
 
   // ── Poll engine while running ────────────────────────────────────────
-  useEffect(() => {
-    if (!['WARMING_UP', 'STARTING', 'READY'].includes(status.state)) return;
-    const iv = setInterval(async () => {
+  // Phase 10: shared hook; immediate:false + enabled mirror the original
+  // guard-and-interval-only semantics exactly.
+  usePolling(async () => {
       try {
         const res = await fetch(`/api/v1/strategy/status?index=${selectedIndex}`);
         if (!res.ok) return;
@@ -330,9 +330,11 @@ const StartupOrchestrator = ({
           ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}`, executionMode: d.executionMode }
           : { state: 'READY', message: 'Ready for Market', details: `${d.index} Active | ${d.regime || 'WAIT'}`, executionMode: d.executionMode });
       } catch (_) {}
-    }, 2000);
-    return () => clearInterval(iv);
-  }, [status.state, selectedIndex, onStatusChange]);
+  }, 2000, {
+    immediate: false,
+    enabled: ['WARMING_UP', 'STARTING', 'READY'].includes(status.state),
+    deps: [status.state, selectedIndex, onStatusChange],
+  });
 
   // ── Derived ──────────────────────────────────────────────────────────
   const isLoading  = status.state === 'LOADING';

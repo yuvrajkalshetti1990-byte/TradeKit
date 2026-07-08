@@ -1,5 +1,6 @@
 'use client'
 
+import { usePolling } from '@/hooks/usePolling';
 import React, { useCallback, useEffect, useState } from 'react';
 
 // ── Types ────────────────────────────────────────────────────────────────
@@ -354,10 +355,8 @@ const BrokerRoutingSettings = () => {
   }, [loadAll]);
 
   // Keep the readiness summary live so Overall always matches backend (5s poll).
-  useEffect(() => {
-    const id = setInterval(refreshLive, REFRESH_MS);
-    return () => clearInterval(id);
-  }, [refreshLive]);
+  // Phase 10: shared hook; immediate:false — loadAll() above owns the initial load.
+  usePolling(refreshLive, REFRESH_MS, { immediate: false, deps: [refreshLive] });
 
   // Detect zerodha_callback from Kite OAuth callback redirect.
   // Backend stores the raw request_token and forwards only an opaque callback_id here.

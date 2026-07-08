@@ -1,5 +1,6 @@
 'use client'
 
+import { usePolling } from '@/hooks/usePolling';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 
 interface ChartCandle {
@@ -183,17 +184,12 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
   useEffect(() => { setMounted(true); }, []);
 
   // Countdown to next 3-min candle close
-  useEffect(() => {
-    if (!mounted) return;
-    const update = () => {
-      const now = new Date();
-      const elapsed = (now.getMinutes() % 3) * 60 + now.getSeconds();
-      setCountdown(180 - (elapsed % 180));
-    };
-    update();
-    const interval = setInterval(update, 1000);
-    return () => clearInterval(interval);
-  }, [mounted]);
+  // Phase 10: shared polling hook — identical semantics (immediate + 1s while mounted).
+  usePolling(() => {
+    const now = new Date();
+    const elapsed = (now.getMinutes() % 3) * 60 + now.getSeconds();
+    setCountdown(180 - (elapsed % 180));
+  }, 1000, { enabled: mounted });
 
   const fetchChartData = useCallback(async () => {
     setLoading(true);

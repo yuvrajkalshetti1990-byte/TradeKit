@@ -1,5 +1,6 @@
 'use client'
 
+import { usePolling } from '@/hooks/usePolling';
 import React, { useState, useEffect, useCallback } from 'react';
 
 interface StrikeState {
@@ -84,12 +85,8 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
     }
   }, []);
 
-  useEffect(() => {
-    if (!mounted) return;
-    fetchState();
-    const interval = setInterval(fetchState, 3000);
-    return () => clearInterval(interval);
-  }, [mounted, fetchState]);
+  // Phase 10: shared polling hook — identical semantics (immediate + 3s while mounted).
+  usePolling(fetchState, 3000, { enabled: mounted, deps: [fetchState] });
 
   const handleBook = useCallback(async (tradeId: string, label: string) => {
     if (bookingId) return;
