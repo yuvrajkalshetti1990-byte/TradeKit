@@ -42,6 +42,19 @@ _EXP = dict(yy=26, mm=6, dd=23)            # weekly NIFTY expiry used for symbol
 _K = 23900.0
 
 
+@pytest.fixture(autouse=True)
+def _stub_save_strike_state(monkeypatch):
+    """LIVE-23: confirmed acquisitions now persist immediately via
+    db.models.save_strike_state. Stub it — these tests assert acquisition/authority
+    behavior only; persistence ownership is proven in
+    tests/test_live23_day_open_persistence.py."""
+    import db.models as db_models
+
+    async def _noop_save(strike_price, state_dict, date_str=""):
+        return None
+    monkeypatch.setattr(db_models, "save_strike_state", _noop_save)
+
+
 def _syms() -> tuple[str, str]:
     ce = build_fyers_symbol("NIFTY", _K, "CE", _EXP["yy"], _EXP["mm"], _EXP["dd"])
     pe = build_fyers_symbol("NIFTY", _K, "PE", _EXP["yy"], _EXP["mm"], _EXP["dd"])
