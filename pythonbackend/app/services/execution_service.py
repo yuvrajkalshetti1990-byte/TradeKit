@@ -158,12 +158,15 @@ class ExecutionService:
         # LIVE-15 — read the MANAGED M2 proof only. NO network egress at submit time and
         # NO ensure_fresh() here (that refreshes over the network); freshness is owned by
         # the readiness route + orchestrator. Deterministic submit latency, fail-closed.
-        facts = collect_runtime_readiness_facts(runner=self._runner)
-        # LIVE-21 — forced entry relaxes ONLY day_open_ok. All other facts unchanged.
-        day_open_ok_for_gate = True if is_forced_entry else facts["day_open_ok"]
+        # LIVE-22 — context-aware fact selection lives in the collector (single
+        # fact authority): for forced entries it returns tick-authority
+        # market_data_fresh and the LIVE-21 day_open_ok relaxation. This method
+        # forwards context and evaluates — it selects nothing itself.
+        facts = collect_runtime_readiness_facts(
+            runner=self._runner, is_forced_entry=is_forced_entry)
         verdict = await evaluate_live_readiness(
             market_data_fresh=facts["market_data_fresh"],
-            day_open_ok=day_open_ok_for_gate,
+            day_open_ok=facts["day_open_ok"],
             static_ipv4_ok=facts["static_ipv4_ok"],
         )
         allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
@@ -172,10 +175,10 @@ class ExecutionService:
         if not allowed:
             logger.warning(
                 "LIVE entry blocked | reasons=%s | forced=%s | runtimeFacts: "
-                "marketDataFresh=%s dayOpenOk=%s(gate=%s) staticIpv4Ok=%s | "
+                "marketDataFresh=%s dayOpenOk=%s staticIpv4Ok=%s | "
                 "rawBlockers=%s | factEvidence=%s",
                 reasons, is_forced_entry, facts["market_data_fresh"],
-                facts["day_open_ok"], day_open_ok_for_gate, facts["static_ipv4_ok"],
+                facts["day_open_ok"], facts["static_ipv4_ok"],
                 raw_blockers, facts.get("evidence"),
             )
         return allowed, reasons
