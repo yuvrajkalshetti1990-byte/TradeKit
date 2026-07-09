@@ -336,8 +336,10 @@ class ExecutionService:
         transmit-only readiness (LIVE-13 P0) so an open position is never trapped by
         entry-grade conditions (stale market data, day-open, risk, in-flight, ...).
 
-        LIVE-21 — ``is_forced_entry`` is forwarded to the ENTRY readiness gate only
-        (EXIT path unaffected). It relaxes solely the day_open_ok fact (see
+        LIVE-22 — ``is_forced_entry`` is forwarded to the ENTRY readiness gate only
+        (EXIT path unaffected). Context-aware fact selection lives entirely in
+        collect_runtime_readiness_facts: for forced entries it relaxes day_open_ok
+        and derives market_data_fresh from tick receive ages (see
         ``_readiness_ok``)."""
         if str(intent).upper() == "EXIT":
             ok, blockers = await self._exit_readiness_ok()
