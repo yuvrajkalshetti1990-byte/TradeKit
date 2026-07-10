@@ -422,3 +422,33 @@ Until then, `broker_registry.update_routing()` rejects LIVE and
 
 Each phase is independently reviewed; none unblocks LIVE until LIVE-7 with all
 gates green and explicit user enablement.
+
+---
+
+## 16. Execution identity, timeline & recovery (LIVE-24, additive)
+
+See `EXECUTION.md`, ADR-007, ADR-008 for the full contract. Summary of the
+additive guarantees:
+
+- **execution_id** — one uuid per LIVE strategy action, minted ONCE in
+  `ExecutionService._live_entry` (second sanctioned mint: broker-truth recovery).
+  Threaded onto `trades.execution_id`, `live_orders.execution_id`,
+  `broker_fills.execution_id`, and `execution_events`. Exit reads it back; never
+  regenerates (legacy NULL → `EXECUTION_ID_MISSING_LEGACY`, exit still proceeds).
+- **Broker-ACK ownership (24A)** — the trades row is created ONLY after BOTH legs
+  are ACKNOWLEDGED; no `broker_fills`/position write precedes ACK; trade-row
+  failure after ACK flattens + halts (unchanged behaviour, now asserted).
+- **execution_events** — NEW append-only table, distinct from `live_order_events`.
+  Single writer `emit_execution_event` (idempotent for unique lifecycle stages).
+- **Consistency validator (24D)** — DETECT-ONLY post-ACK; raises `ConsistencyError`
+  (surfaced, never acted on). Fills are not required at entry-ACK time.
+- **Broker-truth recovery (24F)** — consumes the DETECT-ONLY reconciliation report
+  (which is unchanged): adopt broker orphans into new rows; mark local orphans
+  `ORPHANED` + FAILED. Gated `LIVE_TRUTH_RECOVERY_ENABLED`. No broker mutation.
+- **Transient auto-unblock (24E)** — `403`/session/capability blocks auto-clear on
+  broker-health recovery (`AUTO_UNBLOCKED`); no order is ever replayed. PERMANENT
+  (in-flight UNKNOWN / recon mismatch) blocks stay manual.
+- **PAPER** — byte-identical; PAPER trades carry `execution_id=NULL`.
+- **DB schema** — additive columns + one new append-only table + indexes, all
+  idempotent (mirrors the `_ADDITIVE_COLUMNS` pattern). No existing column/row
+  semantics change.

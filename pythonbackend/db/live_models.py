@@ -32,6 +32,7 @@ from uuid import uuid4
 from db.live_schema import (  # noqa: F401
     BROKER_FILLS_DDL, LIVE_ORDERS_DDL, LIVE_ORDER_EVENTS_DDL,
     LIVE_RECONCILIATION_EVENTS_DDL, LIVE_RECONCILIATION_STATE_DDL,
+    EXECUTION_EVENTS_DDL,
     LIVE_TABLE_DDL, _ADDITIVE_COLUMNS, LIVE_INDEX_DDL,
     _add_missing_columns, apply_live_schema,
 )
@@ -127,8 +128,8 @@ async def insert_broker_fill(fill: dict[str, Any]) -> str:
                 execution_account_id, broker_order_id, broker_fill_id, broker_trade_id,
                 broker_symbol, canonical_instrument_json, side, transaction_type,
                 fill_qty, fill_price, fill_time, brokerage, taxes, source,
-                raw_payload_json, raw_fill_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                raw_payload_json, raw_fill_json, execution_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 row_id,
                 fill.get("trade_id"),
@@ -151,6 +152,7 @@ async def insert_broker_fill(fill: dict[str, Any]) -> str:
                 fill.get("source", "BROKER"),
                 raw_fill,
                 raw_fill,
+                fill.get("execution_id"),
                 fill.get("created_at") or _now_iso(),
             ),
         )
@@ -291,12 +293,13 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                (id, trade_id, execution_broker, execution_account_id,
                 canonical_instrument_json, broker_symbol, broker_instrument_token,
                 broker_order_id, broker_exchange_order_id, client_order_id,
-                correlation_id, straddle_group_id, order_side, transaction_type, order_type,
+                correlation_id, straddle_group_id, execution_id, order_side,
+                transaction_type, order_type,
                 product_type, validity, requested_qty, filled_qty, pending_qty,
                 avg_fill_price, last_fill_price, status, broker_status,
                 broker_rejection_reason, submitted_at, acknowledged_at, filled_at,
                 cancelled_at, created_at, updated_at, raw_request_json, raw_response_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 row_id,
                 order.get("trade_id"),
@@ -310,6 +313,7 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                 order.get("client_order_id"),
                 order.get("correlation_id"),
                 order.get("straddle_group_id"),
+                order.get("execution_id"),
                 order.get("order_side"),
                 order.get("transaction_type"),
                 order.get("order_type"),
@@ -466,6 +470,167 @@ async def set_live_order_trade_id(live_order_id: str, trade_id: str) -> bool:
         )
         await db.commit()
         return (cur.rowcount or 0) > 0
+
+
+async def set_trade_execution_id(trade_id: str, execution_id: str) -> bool:
+    """LIVE-24 (24B) — stamp a strategy trades row with its execution_id (storage-only
+    additive UPDATE). Kept OFF the frozen db.models.save_trade path deliberately: the
+    trades INSERT/UPDATE there never references execution_id, so this additive UPDATE
+    is never overwritten. LIVE path only; PAPER trades stay execution_id=NULL. Returns
+    True when a row was updated."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            "UPDATE trades SET execution_id = ? WHERE trade_id = ?",
+            (execution_id, trade_id),
+        )
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
+async def get_trade_execution_id(trade_id: str) -> str | None:
+    """Read back the execution_id stamped on a trades row, or None (legacy/PAPER)."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT execution_id FROM trades WHERE trade_id = ?", (trade_id,)
+        ) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        return None
+    val = row[0] if not isinstance(row, dict) else row.get("execution_id")
+    return str(val) if val else None
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# LIVE-24 (24C) — execution timeline (append-only, execution_id-scoped)
+# ════════════════════════════════════════════════════════════════════════════
+# Single writer. Distinct from live_order_events (per-order audit). One row per
+# emitted lifecycle event; SEPARATE table (execution_events). Idempotent for the
+# unique lifecycle stages (skip-if-exists per (execution_id, event_type)); per-leg /
+# per-attempt events pass unique=False and carry leg/attempt in meta.
+
+# Lifecycle events that must occur at most ONCE per execution_id (skip-if-exists).
+_UNIQUE_EXECUTION_EVENTS = frozenset({
+    "REQUESTED", "READY", "BROKER_ACK", "TRADE_CREATED",
+    "POSITION_OPEN", "EXIT_REQUESTED", "EXIT_ACK", "POSITION_CLOSED",
+    "RECONCILED",
+})
+
+
+async def emit_execution_event(
+    execution_id: str | None, event_type: str,
+    meta: dict[str, Any] | None = None, *, unique: bool | None = None,
+) -> str | None:
+    """Append one execution-timeline row. The SINGLE writer for execution_events.
+
+    ``unique`` controls idempotency: when True (default for the lifecycle stages in
+    ``_UNIQUE_EXECUTION_EVENTS``), a row with the same (execution_id, event_type) is
+    NOT inserted twice — safe under retries. Per-leg/per-attempt events
+    (BROKER_SUBMIT, EXIT_*_LEG, etc.) should pass unique=False and include leg/attempt
+    in ``meta``. Returns the row id inserted, or None when skipped / execution_id is
+    missing. Never raises on a bad meta (falls back to a string)."""
+    if not execution_id:
+        return None
+    if unique is None:
+        unique = event_type in _UNIQUE_EXECUTION_EVENTS
+
+    try:
+        meta_json = json.dumps(meta) if meta is not None else None
+    except Exception:
+        meta_json = json.dumps({"repr": str(meta)})
+
+    from db.database import get_db_connection
+    async with get_db_connection() as db:
+        if unique:
+            async with db.execute(
+                "SELECT 1 FROM execution_events WHERE execution_id = ? AND event_type = ? LIMIT 1",
+                (execution_id, event_type),
+            ) as cur:
+                if await cur.fetchone() is not None:
+                    return None  # already emitted — skip-if-exists
+        cur = await db.execute(
+            "INSERT INTO execution_events (execution_id, event_type, ts, meta) "
+            "VALUES (?, ?, ?, ?)",
+            (execution_id, event_type, _now_iso(), meta_json),
+        )
+        await db.commit()
+        return str(cur.lastrowid)
+
+
+async def get_execution_events(execution_id: str) -> list[dict[str, Any]]:
+    """Read the ordered timeline for one execution_id (append order = id ASC)."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT * FROM execution_events WHERE execution_id = ? ORDER BY id ASC",
+            (execution_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+# ── LIVE-24 (24F) — broker-truth recovery DB helpers (recon path only) ───────
+async def mark_trade_orphaned(trade_id: str, *, reason: str | None = None) -> bool:
+    """Mark a strategy trade ORPHANED (LIVE-24 24F): the local trade is active but the
+    broker reports no matching position. Additive UPDATE only — status is a free-text
+    column (verified). NEVER touches the broker. Returns True if a row changed."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            "UPDATE trades SET status = 'ORPHANED' WHERE trade_id = ?", (trade_id,))
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
+async def find_live_orders_by_symbol(broker_symbol: str) -> list[dict[str, Any]]:
+    """Current-session live_orders for a broker_symbol (used to map a broker symbol
+    back to its strategy trade during local-orphan recovery)."""
+    return [o for o in await get_current_session_live_orders()
+            if str(o.get("broker_symbol")) == str(broker_symbol)]
+
+
+async def insert_recovered_trade(trade: dict[str, Any]) -> str:
+    """LIVE-24 (24F) — insert a minimal strategy trades row adopted from BROKER TRUTH
+    (POSITION_BROKER_ORPHAN). Copies broker-reported values EXACTLY; the NOT NULL
+    strategy columns that the broker cannot report use documented sentinels (0 /
+    'UNKNOWN'), never a fabricated market value. Stamped with the recovery
+    ``execution_id`` and ``source='BROKER_TRUTH_RECOVERY'``. Storage only — no broker
+    call. Returns the trade_id."""
+    from db.database import get_db_connection
+
+    trade_id = trade.get("trade_id") or f"RECOV_{uuid4().hex[:16]}"
+    now = _now_iso()
+    async with get_db_connection() as db:
+        await db.execute(
+            """INSERT INTO trades
+               (trade_id, index_name, strike_label, strike_price, direction,
+                option_type, entry_price, entry_time, lots, lot_size, status,
+                source, origin_type, date, execution_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                trade_id,
+                trade.get("index_name") or "UNKNOWN",
+                trade.get("strike_label") or "UNKNOWN",
+                float(trade.get("strike_price") or 0),
+                trade.get("direction") or "UNKNOWN",
+                trade.get("option_type") or "UNKNOWN",
+                float(trade.get("entry_price") or 0),
+                trade.get("entry_time") or now,
+                int(trade.get("lots") or 0),
+                trade.get("lot_size"),
+                trade.get("status") or "ACTIVE",
+                "BROKER_TRUTH_RECOVERY",
+                "RECOVERED",
+                trade.get("date") or now[:10],
+                trade.get("execution_id"),
+            ),
+        )
+        await db.commit()
+    return trade_id
 
 
 async def get_open_live_orders() -> list[dict[str, Any]]:

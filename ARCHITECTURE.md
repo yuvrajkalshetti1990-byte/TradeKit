@@ -687,3 +687,36 @@ main — treat before/after identity on the same tree as the binding gate.
 3. `pytest tests/` — no regressions vs §15.5 baseline (1140 pass / 1 known pre-existing fail).
 4. Engine-touching phases only: 4 golden-scenario SHA-256 replay cert + `python -m parity.test_restart_parity` + `tv_parity_diff` zero-FAIL where indicators are in blast radius.
 5. PR includes: blast radius, before/after architecture, dependency-graph delta, rollback plan (single-commit revert), and the §12 invariant table with statuses.
+
+---
+
+## 18. Execution ownership & broker-truth (LIVE-24)
+
+Additive to the LIVE execution model. Full detail: `pythonbackend/docs/EXECUTION.md`,
+ADR-007 (execution ownership), ADR-008 (broker truth).
+
+- **One execution identity.** `execution_id` (uuid) is minted ONCE in
+  `ExecutionService._live_entry` and threaded across `trades`, both `live_orders`
+  legs, `broker_fills`, and the `execution_events` timeline. Exit reads it back;
+  never regenerates. The only other mint is broker-truth recovery
+  (`source=BROKER_TRUTH_RECOVERY`).
+- **Position proxy = the trades row** (execution_id-keyed). No positions table.
+- **Broker-ACK ownership (24A).** The trades row is created ONLY after BOTH legs
+  ACKNOWLEDGED; ACK-then-trade-row-failure flattens + halts. No fills/position
+  write precedes ACK.
+- **Timeline.** New append-only `execution_events` table (separate from
+  `live_order_events`); single idempotent writer `emit_execution_event`.
+- **State machine (24G).** `app/services/execution_state.py` — pure transition map,
+  mirrors the LIVE_ORDER pattern; not merged with it.
+- **Validator (24D).** `execution_consistency_validator` — DETECT-ONLY post-ACK
+  cross-record check; raises `ConsistencyError`, never cancels/closes.
+- **Recovery (24F) + auto-unblock (24E).** `execution_truth_recovery` adopts broker
+  truth for orphans (gated `LIVE_TRUTH_RECOVERY_ENABLED`); transient submit blocks
+  (`403`/session/capability) auto-clear on broker-health recovery without replaying
+  any order. Reconciliation stays detect-only.
+- **PAPER byte-identical.** All LIVE-24 code lives on the LIVE side of the PAPER
+  short-circuit; PAPER rows carry `execution_id=NULL`.
+- **Schema deltas (additive/idempotent).** `trades.execution_id`,
+  `live_orders.execution_id`, `broker_fills.execution_id`, new `execution_events`
+  table, plus execution_id indexes. Tests:
+  `tests/test_live24_execution_consistency.py`.
