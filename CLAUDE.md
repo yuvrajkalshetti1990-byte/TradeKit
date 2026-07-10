@@ -4,7 +4,7 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 > Owner: Yuvi (Yuvraj Kalshetti) — yuvrajkalshetti1990@gmail.com
 > Style: Direct, no-fluff. Call out weak assumptions. Numbers only.
-> Last updated: 2026-07-06 (LIVE-21: context-aware execution readiness for forced entries)
+> Last updated: 2026-07-10 (LIVE-25: MarketOpenEntryService owns the market-open entry workflow)
 
 ---
 
@@ -263,11 +263,11 @@ Two entry paths exist. Readiness requirements differ by path. Never unify them.
 - Requires full candle/indicator pipeline: `day_open_confirmed=True`, `market_data_fresh`, static IP, broker session, kill switch, reconciliation, capability, risk limits.
 - `day_open_ok` gate enforced — ensures the 09:18 candle confirmed the open before a signal-triggered LIVE order is sent.
 
-**Forced/timed entry** (`ignore_logic=True`, tick loop, exact-time path at `config.short.start_time ± 7s`):
-- Does NOT require `day_open_confirmed`. The forced entry legitimately fires at 09:15:30, three minutes before the 09:18 candle can confirm `day_open`. Requiring `day_open_ok` here means a feature designed for market-open entries can never work in LIVE mode — a direct contradiction.
+**Forced/market-open entry** (`ignore_logic=True` — owned by `MarketOpenEntryService`, see §13.6):
+- Does NOT require `day_open_confirmed`. The forced entry legitimately fires at market open, minutes before the 09:18 candle can confirm `day_open`. Requiring `day_open_ok` here means a feature designed for market-open entries can never work in LIVE mode — a direct contradiction.
 - DOES require: `market_data_fresh`, static IP, broker session, kill switch, reconciliation, capability, risk limits, execution arm, operator authorization.
-- DOES require (at tick-loop level, before ExecutionService): `ce_session_tick_valid AND pe_session_tick_valid` (both legs have a real today-session tick, not yesterday's WS snapshot), tick freshness gate (CE/PE not older than 60s).
-- Entry price: `ce_first_session_ltp + pe_first_session_ltp` (first valid session tick per leg) — never candle data.
+- DOES require (before ExecutionService): `ce_session_tick_valid AND pe_session_tick_valid` (both legs have a real today-session tick, not yesterday's WS snapshot), tick freshness gate (CE/PE not older than 60s).
+- Entry price (LIVE-25, operator-approved 2026-07-10): live `ce_ltp + pe_ltp` at the execution moment — never candle data. (Supersedes the LIVE-21 `first_session_ltp` sum: with the bounded wait an entry can execute after the open, and a minutes-old first tick is not an honest fill basis. In LIVE the broker fill locks the real price via the poller regardless.)
 
 **Implementation** (LIVE-22, 2026-07-09 — supersedes the LIVE-21 location): `is_forced_entry` flag threaded through `execute_entry → _live_entry → _live_two_leg → _readiness_ok` and forwarded to `collect_runtime_readiness_facts(runner, is_forced_entry)` — ALL context-aware fact selection lives in the collector (single fact authority in `live_readiness.py`), not in ExecutionService. For forced entries the collector returns: `day_open_ok=True` (LIVE-21 relaxation, moved here) and `market_data_fresh` derived from TICK receive ages (youngest tick across subscribed symbols ≤ TICK_TRADE_BLOCK_SEC=60s) instead of the bar-derived `last_data_received_at` — because at 09:15:30 the first 3-min bar (09:18) cannot exist, so the bar timestamp is structurally None (this exact gap blocked the 2026-07-09 production forced entry with UNKNOWN_marketDataFresh). No ticks ever → None (fail-closed); stale ticks → False (blocked). Normal entries: collector output byte-identical to pre-LIVE-22. EXIT path unchanged. PAPER path unchanged.
 
@@ -276,6 +276,41 @@ Two entry paths exist. Readiness requirements differ by path. Never unify them.
 **Forced entry is one-shot per strike per session**: `strike.forced_entry_used=True` is set immediately when the window fires (or expires). After that, `can_enter_short/long` falls through to the normal `sell_cond` check — the checkbox does NOT block subsequent normal signal entries. A 2nd or 3rd trade on the same strike after the forced entry exits works on normal signal logic regardless of `ignore_logic` checkbox state.
 
 **Tests**: `pythonbackend/tests/test_live_forced_entry_readiness.py` — 12 tests (7 LIVE-21 gate-scoping + 5 LIVE-22 collector context-selection). Do not delete or skip.
+
+---
+
+## 13.6 MarketOpenEntryService (LIVE-25 — single owner of the market-open workflow)
+
+The forced-entry workflow was extracted from `TickProcessor._tick_update` into
+`app/strategy/market_open_entry_service.py`. One responsibility: execute the
+configured market-open straddle once valid CE+PE session ticks exist, then hand
+off to the existing entry path (`runner._execute_entry` → ExecutionService — the
+single execution boundary, unchanged). Do NOT re-add market-open timing or
+first-tick decision logic to TickProcessor.
+
+- **Arming**: at `config.<side>.start_time`, parsed INCLUDING seconds. (The removed
+  `_is_within_timed_entry_window` silently dropped seconds: a configured 09:15:40
+  armed a 09:15:00–09:15:07 window — one of the two reasons the 2026-07-10 production
+  forced entry never fired.)
+- **Bounded wait**: `MARKET_OPEN_TICK_WAIT_SEC = 120`. The service waits from
+  start_time for `ce/pe_session_tick_valid` and executes the moment both legs are
+  valid; at the deadline it expires loudly (`forced_entry_used=True` + decision
+  record). Supersedes the 7s window (`TIMED_ENTRY_WINDOW_SECONDS` removed): a slow
+  feed at open no longer permanently skips the entry, and the bound still prevents
+  late-session phantom entries.
+- **Ownership split**: TickProcessor keeps tick ingestion, freshness gates
+  (TICK_GATE), session-tick validity capture (shared with day-open — unchanged) and
+  delegates to the service after those gates pass. The service owns timing, waiting,
+  one-shot, permission (via frozen `can_enter_short/long` — consulted, never
+  reimplemented), time-exit block, and the handoff.
+- **Decision record**: every terminal outcome (ENTER / EXPIRED / BLOCKED_TIME_EXIT)
+  emits ONE structured `MARKET_OPEN_ENTRY_DECISION` line with the full fact set.
+  "Why didn't it enter" must always be answerable from this single line.
+- **Unchanged**: normal signal entries, exits, replay, restart, day-open anchors,
+  `forced_entry_used` one-shot semantics + persistence, all LIVE broker safety gates
+  (§13.5), PAPER path. Replay cert verified byte-identical before/after extraction.
+- **Tests**: `pythonbackend/tests/test_market_open_entry_service.py` (12 tests). Do
+  not delete or skip.
 
 ---
 
@@ -384,7 +419,7 @@ cd pythonbackend && python scratch/monitor_pnl.py        # tails trades every 30
 4. **No undocumented fallback logic.** No silent retries, no stale cache replay, no mock defaults. Existing documented fallback exceptions must not be expanded without approval. (The one documented, intentional exception — the unreachable `tick_high or tick_price` type-guard — is noted in Constants & Candle Facts.)
 5. **Engine must be deterministic.** Replay-safe, restart-safe, order-consistent.
 6. **ATM is always S3.** `is_atm = (label.value == "S3")` — never infer ATM from spot price rounding.
-7. **Execution readiness is context-aware for forced entries.** Normal signal entries require the candle/indicator pipeline to be ready (`day_open_confirmed`). Forced/timed entries (`ignore_logic=True`, exact-time path) require fresh session ticks and all LIVE broker safety gates, but do NOT require `day_open_confirmed` — they legitimately fire before the 09:18 candle. Do not add `day_open_confirmed` as a prerequisite for forced entries. Do not remove the `day_open_ok` gate for normal entries. Implemented (LIVE-22): `collect_runtime_readiness_facts(is_forced_entry=True)` performs ALL context-aware fact selection (day_open_ok relaxation + tick-authority market_data_fresh); `execution_service._readiness_ok` only forwards the flag and evaluates. Every broker-safety gate applies to both paths. Broker safety gates (kill switch, reconciliation, capability, risk, static IP, broker session, market-data freshness) always apply. See §13.5 for the complete rule.
+7. **Execution readiness is context-aware for forced entries.** Normal signal entries require the candle/indicator pipeline to be ready (`day_open_confirmed`). Forced/market-open entries (`ignore_logic=True`, owned by MarketOpenEntryService — LIVE-25, §13.6) require fresh session ticks and all LIVE broker safety gates, but do NOT require `day_open_confirmed` — they legitimately fire before the 09:18 candle. Do not add `day_open_confirmed` as a prerequisite for forced entries. Do not remove the `day_open_ok` gate for normal entries. Implemented (LIVE-22): `collect_runtime_readiness_facts(is_forced_entry=True)` performs ALL context-aware fact selection (day_open_ok relaxation + tick-authority market_data_fresh); `execution_service._readiness_ok` only forwards the flag and evaluates. Every broker-safety gate applies to both paths. Broker safety gates (kill switch, reconciliation, capability, risk, static IP, broker session, market-data freshness) always apply. See §13.5 for the complete rule.
 
 ---
 
@@ -413,7 +448,7 @@ The engine runs two concurrent loops after warmup:
 
 **Candle loop** (`_run_loop`) — aligned to the 3-min grid (e.g. wakes at 09:18:03, 09:21:03…). Fetches CE+PE history candles from Fyers, builds the synthetic straddle, runs the incremental indicator engine. **Sole authority for**: RSI, ROC, EMA, VWMA, VWAP, ADX, +DI, -DI, CHOP, Regime, T.MODE, T.TYPE, LEAD, Smart Exit, signal generation.
 
-**Tick loop** (`_tick_loop` / `_tick_update`) — 1-second interval, started by `_startup_routine()` after `is_ready_for_market=True`. Fetches CE+PE live quotes via `fetch_quotes(symbols, use_cache=False)` (cache bypassed so each 1s tick gets a real price). **Sole authority for**: Fixed SL, Fixed TGT, Trailing SL activation/distance, Smart SL Disable threshold, Time Exit, forced entry (`ignore_logic=True` exact-time path). Updates `strike.close / ce_close / pe_close` immediately. Does NOT call `update_indicators_incremental()` or `seed_recursive_state()`.
+**Tick loop** (`_tick_loop` / `_tick_update`) — 1-second interval, started by `_startup_routine()` after `is_ready_for_market=True`. Fetches CE+PE live quotes via `fetch_quotes(symbols, use_cache=False)` (cache bypassed so each 1s tick gets a real price). **Sole authority for**: Fixed SL, Fixed TGT, Trailing SL activation/distance, Smart SL Disable threshold, Time Exit, and delegating market-open forced entries to `MarketOpenEntryService` (LIVE-25, §13.6). Updates `strike.close / ce_close / pe_close` immediately. Does NOT call `update_indicators_incremental()` or `seed_recursive_state()`.
 
 **Candle vs tick authority boundary** — do not blur this:
 - Indicators → candle only
@@ -554,7 +589,7 @@ tradingUi-main 2/
 - **config.logic.chop_threshold** (default 61.8): wired to `classify_trade_type()` in `regime_engine.py` (parameter, not hardcode) and both call sites in `strategy_routes.py`. The 61.8 default preserves parity for parity tools that omit the argument.
 - **DayConfig (short.days / long.days)**: persisted via `to_dict()`/`from_dict()` in `strategy/config.py` (Session 9 fix). `is_enabled(weekday)` maps Python weekday int (0=Mon…4=Fri) to `mon`/`tue`/`wed`/`thu`/`fri` bool fields. Live call sites and `entry_engine.py` `day_enabled` parameter were already correct.
 - **config.long.adx_threshold** (entry filter): wired in live path and the backfill `can_enter_long()` call inside `_backfill_strikes()` (Session 9 fix). Do NOT confuse with the `15` / `20` ADX constants in `_calc_mode_str()` — those are Pine regime thresholds, not the entry filter.
-- **Tick layer — candle/tick authority split** (Session 12): `_tick_loop` starts after warmup (`is_ready_for_market=True`) via `asyncio.create_task`. It is cancelled in `stop()` before the main task. `_tick_update()` fetches CE+PE LTP via `fetch_quotes(symbols, use_cache=False)` — the `use_cache=False` is mandatory; the default 5s cache would reduce a 1Hz loop to effectively 0.2Hz. `tick_high / tick_low` on `StrikeState` are `float | None` (not `float`): `None` means "no valid quote received yet this bar". They are reset to `None` in both `daily_reset()` and `_update_strike_data()` (on each new candle). The exit engine receives `strike.tick_high or tick_price` / `strike.tick_low or tick_price` — the `or tick_price` fallback is unreachable in practice (options always have positive prices) but keeps the type checker clean. Forced entry (ignore_logic exact-time path) is also tick-authority: `can_enter_short()` / `can_enter_long()` are called from `_tick_update()` with `sell_cond=False` and `ignore_logic=True`; when `reason == "short_entry_ignore_logic"` / `"long_entry_ignore_logic"`, `forced_entry_used=True` is set before `_execute_entry()`. Log events: `TICK_WAITING_FOR_FIRST_QUOTE | strike=S?` (fires each second while no quote yet this bar), `TICK_FIRST_QUOTE_RECEIVED | strike=S? | ltp=...` (fires exactly once per bar per strike on first valid LTP), `TICK_EXIT_SHORT/LONG`, `TICK_FORCED_SHORT/LONG`.
+- **Tick layer — candle/tick authority split** (Session 12): `_tick_loop` starts after warmup (`is_ready_for_market=True`) via `asyncio.create_task`. It is cancelled in `stop()` before the main task. `_tick_update()` fetches CE+PE LTP via `fetch_quotes(symbols, use_cache=False)` — the `use_cache=False` is mandatory; the default 5s cache would reduce a 1Hz loop to effectively 0.2Hz. `tick_high / tick_low` on `StrikeState` are `float | None` (not `float`): `None` means "no valid quote received yet this bar". They are reset to `None` in both `daily_reset()` and `_update_strike_data()` (on each new candle). The exit engine receives `strike.tick_high or tick_price` / `strike.tick_low or tick_price` — the `or tick_price` fallback is unreachable in practice (options always have positive prices) but keeps the type checker clean. Market-open forced entry is tick-authority but OWNED by `MarketOpenEntryService` (LIVE-25, §13.6) — `_tick_update()` only delegates after the freshness gates; the service consults frozen `can_enter_short()` / `can_enter_long()` with `sell_cond=False` and `ignore_logic=True` and sets `forced_entry_used=True` before `_execute_entry()`. Log events: `TICK_WAITING_FOR_FIRST_QUOTE | strike=S?` (fires each second while no quote yet this bar), `TICK_FIRST_QUOTE_RECEIVED | strike=S? | ltp=...` (fires exactly once per bar per strike on first valid LTP), `TICK_EXIT_SHORT/LONG`, `MARKET_OPEN_ENTRY_DECISION` / `MARKET_OPEN_ENTRY_WAITING` (LIVE-25).
 - **save_operational_event() pre-existing bug** (unresolved): `strategy_runner.py` calls `save_operational_event()` with invalid kwargs `severity` and `metadata`. Non-blocking at runtime. Do not attempt to fix without explicit user instruction — the function signature is in a frozen file.
 - **`/api/v1/strategy/status` fields** (Session 13): `lastDataReceivedAt` (ISO string or `null`) — set exclusively in `_process_bar()`, once per 3-min candle; exposed via `get_state_summary()` in `trade_state.py`. `invariant_breach` (bool) — distinguishes unexpected halt from intentional stop; sourced via `getattr(runner, "invariant_breach", False)` in `runner.get_status()`. Both fields are present as `null`/`false` in the hardcoded "no runner" early-return in `strategy_routes.py`.
 - **`_sync_strike_state_from_db()` startup behavior** (Session 14 fix): P&L seeding (`state.daily.realized_pnl`, `state.account.realized_pnl`) now runs on **both** `CLEAN_START` and `CRASH_RECOVERY` — it is at the top of the `try` block before the CLEAN_START guard. The CLEAN_START guard only skips position rehydration (lSig, banked, active_trades restore). Prior behavior: P&L seeding was inside the CRASH_RECOVERY-only path, causing `DAY P&L = ₹0` after every clean stop+restart. Log: `REHYDRATION PNL SEEDED: realized=N | shorts=N | longs=N` fires on every startup; `CLEAN_START: position rehydration skipped.` fires on non-crash restarts.
@@ -578,7 +613,7 @@ tradingUi-main 2/
 - **QTP strike source** (Session 19): Hardcoded `strikesByIndex` const removed from `page.tsx`. QTP popup now fetches `GET /api/v1/strategy/config?index=<qtpIndex>` on open and on index change, builds `{ group: label, strikes: [price, price] }[]` from saved S1–S5 config. No hardcoded strike prices anywhere in QTP.
 - **Manual Closed Trades scope mismatch** (Session 19, known/audited): `GET /api/v1/manual-trades` returns ALL historical closed trades (no date filter in SQL). Frontend "Closed Trades (Session)" sums all of them. MTM `manual.realized` (`_get_manual_pnl`) filters by `entry_time[:10] == today`. Discrepancy = prior-day realized P&L included in frontend sum but excluded from MTM. Not a bug in MTM — the frontend "Session P&L" label is misleading (it shows all-time). Fix: filter `closedTrades` by today's `entry_time` in `OngoingTradesTable.tsx` before summing, or add `?date=today` to the API.
 - **BOOK button in AccountSummary P&L table** (Session 19): `AccountSummary.tsx` P&L table now has a BOOK column (last column). Handler: `POST /api/v1/strategy/trades/${tradeId}/book` with `{ index }` prop. Button shows for rows where `trade.isActive && trade.tradeId` (active strategy trades only); closed rows show `—`. `fetchLiveTrades` in `AccountSummary.tsx` is still hardcoded to `index=NIFTY` in both API calls (lines ~337, ~372) — `index` prop is not yet wired to the fetch; this is a known limitation, do NOT silently fix it without user instruction.
-- **TIMED_ENTRY_WINDOW_SECONDS = 7** (Session 19): Forced-entry ignore_logic bypass is gated to a 7-second window around `config.short.start_time`. `_is_within_timed_entry_window(now, start_time_str, window_seconds)` helper in `strategy_runner.py`. Prevents late-session phantom forced entries that would have fired throughout the session under the old 360s window.
+- **TIMED_ENTRY_WINDOW_SECONDS — REMOVED (LIVE-25)**: the Session-19 7-second window and its `_is_within_timed_entry_window` helper are gone. Market-open entry timing is owned by `MarketOpenEntryService` (`MARKET_OPEN_TICK_WAIT_SEC = 120`, start_time parsed including seconds) — see §13.6. The Session-19 goal (no late-session phantom forced entries) is preserved by the bounded deadline.
 - **`forced_entry_used` is a one-shot session flag — does NOT block subsequent normal signal entries** (LIVE-21 proof): `entry_engine.can_enter_short/long` (frozen) evaluates `ignore_logic and not forced_entry_used` FIRST. Once `forced_entry_used=True` (set immediately when the tick-loop window fires or expires), that branch is permanently dead for the strike. Subsequent calls from the candle loop with `sell_cond=True` fall through to `return True, "short_entry_allowed"` — normal behavior. `ignore_logic=True` in config does not prevent 2nd, 3rd, or later signal-driven entries. The checkbox only controls whether the FIRST entry requires a signal; after `forced_entry_used=True`, all entries require a real signal regardless of the checkbox state. Do NOT interpret `ignore_logic=True` as "always bypass signals" — it is "bypass the signal for the FIRST entry only, within the 7-second start-time window."
 - **09:15 provisional day_open anchor** (Session 19): If both CE and PE first-session ticks arrive within 5s of 09:15:00 IST, `strike.day_open` is seeded provisionally (`day_open_source="LIVE_TICK_0915_PROVISIONAL"`, `day_open_confirmed=False`). REST candle at 09:18 confirms or corrects it. `open` and `change` in `table-snapshot` are `None` (shown as `—` in UI) when `open_reliable=False`; `openReliable`, `dayOpenSource`, `dayOpenTimestamp`, `dayOpenConfirmed`, `dayOpenMismatch` are now fields in the snapshot response.
 

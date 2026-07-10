@@ -46,9 +46,9 @@ from app.strategy.entry_coordinator import EntryCoordinator
 from app.strategy.exit_coordinator import ExitCoordinator
 from app.strategy.tick_processor import TickProcessor
 from app.strategy.runner_policy import (  # noqa: F401  (re-exports; moved in Phase 7)
-    TIMED_ENTRY_WINDOW_SECONDS, TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
+    TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
     WS_RECONNECT_COOLDOWN_SEC, TICK_TRADE_BLOCK_SEC,
-    _configured_scope_labels, _is_within_timed_entry_window, is_label_allowed_for_direction,
+    _configured_scope_labels, is_label_allowed_for_direction,
 )
 from app.strategy.mtm_supervisor import MtmSupervisor, _make_mtm_default_state  # noqa: F401  (re-export: mtm_routes imports _make_mtm_default_state from here)
 from app.strategy.signal_engine import BarData, SignalResult

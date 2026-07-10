@@ -7,10 +7,7 @@ names, so existing importers (tests, routes) are unchanged.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
-
-from app.strategy.utils import MARKET_TZ
 
 _SCOPE_SLOTS = ("s1", "s2", "s3", "s4", "s5")
 
@@ -38,8 +35,6 @@ def is_label_allowed_for_direction(label_value: str, is_long: bool, config: Any)
         return True, "UNRESTRICTED"
     return bool(leg.scope.is_in_scope(label_value)), _configured_scope_labels(leg)
 
-TIMED_ENTRY_WINDOW_SECONDS: int = 7
-
 TICK_STALE_WARN_SEC: int = 30          # per-symbol "stale" warning threshold (matches health endpoint)
 
 WS_RECONNECT_STALE_SEC: int = 120      # all/majority subscribed stale beyond this → reconnect
@@ -48,18 +43,9 @@ WS_RECONNECT_COOLDOWN_SEC: int = 120   # minimum gap between reconnect attempts 
 
 TICK_TRADE_BLOCK_SEC: int = 60         # CE or PE tick older than this → freeze trading for that strike
 
-def _is_within_timed_entry_window(
-    now: datetime,
-    start_time_str: str,
-    window_seconds: int = TIMED_ENTRY_WINDOW_SECONDS,
-) -> bool:
-    """Return True only when *now* is at-or-after start_time_str and within
-    window_seconds of it.  Used exclusively to gate the ignore_logic bypass path;
-    normal signal entries are unaffected."""
-    ist = now.astimezone(MARKET_TZ) if now.tzinfo else now
-    clean = start_time_str.replace(":", "")
-    start_h, start_m = (int(clean[:2]), int(clean[2:4])) if len(clean) >= 4 else (9, 15)
-    now_secs = ist.hour * 3600 + ist.minute * 60 + ist.second
-    start_secs = start_h * 3600 + start_m * 60
-    return start_secs <= now_secs <= start_secs + window_seconds
+# The timed-entry window helper (_is_within_timed_entry_window,
+# TIMED_ENTRY_WINDOW_SECONDS=7) was REMOVED in LIVE-25: market-open entry timing
+# is owned exclusively by app/strategy/market_open_entry_service.py
+# (MarketOpenEntryService — arms at start_time incl. seconds, waits
+# MARKET_OPEN_TICK_WAIT_SEC for valid session ticks). No dual pipelines.
 

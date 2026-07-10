@@ -1,8 +1,10 @@
 """
 TickProcessor — Tick authority: the 1s tick loop, tick ingestion (incl. the broker-snapshot
-corruption guard), execution controls (fixed SL/TGT, trailing, time exit,
-forced entry window), row-level risk controls, tick freshness/health and the
-tick-feed watchdog. Candle/indicator work is FORBIDDEN here (authority split).
+corruption guard), execution controls (fixed SL/TGT, trailing, time exit),
+row-level risk controls, tick freshness/health and the tick-feed watchdog.
+Market-open (ignore_logic/forced) entries are OWNED by MarketOpenEntryService
+(LIVE-25) — this loop only delegates after the freshness gates pass.
+Candle/indicator work is FORBIDDEN here (authority split).
 
 Architecture modernization Phase 7 (ARCHITECTURE.md invariant I7).
 Extraction contract (behavior-preserving): method bodies moved VERBATIM from
@@ -23,14 +25,12 @@ import math
 from datetime import datetime
 from typing import Any
 
-from app.models.market_model import is_trading_session
-from app.strategy.entry_engine import can_enter_short, can_enter_long, is_in_session, can_long_start, can_short_start
 from app.strategy.exit_engine import check_short_exit, check_long_exit
+from app.strategy.market_open_entry_service import MarketOpenEntryService
 from app.strategy.runner_policy import (
-    TIMED_ENTRY_WINDOW_SECONDS, TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
-    WS_RECONNECT_COOLDOWN_SEC, TICK_TRADE_BLOCK_SEC, _is_within_timed_entry_window,
+    TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
+    WS_RECONNECT_COOLDOWN_SEC, TICK_TRADE_BLOCK_SEC,
 )
-from app.strategy.signal_engine import SignalResult
 from app.strategy.trade_state import update_floating_pnl
 from app.strategy.types import STRIKE_ORDER, StrikeLabel, TradeSource
 from app.strategy.utils import MARKET_TZ
@@ -60,7 +60,7 @@ class TickProcessor:
           - Track intra-bar high/low (tick_high / tick_low)
           - Evaluate Fixed SL, Fixed TGT, Trailing SL, Smart SL Disable, Time Exit
             against tick prices — fires exits immediately without waiting for candle close
-          - Fire exact-time forced entry when ignore_logic=True and time condition is met
+          - Delegate market-open (ignore_logic) entries to MarketOpenEntryService (LIVE-25)
 
         NOT allowed from tick path:
           - update_indicators_incremental()  — candle authority only
@@ -148,7 +148,6 @@ class TickProcessor:
         _update_strike_data() on 3-min close via _process_bar().
         """
         from app.strategy.data_engine import build_fyers_symbol
-        from app.models.market_model import is_trading_session
 
         # Phase B3 — tick path gates on MARKET-DATA readiness (WS subscribed), NOT
         # strategy warmup. This lets the 09:15 OPEN provisional anchor + Ignore Logic
@@ -203,9 +202,6 @@ class TickProcessor:
             self._r.day_reset()
             self._r.state.daily.date = today_str
 
-        session_active = is_in_session(now)
-        short_start_ok = can_short_start(now, self._r.config.short.start_time)
-        long_start_ok = can_long_start(now, self._r.config.long.start_time)
         # Session-open epoch: 09:15:00 IST today — used to validate that WS ticks
         # are from the current session, not the WS subscription snapshot (which carries
         # yesterday's LTP for options that haven't yet traded in today's session).
@@ -620,162 +616,14 @@ class TickProcessor:
                     await self._r._execute_exit(label, exit_result, TradeSource.LIVE, now)
                 continue  # don't also check entry this tick after exit evaluation
 
-            # --- Tick Forced Entry (ignore_logic exact-time path) ---
-            if strike.is_flat and not strike.forced_entry_used and session_active and is_trading_session(now) and not self._r._mtm_halted.get("account"):
-                # Session integrity guard: require both CE and PE to have received a tick
-                # from the current trading session before allowing any forced entry.
-                # Blocks entries that would use a WS subscription snapshot (yesterday's LTP)
-                # for a leg that hasn't yet traded today.
-                if not strike.ce_session_tick_valid or not strike.pe_session_tick_valid:
-                    logger.info(
-                        f"TICK_ENTRY_BLOCKED_STALE_LEG | strike={label.value} "
-                        f"| ce_valid={strike.ce_session_tick_valid} "
-                        f"| pe_valid={strike.pe_session_tick_valid} "
-                        f"| tick={tick_price:.2f} | time={now.strftime('%H:%M:%S')}"
-                    )
-                    continue
-
-                scope_ok_short = (
-                    self._r.config.short.scope.is_in_scope(label.value)
-                    if self._r.config.short.restrict_scope else True
-                )
-                scope_ok_long = (
-                    self._r.config.long.scope.is_in_scope(label.value)
-                    if self._r.config.long.restrict_scope else True
-                )
-
-                # Short forced entry: reuses frozen can_enter_short() — bypasses sell_cond
-                allowed_short, reason_short = can_enter_short(
-                    sell_cond=False,
-                    lSig=strike.lSig,
-                    lSigLong=strike.lSigLong,
-                    cnt_short=strike.cnt_short,
-                    short_en=self._r.config.short.enabled,
-                    strike_en=strike_cfg.enabled,
-                    max_short_trades=self._r.config.short.max_trades,
-                    restrict_scope=self._r.config.short.restrict_scope,
-                    scope_allowed=scope_ok_short,
-                    in_session=session_active,
-                    can_short_start=short_start_ok,
-                    day_enabled=self._r.config.short.days.is_enabled(now.weekday()),
-                    ignore_logic=self._r.config.short.ignore_logic,
-                    forced_entry_used=strike.forced_entry_used,
-                )
-                if reason_short == "short_entry_ignore_logic":
-                    if not _is_within_timed_entry_window(now, self._r.config.short.start_time):
-                        # Window expired: mark used so this fires once only, not every tick.
-                        strike.forced_entry_used = True
-                        logger.info(
-                            f"TIMED_ENTRY_SKIPPED [SHORT] | strike={label.value} "
-                            f"| reason=start_window_expired "
-                            f"| now={now.strftime('%H:%M:%S')} "
-                            f"| start={self._r.config.short.start_time} "
-                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
-                        )
-                    else:
-                        logger.info(
-                            f"TIMED_ENTRY_ALLOWED [SHORT] | strike={label.value} "
-                            f"| reason=ignore_logic_start_time "
-                            f"| now={now.strftime('%H:%M:%S')} "
-                            f"| start={self._r.config.short.start_time}"
-                        )
-                        strike.forced_entry_used = True
-                        _te_blocked, _te_reason = self._r._entry_blocked_by_time_exit("SHORT", now)
-                        if _te_blocked:
-                            logger.info(
-                                f"{_te_reason} | side=SHORT(forced) | strike={label.value} | "
-                                f"now={now.strftime('%H:%M:%S')} IST"
-                            )
-                            continue
-                        dummy = SignalResult(buy=False, sell=True, trig="FORCED_TICK")
-                        forced_open_price = (
-                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                            else None
-                        )
-                        logger.info(
-                            f"TICK_FORCED_SHORT | strike={label.value} | time={now.isoformat()} | "
-                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                            f"forced_open_entry_price={forced_open_price} | "
-                            f"latest_cache_entry_price={tick_price:.2f} | "
-                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                        )
-                        await self._r._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price, is_forced_entry=True)
-                        continue
-
-                # Long forced entry: reuses frozen can_enter_long()
-                allowed_long, reason_long = can_enter_long(
-                    close=tick_price,
-                    ema=bar.ema or 0.0,
-                    vwma=bar.vwma or 0.0,
-                    vwap=bar.vwap or 0.0,
-                    adx=strike.indicators.adx if strike.indicators else 0.0,
-                    adx_threshold=self._r.config.long.adx_threshold,
-                    t_type="Buy CE",  # placeholder; bypassed by ignore_logic
-                    regime="WAIT",    # placeholder; bypassed by ignore_logic
-                    lSig=strike.lSig,
-                    lSigLong=strike.lSigLong,
-                    cnt_long=strike.cnt_long,
-                    long_en=self._r.config.long.enabled,
-                    strike_en=strike_cfg.enabled,
-                    max_long_trades=self._r.config.long.max_trades,
-                    restrict_scope=self._r.config.long.restrict_scope,
-                    scope_allowed=scope_ok_long,
-                    use_strict_long=self._r.config.long.strict_entry,
-                    in_session=session_active,
-                    can_long_start=long_start_ok,
-                    current_time=now,
-                    day_enabled=self._r.config.long.days.is_enabled(now.weekday()),
-                    ignore_logic=self._r.config.long.ignore_logic,
-                    forced_entry_used=strike.forced_entry_used,
-                )
-                if reason_long == "long_entry_ignore_logic":
-                    if not _is_within_timed_entry_window(now, self._r.config.long.start_time):
-                        strike.forced_entry_used = True
-                        logger.info(
-                            f"TIMED_ENTRY_SKIPPED [LONG] | strike={label.value} "
-                            f"| reason=start_window_expired "
-                            f"| now={now.strftime('%H:%M:%S')} "
-                            f"| start={self._r.config.long.start_time} "
-                            f"| window={TIMED_ENTRY_WINDOW_SECONDS}s"
-                        )
-                    else:
-                        logger.info(
-                            f"TIMED_ENTRY_ALLOWED [LONG] | strike={label.value} "
-                            f"| reason=ignore_logic_start_time "
-                            f"| now={now.strftime('%H:%M:%S')} "
-                            f"| start={self._r.config.long.start_time}"
-                        )
-                        strike.forced_entry_used = True
-                        _te_blocked, _te_reason = self._r._entry_blocked_by_time_exit("LONG", now)
-                        if _te_blocked:
-                            logger.info(
-                                f"{_te_reason} | side=LONG(forced) | strike={label.value} | "
-                                f"now={now.strftime('%H:%M:%S')} IST"
-                            )
-                            continue
-                        dummy = SignalResult(buy=True, sell=False, trig="FORCED_TICK")
-                        forced_open_price = (
-                            strike.ce_first_session_ltp + strike.pe_first_session_ltp
-                            if strike.ce_first_session_ltp is not None and strike.pe_first_session_ltp is not None
-                            else None
-                        )
-                        logger.info(
-                            f"TICK_FORCED_LONG | strike={label.value} | time={now.isoformat()} | "
-                            f"entry_source=FORCED_FIRST_SESSION_TICK | "
-                            f"ce_first_ltp={strike.ce_first_session_ltp} | pe_first_ltp={strike.pe_first_session_ltp} | "
-                            f"ce_first_ltt={strike.ce_first_session_ltt} | pe_first_ltt={strike.pe_first_session_ltt} | "
-                            f"ce_first_vol={strike.ce_first_session_vol} | pe_first_vol={strike.pe_first_session_vol} | "
-                            f"ce_latest_ltp={ce_ltp:.2f} | pe_latest_ltp={pe_ltp:.2f} | "
-                            f"forced_open_entry_price={forced_open_price} | "
-                            f"latest_cache_entry_price={tick_price:.2f} | "
-                            f"price_delta={round(forced_open_price - tick_price, 2) if forced_open_price is not None else None}"
-                        )
-                        await self._r._execute_entry(label, dummy, TradeSource.LIVE, now, bar, override_entry_price=forced_open_price, is_forced_entry=True)
+            # --- Market-open forced entry — owned by MarketOpenEntryService (LIVE-25) ---
+            # ALL market-open timing, first-tick waiting, one-shot and decision logic
+            # lives in the service. This loop only guarantees the preconditions: market
+            # data armed, market hours, CE+PE quotes present, tick freshness gate passed.
+            await MarketOpenEntryService(self._r).on_tick(
+                label=label, strike=strike, strike_cfg=strike_cfg, bar=bar,
+                ce_ltp=ce_ltp, pe_ltp=pe_ltp, now=now,
+            )
 
         # Persist tick-updated floating P&L for all active trades to DB
         date_str = now.strftime("%Y-%m-%d")

@@ -720,3 +720,27 @@ ADR-007 (execution ownership), ADR-008 (broker truth).
   `live_orders.execution_id`, `broker_fills.execution_id`, new `execution_events`
   table, plus execution_id indexes. Tests:
   `tests/test_live24_execution_consistency.py`.
+
+---
+
+## 19. Market-open entry ownership (LIVE-25)
+
+`app/strategy/market_open_entry_service.py` — `MarketOpenEntryService` is the SOLE
+owner of the ignore_logic / market-open entry workflow (extracted from
+`TickProcessor._tick_update`, which had accumulated the LIVE-21/22 exceptions).
+Full rule: CLAUDE.md §13.6.
+
+- **Single responsibility**: once `start_time` (parsed incl. seconds) is reached and
+  the checkbox is on, execute the market-open straddle as soon as both legs have a
+  valid current-session tick, then hand off to `runner._execute_entry` →
+  ExecutionService (single execution boundary, unchanged).
+- **Bounded wait**: `MARKET_OPEN_TICK_WAIT_SEC=120` replaces the 7s window
+  (`TIMED_ENTRY_WINDOW_SECONDS` removed — no dual pipelines). Expiry is loud and
+  one-shot (`forced_entry_used=True` + `MARKET_OPEN_ENTRY_DECISION` record).
+- **TickProcessor** keeps tick ingestion, freshness gates, session-tick validity
+  capture (shared with day-open) — and only delegates.
+- **Entry price**: live CE+PE at execution (operator-approved 2026-07-10); broker
+  fill still locks the real LIVE price via the poller.
+- **Unchanged**: normal signal entries, exits, replay (cert byte-identical
+  before/after), restart parity, day-open anchors, frozen `entry_engine`.
+- **Tests**: `tests/test_market_open_entry_service.py` (12).
