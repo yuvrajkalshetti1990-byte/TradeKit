@@ -40,6 +40,134 @@ def is_runtime_reconciliation_enabled() -> bool:
     return os.getenv(RUNTIME_ENABLED_VAR, "").strip().lower() == "true"
 
 
+# ── LIVE-24 (24E) — transient vs permanent block classification ──────────────
+# A LIVE-submit block is TRANSIENT when it can clear by itself once broker health
+# returns (403 / broker-session expiry / capability-fetch failure). It is PERMANENT
+# (manual) when it reflects an in-flight ambiguity or an unresolved reconciliation
+# mismatch that a health probe can never safely resolve. The classification is
+# recorded in the EXISTING reconciliation-state ``reason`` field via a machine token
+# (no schema change) so the auto-unblock probe can read it back.
+CLASS_TRANSIENT = "TRANSIENT"
+CLASS_PERMANENT = "PERMANENT"
+_CLASS_TOKEN_PREFIX = "[CLASS:"
+
+# Tokens that mean "broker-side health may restore this" → transient.
+_TRANSIENT_MARKERS = ("403", "FORBIDDEN", "SESSION", "TOKEN", "CAPABILITY",
+                      "FETCH_FAILED", "AUTH")
+# Tokens that must stay manual regardless of a health probe → permanent.
+_PERMANENT_MARKERS = ("UNKNOWN", "RECONCILIATION_REQUIRED", "MISMATCH",
+                      "ORPHAN", "SIGN_MISMATCH", "QTY_MISMATCH")
+
+
+def classify_block_reason(reason: str | None) -> str:
+    """Classify a block reason string → CLASS_TRANSIENT / CLASS_PERMANENT.
+    Fail-closed to PERMANENT (a reason we cannot classify must not auto-unblock)."""
+    r = (reason or "").upper()
+    if any(m in r for m in _PERMANENT_MARKERS):
+        return CLASS_PERMANENT
+    if any(m in r for m in _TRANSIENT_MARKERS):
+        return CLASS_TRANSIENT
+    return CLASS_PERMANENT
+
+
+def _tag_reason(reason: str, classification: str) -> str:
+    """Embed the classification token into the reason (round-trips via the existing
+    reconciliation-state ``reason`` column — no new schema)."""
+    return f"{_CLASS_TOKEN_PREFIX}{classification}] {reason}"
+
+
+def _classification_of_state(state: dict[str, Any] | None) -> str | None:
+    """Read the embedded classification token back from a persisted state's reason."""
+    if not state:
+        return None
+    reason = str(state.get("reason") or "")
+    if _CLASS_TOKEN_PREFIX in reason:
+        try:
+            token = reason.split(_CLASS_TOKEN_PREFIX, 1)[1].split("]", 1)[0]
+            return token.strip().upper() or None
+        except Exception:
+            return None
+    # No token → infer from the reason text (fail-closed via classify_block_reason).
+    return classify_block_reason(reason) if reason else None
+
+
+async def mark_block(
+    reason: str, classification: str, *,
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    source: str = "RUNTIME", mode: str = "RUNTIME",
+) -> dict[str, Any]:
+    """Persist a MANUAL_INTERVENTION_REQUIRED block tagged with its classification
+    (LIVE-24 24E). Wraps the existing ``mark_manual_intervention_required`` — the block
+    still blocks all future LIVE submits; the tag only lets the auto-unblock probe know
+    a TRANSIENT block may clear on broker health recovery."""
+    from app.adapters.live_reconciliation import mark_manual_intervention_required
+    return await mark_manual_intervention_required(
+        _tag_reason(reason, classification), broker=broker,
+        execution_account_id=execution_account_id, source=source, mode=mode)
+
+
+async def auto_unblock_transient_if_healthy(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    health_check: Any = None,
+) -> dict[str, Any]:
+    """LIVE-24 (24E) — if the current block is TRANSIENT and broker health has
+    returned, clear the reconciliation-blocking state so FUTURE submits are allowed.
+
+    NEVER enqueues, replays, or re-sends any order — it only clears the gate. A
+    PERMANENT block (in-flight UNKNOWN / recon mismatch) is left untouched (manual).
+    ``health_check`` is an injectable async/sync callable returning a truthy 'healthy'
+    verdict; default probes the SAME read-only broker capability check used at
+    preparation. Fail-closed: any probe error leaves the block in place."""
+    from app.adapters.live_reconciliation import (
+        get_reconciliation_state, mark_reconciliation_clean, RECON_CLEAN,
+    )
+    state = await get_reconciliation_state(broker, execution_account_id)
+    if state is None or state.get("status") == RECON_CLEAN:
+        return {"unblocked": False, "reason": "not_blocked"}
+    classification = _classification_of_state(state)
+    if classification != CLASS_TRANSIENT:
+        return {"unblocked": False, "reason": "permanent_block",
+                "classification": classification}
+
+    try:
+        healthy = await _probe_broker_health(health_check)
+    except Exception as exc:  # noqa: BLE001 — fail-closed
+        logger.warning("AUTO_UNBLOCK_PROBE_ERROR | %s — block held", type(exc).__name__)
+        return {"unblocked": False, "reason": f"probe_error:{type(exc).__name__}"}
+
+    if not healthy:
+        return {"unblocked": False, "reason": "broker_unhealthy"}
+
+    await mark_reconciliation_clean(
+        broker=broker, execution_account_id=execution_account_id,
+        source="AUTO_UNBLOCK", mode="RUNTIME")
+    logger.warning(
+        "AUTO_UNBLOCKED | broker=%s account=%s | transient block cleared on broker "
+        "health recovery — NO order replayed",
+        broker, execution_account_id or "DEFAULT")
+    return {"unblocked": True, "reason": "transient_recovered"}
+
+
+async def _probe_broker_health(health_check: Any = None) -> bool:
+    """Re-probe broker trading capability (read-only). Reuses the same capability/
+    session check used at preparation. Returns True only on a healthy verdict."""
+    if health_check is not None:
+        res = health_check()
+        if hasattr(res, "__await__"):
+            res = await res
+        if isinstance(res, dict):
+            return bool(res.get("tradingOk") or res.get("healthy") or res.get("ok"))
+        return bool(res)
+    from app.adapters.zerodha_readonly import get_readonly_zerodha_creds
+    from app.services.broker_capability_authority import evaluate_trading_capabilities
+    creds = get_readonly_zerodha_creds()
+    if not creds:
+        return False
+    api_key, access_token = creds
+    tc = evaluate_trading_capabilities(api_key=api_key, access_token=access_token)
+    return bool(tc.get("tradingOk"))
+
+
 async def scan_in_flight_live_orders() -> dict[str, Any]:
     """DB-READ-ONLY scan. Returns a summary of non-terminal live orders.
     Makes NO broker call. Idempotent — pure read.
@@ -153,14 +281,23 @@ async def reconciliation_tick() -> dict[str, Any]:
     a read-only broker reconciliation of in-flight orders. NEVER mutates broker.
     Idempotent — appends no duplicate fills/events (delegates to the official
     read-only sync helper which dedupes)."""
+    # LIVE-24 (24E): before anything else, try to clear a TRANSIENT block if broker
+    # health has recovered (unblocks FUTURE submits only — never replays an order).
+    auto_unblock: dict[str, Any] = {"unblocked": False, "reason": "disabled"}
+    if is_runtime_reconciliation_enabled():
+        try:
+            auto_unblock = await auto_unblock_transient_if_healthy()
+        except Exception as exc:  # noqa: BLE001 — fail-closed, never break the tick
+            logger.warning("AUTO_UNBLOCK_TICK_ERROR | %s", type(exc).__name__)
     summary = await scan_in_flight_live_orders()
     if summary["active_count"] == 0:
         logger.debug("LIVE_RECON_TICK_CLEAN | no in-flight orders — no broker call")
-        return {"active_count": 0, "reconciled": False}
+        return {"active_count": 0, "reconciled": False, "autoUnblock": auto_unblock}
     reconciled = False
     if is_runtime_reconciliation_enabled():
         reconciled = await _run_readonly_reconciliation(summary["active"])
-    return {"active_count": summary["active_count"], "reconciled": reconciled}
+    return {"active_count": summary["active_count"], "reconciled": reconciled,
+            "autoUnblock": auto_unblock}
 
 
 async def reconciliation_loop(
@@ -242,9 +379,11 @@ async def run_position_reconciliation(
     creds = get_readonly_zerodha_creds()
     if not creds:
         if persist:
-            await mark_manual_intervention_required(
+            # LIVE-24 (24E): missing creds is TRANSIENT (a re-login/health restore can
+            # clear it) → tagged so the auto-unblock probe can retire it.
+            await mark_block(
                 "Position reconciliation could not run: no registry strategyExecution creds",
-                broker=broker, execution_account_id=execution_account_id,
+                CLASS_TRANSIENT, broker=broker, execution_account_id=execution_account_id,
                 source="KITE_READONLY", mode="RUNTIME")
         return {"ok": False, "error": "NO_REGISTRY_CREDS", "blocked": True}
     api_key, access_token = creds
@@ -256,10 +395,11 @@ async def run_position_reconciliation(
     if not tc["tradingOk"]:
         errs = tc["payloads"]["errors"]
         if persist:
-            await mark_manual_intervention_required(
+            # LIVE-24 (24E): capability/403/session fetch failure is TRANSIENT.
+            await mark_block(
                 f"Position reconciliation fetch failed: ob={errs['orders']} "
                 f"tb={errs['fills']} pos={errs['positions']}",
-                broker=broker, execution_account_id=execution_account_id,
+                CLASS_TRANSIENT, broker=broker, execution_account_id=execution_account_id,
                 source="KITE_READONLY", mode="RUNTIME")
         return {"ok": False, "error": "FETCH_FAILED", "blocked": True,
                 "detail": {"ob": errs["orders"], "tb": errs["fills"],
@@ -277,12 +417,26 @@ async def run_position_reconciliation(
         state = await persist_reconciliation_state(
             report, broker=broker, execution_account_id=execution_account_id,
             source="KITE_READONLY", mode="RUNTIME")
+    # LIVE-24 (24F): broker-truth recovery consumes the SAME report (detect-only recon
+    # is unchanged). Gated OFF by default — no-op unless LIVE_TRUTH_RECOVERY_ENABLED.
+    try:
+        from app.services.execution_truth_recovery import recover_from_reconciliation
+        net_positions = [{"broker_symbol": p.get("tradingsymbol") or p.get("broker_symbol"),
+                          "net_qty": p.get("quantity") or p.get("net_qty"),
+                          "avg_price": p.get("average_price") or p.get("avg_price")}
+                         for p in (net or [])] if isinstance(net, list) else None
+        recovery = await recover_from_reconciliation(
+            report, broker=broker, execution_account_id=execution_account_id,
+            broker_positions=net_positions)
+    except Exception as exc:  # noqa: BLE001 — recovery never breaks reconciliation
+        logger.warning("TRUTH_RECOVERY_WIRE_ERROR | %s", type(exc).__name__)
+        recovery = {"enabled": False}
     blocked = report.overallStatus == "RECONCILIATION_REQUIRED"
     logger.info("LIVE_POSITION_RECON | overall=%s blocking=%s positions=%d",
                 report.overallStatus, report.blockingReasons, len(positions))
     return {"ok": True, "overallStatus": report.overallStatus,
             "blockingReasons": report.blockingReasons, "blocked": blocked,
-            "report": report.to_dict(), "state": state}
+            "report": report.to_dict(), "state": state, "recovery": recovery}
 
 
 def validate_readonly_broker_access(

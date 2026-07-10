@@ -42,6 +42,56 @@ class DayOpenService:
     def __init__(self, runner: Any) -> None:
         self._r = runner
 
+    async def _apply_confirmed_day_open(
+        self,
+        label,
+        strike,
+        *,
+        day_open: float,
+        ce_day_open: float | None,
+        pe_day_open: float | None,
+        source: str,
+        now: datetime,
+        mismatch: bool = False,
+    ) -> None:
+        """LIVE-23 — single owner of day-open CONFIRMATION + immediate persistence.
+
+        The ONLY place that (a) writes the confirmed runtime day_open* fields,
+        (b) marks day_open_confirmed=True, and (c) immediately persists the
+        StrikeState row via save_strike_state. Every confirmed acquisition path
+        (REST 09:15 1-min candle, corroborated broker open, finalized-candle
+        recovery, session anchor) must flow through here. Immediate persistence
+        is what makes a 09:15–09:18 restart recoverable: before LIVE-23 the
+        first save_strike_state only happened in bar processing (~09:18), so a
+        restart in that window lost the runtime-only confirmed day_open. The
+        later bar-processor persistence becomes a harmless INSERT OR REPLACE of
+        the same data.
+
+        Never call this for provisional values — provisional anchors
+        (confirmed=False) are display-only and must never be persisted.
+        """
+        strike.day_open = day_open
+        strike.ce_day_open = ce_day_open
+        strike.pe_day_open = pe_day_open
+        strike.day_open_source = source
+        strike.day_open_confirmed = True
+        strike.day_open_mismatch = mismatch
+        strike.day_open_timestamp = now.isoformat()
+        try:
+            from db.models import save_strike_state
+            _date_str = now.strftime("%Y-%m-%d")
+            await save_strike_state(strike.strike_price, strike.to_dict(), _date_str)
+            logger.info(
+                f"DAY_OPEN_PERSISTED | strike={label.value} | source={source} | "
+                f"confirmed=True | day_open={day_open} | date={_date_str}"
+            )
+        except Exception as exc:  # noqa: BLE001 — persistence failure must never break the tick loop
+            # Runtime state above is already set; on failure behavior degrades to the
+            # pre-LIVE-23 runtime-only anchor (bar processing re-persists at ~09:18).
+            logger.warning(
+                f"DAY_OPEN_PERSIST_FAILED | strike={label.value} | source={source} | err={exc}"
+            )
+
     @staticmethod
     def _find_0915_open(rows) -> float | None:
         """OPEN of the 09:15:00 bar from a Fyers history result, else None."""
@@ -110,13 +160,11 @@ class DayOpenService:
             pe_o = self._r._find_0915_open(pe_rows)
             if ce_o is None or ce_o <= 0 or pe_o is None or pe_o <= 0:
                 continue  # bar not served yet — retry next sweep
-            s.ce_day_open = ce_o
-            s.pe_day_open = pe_o
-            s.day_open = round(ce_o + pe_o, 2)
-            s.day_open_source = "REST_CANDLE_0915"
-            s.day_open_confirmed = True
-            s.day_open_mismatch = False
-            s.day_open_timestamp = now.isoformat()
+            await self._apply_confirmed_day_open(
+                label, s,
+                day_open=round(ce_o + pe_o, 2), ce_day_open=ce_o, pe_day_open=pe_o,
+                source="REST_CANDLE_0915", now=now,
+            )
             logger.info(
                 f"ANCHOR_ACQUIRED [CANDLE_0915_1MIN_OPEN] [{label.value}]: "
                 f"ce={ce_o:.2f} pe={pe_o:.2f} day_open={s.day_open:.2f} "
@@ -181,13 +229,13 @@ class DayOpenService:
                     continue
                 _rfin = self._r._finalized_0915_candle(_rl, _today)
                 if _rfin is not None and _rfin.get("open") is not None:
-                    _rs.day_open = round(float(_rfin["open"]), 2)
-                    _rs.ce_day_open = _rfin.get("ce_open", _rs.ce_day_open)
-                    _rs.pe_day_open = _rfin.get("pe_open", _rs.pe_day_open)
-                    _rs.day_open_source = "FINALIZED_CANDLE_0915_RECOVERY"
-                    _rs.day_open_confirmed = True
-                    _rs.day_open_mismatch = False
-                    _rs.day_open_timestamp = now.isoformat()
+                    await self._apply_confirmed_day_open(
+                        _rl, _rs,
+                        day_open=round(float(_rfin["open"]), 2),
+                        ce_day_open=_rfin.get("ce_open", _rs.ce_day_open),
+                        pe_day_open=_rfin.get("pe_open", _rs.pe_day_open),
+                        source="FINALIZED_CANDLE_0915_RECOVERY", now=now,
+                    )
                     logger.warning(
                         f"BROKER_OPTION_OPEN_RECOVERY_USED | strike={_rl.value} | "
                         f"finalizedOpen={_rs.day_open:.2f} | reason=QUOTE_PAYLOAD_MISSING_RECOVERY"
@@ -264,13 +312,13 @@ class DayOpenService:
                         and strike.day_open_source != "FINALIZED_CANDLE_0915_RECOVERY":
                     _old_src = strike.day_open_source
                     _old_open = strike.day_open
-                    strike.day_open = round(float(_fin["open"]), 2)
-                    strike.ce_day_open = _fin.get("ce_open", strike.ce_day_open)
-                    strike.pe_day_open = _fin.get("pe_open", strike.pe_day_open)
-                    strike.day_open_source = "FINALIZED_CANDLE_0915_RECOVERY"
-                    strike.day_open_confirmed = True
-                    strike.day_open_mismatch = False
-                    strike.day_open_timestamp = now.isoformat()
+                    await self._apply_confirmed_day_open(
+                        label, strike,
+                        day_open=round(float(_fin["open"]), 2),
+                        ce_day_open=_fin.get("ce_open", strike.ce_day_open),
+                        pe_day_open=_fin.get("pe_open", strike.pe_day_open),
+                        source="FINALIZED_CANDLE_0915_RECOVERY", now=now,
+                    )
                     logger.warning(
                         f"BROKER_OPTION_OPEN_RECOVERY_USED | strike={label.value} | brokerOpen=None | "
                         f"finalizedOpen={strike.day_open:.2f} | diff=None | oldSource={_old_src} | "
@@ -313,8 +361,13 @@ class DayOpenService:
                 _fin_open_v = float(_fin_corr["open"])
                 if abs(_bro_open - _fin_open_v) <= _BROKER_CORROBORATION_TOL:
                     # Finalized candle already present AND corroborates → confirmed.
-                    strike.day_open_source = "BROKER_OPTION_OPEN_0915"
-                    strike.day_open_confirmed = True
+                    # (Idempotent re-write of the display fields set above — the helper
+                    # is the single owner of confirmed=True + persistence.)
+                    await self._apply_confirmed_day_open(
+                        label, strike,
+                        day_open=_bro_open, ce_day_open=ce_o, pe_day_open=pe_o,
+                        source="BROKER_OPTION_OPEN_0915", now=now,
+                    )
                     _corr_note = f"CORROBORATED finalizedOpen={_fin_open_v:.2f} confirmed=True"
                 else:
                     # Finalized candle already present AND diverges >tol → broker value is
@@ -427,37 +480,34 @@ class DayOpenService:
                 else:
                     _prov_open = strike.day_open
                     _prov_source = strike.day_open_source
-                    strike.day_open = _early_open
-                    strike.ce_day_open = _early_ce
-                    strike.pe_day_open = _early_pe
-                    strike.day_open_confirmed = True
-                    strike.day_open_timestamp = now.isoformat()
                     if _prov_source == "LIVE_TICK_0915_PROVISIONAL" and _prov_open is not None:
                         _diff = abs(_early_open - _prov_open)
                         if _diff > 10.0:
-                            strike.day_open_source = "REST_CANDLE_0915"
-                            strike.day_open_mismatch = True
+                            _anchor_src, _anchor_mm = "REST_CANDLE_0915", True
                             logger.warning(
                                 f"ANCHOR_MISMATCH [LIVE_TICK_VS_REST] [{label.value}]: "
                                 f"tick_open={_prov_open:.2f} rest_open={_early_open:.2f} "
                                 f"diff={_diff:.2f} tolerance=10.0 site=early — REST wins"
                             )
                         else:
-                            strike.day_open_source = "REST_CONFIRMED_TICK_MATCH"
-                            strike.day_open_mismatch = False
+                            _anchor_src, _anchor_mm = "REST_CONFIRMED_TICK_MATCH", False
                             logger.info(
                                 f"ANCHOR_CONFIRMED [PROVISIONAL_TICK_VS_REST] [{label.value}]: "
                                 f"tick={_prov_open:.2f} rest={_early_open:.2f} diff={_diff:.2f} "
                                 f"site=early at {now.strftime('%H:%M:%S')} — REST canonical"
                             )
                     else:
-                        strike.day_open_source = "REST_CANDLE_0915"
-                        strike.day_open_mismatch = False
+                        _anchor_src, _anchor_mm = "REST_CANDLE_0915", False
                         logger.info(
                             f"ANCHOR_ACQUIRED [REST_CANDLE_0915] [{label.value}]: "
                             f"ce={_early_ce:.2f} pe={_early_pe:.2f} day_open={_early_open:.2f} "
                             f"captured at {now.strftime('%H:%M:%S')} (early)"
                         )
+                    await self._apply_confirmed_day_open(
+                        label, strike,
+                        day_open=_early_open, ce_day_open=_early_ce, pe_day_open=_early_pe,
+                        source=_anchor_src, now=now, mismatch=_anchor_mm,
+                    )
             except Exception as e:
                 logger.warning(f"SESSION_ANCHOR_FETCH_ERROR [{label.value}]: {e}")
 

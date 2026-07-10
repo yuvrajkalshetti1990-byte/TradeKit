@@ -19,7 +19,7 @@ _BACKEND = pathlib.Path(__file__).resolve().parents[2]
 
 
 def collect_runtime_readiness_facts(
-    *, runner: Any = None,
+    *, runner: Any = None, is_forced_entry: bool = False,
 ) -> dict[str, Any]:
     """LIVE-14/LIVE-15 — the SINGLE source of the three caller-injected runtime
     readiness facts, so the UI/orchestrator readiness route AND ExecutionService (the
@@ -28,6 +28,22 @@ def collect_runtime_readiness_facts(
 
       market_data_fresh : a running runner's last_data_received_at is within 360s.
       day_open_ok       : at least one running strike has a CONFIRMED day_open.
+
+    LIVE-22 — context-aware fact selection lives HERE (single fact authority),
+    not in ExecutionService. With ``is_forced_entry=True``:
+      market_data_fresh : TICK-authority — youngest tick receive age across the
+                          runner's subscribed symbols must be within
+                          TICK_TRADE_BLOCK_SEC (60s). Rationale: the forced
+                          09:15:30 timed entry fires BEFORE the first 3-min bar
+                          (09:18) can exist, so the bar-derived timestamp is
+                          structurally None at that moment; live data is instead
+                          proven by the same tick clock the tick loop's own
+                          forced-entry gates already enforce per leg. A feed with
+                          no ticks stays None (fail-closed); stale ticks → False.
+      day_open_ok       : relaxed to True (LIVE-21 semantics — a forced timed
+                          entry is intentionally pre-warmup; selection moved here
+                          from ExecutionService in LIVE-22).
+    Normal entries (is_forced_entry=False) are byte-for-byte unchanged.
       static_ipv4_ok    : read from the MANAGED m2 proof ONLY (single source of truth).
                           NO network/HTTP here — deterministic and safe for the submit
                           path. Freshness is owned by ``m2_proof.ensure_fresh()`` (which
@@ -50,17 +66,38 @@ def collect_runtime_readiness_facts(
                     break
         if _runner is not None:
             _state = getattr(_runner, "state", None)
-            _ldr = getattr(_state, "last_data_received_at", None)
-            if _ldr is not None:
-                _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
-                facts["market_data_fresh"] = _age < 360
-                facts["evidence"]["marketDataAgeSeconds"] = round(_age, 1)
-            _strikes = getattr(_runner, "strikes", {}) or {}
-            _with_open = [s for s in _strikes.values()
-                          if getattr(s, "day_open", None) is not None]
-            if _with_open:
-                facts["day_open_ok"] = any(getattr(s, "day_open_confirmed", False)
-                                           for s in _with_open)
+            if is_forced_entry:
+                # LIVE-22: tick-authority freshness for the forced timed entry.
+                from app.strategy.runner_policy import TICK_TRADE_BLOCK_SEC
+                from app.strategy.utils import MARKET_TZ
+                _cache = getattr(_runner, "_tick_received_at_cache", {}) or {}
+                _now = _dt.datetime.now(MARKET_TZ)
+                _ages = []
+                for _recv in _cache.values():
+                    if _recv is None:
+                        continue
+                    _r2 = _recv if _recv.tzinfo else _recv.replace(tzinfo=MARKET_TZ)
+                    _ages.append((_now - _r2).total_seconds())
+                if _ages:
+                    _youngest = min(_ages)
+                    facts["market_data_fresh"] = _youngest <= TICK_TRADE_BLOCK_SEC
+                    facts["evidence"]["marketDataSource"] = "TICKS_FORCED_ENTRY"
+                    facts["evidence"]["youngestTickAgeSeconds"] = round(_youngest, 1)
+                # else: no tick ever received → stays None (fail-closed blocker)
+                facts["day_open_ok"] = True
+                facts["evidence"]["dayOpenRelaxed"] = "FORCED_ENTRY"
+            else:
+                _ldr = getattr(_state, "last_data_received_at", None)
+                if _ldr is not None:
+                    _age = (_dt.datetime.now(_ldr.tzinfo) - _ldr).total_seconds()
+                    facts["market_data_fresh"] = _age < 360
+                    facts["evidence"]["marketDataAgeSeconds"] = round(_age, 1)
+                _strikes = getattr(_runner, "strikes", {}) or {}
+                _with_open = [s for s in _strikes.values()
+                              if getattr(s, "day_open", None) is not None]
+                if _with_open:
+                    facts["day_open_ok"] = any(getattr(s, "day_open_confirmed", False)
+                                               for s in _with_open)
     except Exception as exc:  # fail-closed: leave facts None
         facts["evidence"]["runtimeFactsError"] = type(exc).__name__
     # ── static egress IPv4 — MANAGED m2 proof ONLY (single source of truth) ───

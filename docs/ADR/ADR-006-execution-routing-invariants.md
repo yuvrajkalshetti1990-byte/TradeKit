@@ -11,13 +11,19 @@ the composed behavior.
 1. **No silent re-route.** If selectedMode is LIVE and readiness blocks, the
    order is REJECTED with reasons — never downgraded to PAPER. Routing follows
    the operator's selection; safety follows the gates.
-2. **Context-aware forced-entry readiness (LIVE-21).** The forced 09:15 timed
-   entry relaxes exactly ONE fact — `day_open_ok` (a proxy for "indicators
-   warmed", which a pre-warmup entry intentionally predates). Every other gate
-   (market-data freshness, session-tick validity per leg, tick age ≤ 60s,
-   static IP, broker session, kill switch, reconciliation, capability, risk,
-   arm, operator authorization) applies unchanged. Normal signal entries keep
-   the full pipeline including `day_open_ok`. Never unify the two paths.
+2. **Context-aware forced-entry readiness (LIVE-21, amended LIVE-22).** The
+   forced 09:15 timed entry is TICK-AUTHORITY: `day_open_ok` is relaxed (a
+   proxy for "indicators warmed", which a pre-warmup entry intentionally
+   predates) and `market_data_fresh` is derived from tick receive ages
+   (youngest ≤ 60s) instead of the bar timestamp — the first 3-min bar cannot
+   exist at 09:15:30, a gap that blocked the 2026-07-09 production forced
+   entry. ALL context-aware fact selection lives in
+   `collect_runtime_readiness_facts` (the single fact authority) — never in
+   ExecutionService. Every other gate (per-leg session-tick validity, static
+   IP, broker session, kill switch, reconciliation, capability, risk, arm,
+   operator authorization) applies unchanged; a tickless or stale feed still
+   blocks (fail-closed). Normal signal entries keep the full bar-based
+   pipeline. Never unify the two paths.
 3. **Daily convergence to broker truth (LIVE-20).** Prior-session unresolved
    live orders are archived at startup (DB-only) so yesterday's runtime can
    never block today; still-open exposure is recovered from the broker book,

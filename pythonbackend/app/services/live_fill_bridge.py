@@ -162,6 +162,19 @@ async def _book_live_close(runner: Any, trade: Any, entry: list[dict[str, Any]],
     logger.warning("LIVE_EXIT_FILL_BOOKED | trade=%s | exitPrice=%s | realizedPnl=%s (from broker fills)",
                    trade.trade_id, exit_combined, trade.realized_pnl)
 
+    # LIVE-24 (24C): POSITION_CLOSED timeline event — booked from real broker fills.
+    try:
+        from db.live_models import get_trade_execution_id, emit_execution_event
+        execution_id = await get_trade_execution_id(trade.trade_id)
+        if execution_id:
+            await emit_execution_event(execution_id, "POSITION_CLOSED",
+                                       {"trade_id": trade.trade_id,
+                                        "exit_price": exit_combined,
+                                        "realized_pnl": trade.realized_pnl})
+    except Exception as exc:  # noqa: BLE001 — timeline is audit, never blocks close
+        logger.warning("EXECUTION_EVENT_EMIT_FAILED | trade=%s | event=POSITION_CLOSED | %s",
+                       trade.trade_id, type(exc).__name__)
+
 
 async def _persist_trade(trade: Any, *, status: str) -> None:
     try:

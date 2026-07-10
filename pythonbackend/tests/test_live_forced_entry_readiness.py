@@ -103,8 +103,21 @@ def _facts(*, market_data_fresh=True, day_open_ok=False, static_ipv4_ok=True):
 
 def _svc(facts, monkeypatch, *, kill_switch_engaged=False):
     """Build an ExecutionService whose _readiness_ok runs the REAL
-    evaluate_live_readiness against controlled collector facts."""
-    monkeypatch.setattr(rd, "collect_runtime_readiness_facts", lambda *, runner=None: facts)
+    evaluate_live_readiness against controlled collector facts.
+
+    LIVE-22: context-aware selection lives in the collector, so this fake
+    emulates the collector CONTRACT: for is_forced_entry=True it applies the
+    day_open_ok relaxation itself; the injected market_data_fresh represents
+    the already-context-selected value (tick-derived for forced entries).
+    The real selection logic is unit-tested directly below
+    (TestCollectorContextSelection)."""
+    def _fake_collector(*, runner=None, is_forced_entry=False):
+        out = dict(facts)
+        out["evidence"] = dict(facts.get("evidence", {}))
+        if is_forced_entry:
+            out["day_open_ok"] = True  # collector contract (LIVE-21 moved here in LIVE-22)
+        return out
+    monkeypatch.setattr(rd, "collect_runtime_readiness_facts", _fake_collector)
     if not kill_switch_engaged:
         ks.disengage_kill_switch(operator="test", reason="forced-entry-readiness")
     runner = SimpleNamespace(strikes={}, state=SimpleNamespace())
@@ -307,3 +320,63 @@ def test_trade_immutable_after_day_open_confirmed():
     assert trade.lowest_low == snap["t_ll"]
     # Trade remains active and short.
     assert trade.is_active is True and trade.is_short is True
+
+
+# ════════════ LIVE-22: direct unit tests of the collector's context-aware selection ════════════
+# The forced 09:15:30 entry fires before the first 3-min bar (09:18) exists, so
+# market_data_fresh must be TICK-authority for that path — this is the exact gap
+# that blocked the 2026-07-09 production forced entry (UNKNOWN_marketDataFresh).
+
+from datetime import datetime as _dt2, timedelta as _td2
+from app.strategy.utils import MARKET_TZ as _MTZ
+
+
+def _fake_runner(*, ldr=None, tick_ages_s=None, strikes=None):
+    now = _dt2.now(_MTZ)
+    cache = {}
+    for i, age in enumerate(tick_ages_s or []):
+        cache[f"NSE:FAKE{i}CE"] = now - _td2(seconds=age)
+    return SimpleNamespace(
+        state=SimpleNamespace(engine_running=True, last_data_received_at=ldr),
+        strikes=strikes or {},
+        _tick_received_at_cache=cache,
+    )
+
+
+class TestCollectorContextSelection:
+    def test_forced_no_bars_fresh_ticks_is_fresh(self):
+        """The production 2026-07-09 09:15:30 scenario: no bar yet, live ticks
+        flowing → forced entries must see market_data_fresh=True (tick clock)."""
+        facts = rd.collect_runtime_readiness_facts(
+            runner=_fake_runner(ldr=None, tick_ages_s=[2.0, 5.0]), is_forced_entry=True)
+        assert facts["market_data_fresh"] is True
+        assert facts["evidence"]["marketDataSource"] == "TICKS_FORCED_ENTRY"
+        assert facts["evidence"]["youngestTickAgeSeconds"] <= 5.0
+        assert facts["day_open_ok"] is True
+        assert facts["evidence"]["dayOpenRelaxed"] == "FORCED_ENTRY"
+
+    def test_forced_stale_ticks_blocks(self):
+        facts = rd.collect_runtime_readiness_facts(
+            runner=_fake_runner(ldr=None, tick_ages_s=[75.0, 120.0]), is_forced_entry=True)
+        assert facts["market_data_fresh"] is False  # stale ticks stay a blocker
+
+    def test_forced_no_ticks_stays_unknown_fail_closed(self):
+        facts = rd.collect_runtime_readiness_facts(
+            runner=_fake_runner(ldr=None, tick_ages_s=[]), is_forced_entry=True)
+        assert facts["market_data_fresh"] is None  # never ticked → fail-closed
+
+    def test_normal_entry_selection_unchanged_no_bars(self):
+        """Normal entries keep the bar-derived gate: no bar → UNKNOWN, and
+        day_open_ok is NOT relaxed."""
+        facts = rd.collect_runtime_readiness_facts(
+            runner=_fake_runner(ldr=None, tick_ages_s=[2.0]), is_forced_entry=False)
+        assert facts["market_data_fresh"] is None
+        assert facts["day_open_ok"] is None
+        assert "dayOpenRelaxed" not in facts["evidence"]
+
+    def test_normal_entry_selection_unchanged_fresh_bars(self):
+        facts = rd.collect_runtime_readiness_facts(
+            runner=_fake_runner(ldr=_dt2.now(_MTZ) - _td2(seconds=30)), is_forced_entry=False)
+        assert facts["market_data_fresh"] is True
+        assert "marketDataSource" not in facts["evidence"]  # bar path sets no source tag
+        assert "marketDataAgeSeconds" in facts["evidence"]

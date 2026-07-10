@@ -158,12 +158,15 @@ class ExecutionService:
         # LIVE-15 — read the MANAGED M2 proof only. NO network egress at submit time and
         # NO ensure_fresh() here (that refreshes over the network); freshness is owned by
         # the readiness route + orchestrator. Deterministic submit latency, fail-closed.
-        facts = collect_runtime_readiness_facts(runner=self._runner)
-        # LIVE-21 — forced entry relaxes ONLY day_open_ok. All other facts unchanged.
-        day_open_ok_for_gate = True if is_forced_entry else facts["day_open_ok"]
+        # LIVE-22 — context-aware fact selection lives in the collector (single
+        # fact authority): for forced entries it returns tick-authority
+        # market_data_fresh and the LIVE-21 day_open_ok relaxation. This method
+        # forwards context and evaluates — it selects nothing itself.
+        facts = collect_runtime_readiness_facts(
+            runner=self._runner, is_forced_entry=is_forced_entry)
         verdict = await evaluate_live_readiness(
             market_data_fresh=facts["market_data_fresh"],
-            day_open_ok=day_open_ok_for_gate,
+            day_open_ok=facts["day_open_ok"],
             static_ipv4_ok=facts["static_ipv4_ok"],
         )
         allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
@@ -172,10 +175,10 @@ class ExecutionService:
         if not allowed:
             logger.warning(
                 "LIVE entry blocked | reasons=%s | forced=%s | runtimeFacts: "
-                "marketDataFresh=%s dayOpenOk=%s(gate=%s) staticIpv4Ok=%s | "
+                "marketDataFresh=%s dayOpenOk=%s staticIpv4Ok=%s | "
                 "rawBlockers=%s | factEvidence=%s",
                 reasons, is_forced_entry, facts["market_data_fresh"],
-                facts["day_open_ok"], day_open_ok_for_gate, facts["static_ipv4_ok"],
+                facts["day_open_ok"], facts["static_ipv4_ok"],
                 raw_blockers, facts.get("evidence"),
             )
         return allowed, reasons
@@ -249,7 +252,7 @@ class ExecutionService:
         return lots * lot_size
 
     def _build_live_legs(self, *, label, is_long: bool, intent: str,
-                         time_tag: Any) -> list[dict[str, Any]]:
+                         time_tag: Any, execution_id: str | None = None) -> list[dict[str, Any]]:
         """Two-leg (CE, PE) order list. ENTRY side = BUY(long)/SELL(short); EXIT
         side = opposite. Per-leg LIMIT price = that leg's live LTP (ce_close /
         pe_close) — NEVER the synthetic straddle close. Raises on resolver failure."""
@@ -280,18 +283,39 @@ class ExecutionService:
                 "limit_price": price, "leg": leg, "intent": intent,
                 "lots": lots,
                 "straddle_group_id": group_id,
+                # LIVE-24 (24B): the ONE execution_id shared by both legs of this
+                # action, carried onto the leg → submit → live_orders row.
+                "execution_id": execution_id,
                 "correlation_id": f"{group_id}_{leg}",
             })
         return legs
 
     async def _submit_leg(self, leg: dict[str, Any]) -> dict[str, Any]:
         from app.services.live_execution_service import submit_live_order
+        # LIVE-24 (24C): per-leg submit timeline event (not unique — one per leg).
+        await self._emit(leg.get("execution_id"), "BROKER_SUBMIT",
+                         {"leg": leg.get("leg"), "intent": leg.get("intent"),
+                          "correlation_id": leg.get("correlation_id")}, unique=False)
         res = await submit_live_order(order=leg, correlation_id=leg["correlation_id"],
                                       send_adapter=self._live_send_adapter)
         res = dict(res or {})
         res["leg"] = leg["leg"]
         res["_order"] = leg
         return res
+
+    @staticmethod
+    async def _emit(execution_id: str | None, event_type: str,
+                    meta: dict[str, Any] | None = None, *, unique: bool | None = None) -> None:
+        """Fire-and-forget execution-timeline emit (LIVE-24 24C). Never blocks or
+        raises the trading path — a timeline write failure must not fail an order."""
+        if not execution_id:
+            return
+        try:
+            from db.live_models import emit_execution_event
+            await emit_execution_event(execution_id, event_type, meta, unique=unique)
+        except Exception as exc:  # noqa: BLE001 — timeline is audit, never blocking
+            logger.warning("EXECUTION_EVENT_EMIT_FAILED | execution_id=%s | event=%s | %s",
+                           execution_id, event_type, type(exc).__name__)
 
     async def _partial_fail_closed(self, *, intent: str, succeeded: dict, failed: dict) -> Any:
         """AUTO-FLATTEN + HALT + ALERT, using existing primitives only.
@@ -324,7 +348,7 @@ class ExecutionService:
                              "cancel": cancel_res, "blockFurtherSubmits": True})
 
     async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any,
-                            is_forced_entry: bool = False) -> Any:
+                            is_forced_entry: bool = False, execution_id: str | None = None) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
         partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
@@ -333,8 +357,10 @@ class ExecutionService:
         transmit-only readiness (LIVE-13 P0) so an open position is never trapped by
         entry-grade conditions (stale market data, day-open, risk, in-flight, ...).
 
-        LIVE-21 — ``is_forced_entry`` is forwarded to the ENTRY readiness gate only
-        (EXIT path unaffected). It relaxes solely the day_open_ok fact (see
+        LIVE-22 — ``is_forced_entry`` is forwarded to the ENTRY readiness gate only
+        (EXIT path unaffected). Context-aware fact selection lives entirely in
+        collect_runtime_readiness_facts: for forced entries it relaxes day_open_ok
+        and derives market_data_fresh from tick receive ages (see
         ``_readiness_ok``)."""
         if str(intent).upper() == "EXIT":
             ok, blockers = await self._exit_readiness_ok()
@@ -347,10 +373,14 @@ class ExecutionService:
             return self._result(False, "LIVE_NOT_READY",
                                 "StrategyRunner LIVE not ready: " + ",".join(blockers),
                                 {"blockers": blockers})
+        # LIVE-24 (24C): readiness passed → READY (entry only; exit has its own path).
+        if str(intent).upper() != "EXIT":
+            await self._emit(execution_id, "READY", {"forced": is_forced_entry})
         # Build (fail closed on any resolver failure — incl. MASTER_MISSING).
         from app.adapters.zerodha_resolver import ZerodhaResolutionError
         try:
-            legs = self._build_live_legs(label=label, is_long=is_long, intent=intent, time_tag=time_tag)
+            legs = self._build_live_legs(label=label, is_long=is_long, intent=intent,
+                                         time_tag=time_tag, execution_id=execution_id)
         except ZerodhaResolutionError as exc:
             logger.error("LIVE_%s_SYMBOL_UNRESOLVED | reason=%s — fail closed, no order built",
                          intent, exc)
@@ -381,6 +411,10 @@ class ExecutionService:
             return await self._partial_fail_closed(intent=intent, succeeded=accepted[0],
                                                    failed=failed[0])
         # Both legs acknowledged (broker-confirmed lifecycle: ACK now, fills via recon).
+        # LIVE-24 (24C): BROKER_ACK (entry) / EXIT_ACK (exit) — both legs ACKNOWLEDGED.
+        await self._emit(execution_id,
+                         "EXIT_ACK" if str(intent).upper() == "EXIT" else "BROKER_ACK",
+                         {"legs": [r.get("leg") for r in results]})
         return self._result(True, "", f"LIVE {intent} both legs acknowledged (broker-confirmed lifecycle)",
                             {"legs": results})
 
@@ -444,22 +478,80 @@ class ExecutionService:
 
         LIVE-21 — ``is_forced_entry`` (popped in ``execute_entry``) is forwarded to the
         two-leg readiness gate only; it is NOT passed to the PAPER trade-row creation
-        (paper_execution_adapter.open_strategy_trade) below, whose kwargs are unchanged."""
+        (paper_execution_adapter.open_strategy_trade) below, whose kwargs are unchanged.
+
+        LIVE-24 — one ``execution_id`` is minted HERE (the primary, sanctioned
+        generation point) and threaded through both legs, the trades row, and the
+        timeline. 24A invariant: the trades row is created ONLY after BOTH broker legs
+        are ACKNOWLEDGED (``leg_result.accepted``). 24D: a consistency validator runs
+        after linking — DETECT-ONLY (the position is real and ACKed; never flattened
+        on a mismatch)."""
+        import uuid
         is_forced_entry = bool(kwargs.pop("is_forced_entry", False))
+        # LIVE-24 (24B): execution identity — minted EXACTLY ONCE, before any leg.
+        execution_id = uuid.uuid4().hex
         label = kwargs.get("label")
         is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
+        await self._emit(execution_id, "REQUESTED",
+                         {"label": getattr(label, "value", str(label)),
+                          "is_long": is_long, "forced": is_forced_entry})
         leg_result = await self._live_two_leg(
             label=label, is_long=is_long, intent="ENTRY", time_tag=kwargs.get("current_time"),
-            is_forced_entry=is_forced_entry)
+            is_forced_entry=is_forced_entry, execution_id=execution_id)
+        # 24A INVARIANT: no trades row, no position write, until BOTH legs ACKNOWLEDGED.
         if not getattr(leg_result, "accepted", False):
             return leg_result
+        assert getattr(leg_result, "accepted", False), (
+            "LIVE-24 invariant violated: trade-row creation reached without both "
+            "legs ACKNOWLEDGED")
         trade_result = await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
         if not getattr(trade_result, "accepted", False):
             return await self._flatten_after_trade_row_failure(
                 intent="ENTRY", legs=leg_result.raw.get("legs", []),
                 reason=getattr(trade_result, "error_code", "TRADE_ROW_REJECTED"))
-        await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_result.order_id)
+        # LIVE-24 (24B): stamp the execution_id onto the trades row (additive UPDATE,
+        # off the frozen save_trade path). LIVE-24 (24C): TRADE_CREATED timeline event.
+        trade_id = trade_result.order_id
+        await self._stamp_trade_execution_id(trade_id, execution_id)
+        await self._emit(execution_id, "TRADE_CREATED", {"trade_id": trade_id})
+        await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)
+        await self._emit(execution_id, "POSITION_OPEN", {"trade_id": trade_id})
+        # LIVE-24 (24D): consistency validator — detect-only; surface but never flatten.
+        await self._run_entry_validator(execution_id, trade_id, trade_result)
         return trade_result
+
+    @staticmethod
+    async def _stamp_trade_execution_id(trade_id: str | None, execution_id: str) -> None:
+        if not trade_id:
+            return
+        try:
+            from db.live_models import set_trade_execution_id
+            await set_trade_execution_id(trade_id, execution_id)
+        except Exception as exc:  # noqa: BLE001 — stamp is metadata, never blocks
+            logger.warning("EXECUTION_ID_STAMP_FAILED | trade=%s | execution_id=%s | %s",
+                           trade_id, execution_id, type(exc).__name__)
+
+    async def _run_entry_validator(self, execution_id: str, trade_id: str | None,
+                                   trade_result: Any) -> None:
+        """LIVE-24 (24D) — run the post-ACK consistency validator. DETECT-ONLY: on a
+        ConsistencyError we log + surface it in the returned result's raw, but do NOT
+        flatten (the broker legs are ACKed and the trade row exists — a real position)."""
+        try:
+            from app.services.execution_consistency_validator import (
+                ExecutionConsistencyValidator, ConsistencyError,
+            )
+            await ExecutionConsistencyValidator().validate_entry(execution_id, trade_id)
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__
+            logger.error("EXECUTION_CONSISTENCY_ERROR | execution_id=%s | trade=%s | %s: %s",
+                         execution_id, trade_id, name, exc)
+            try:
+                raw = getattr(trade_result, "raw", None)
+                if isinstance(raw, dict):
+                    raw["consistencyError"] = str(exc)
+                    raw["consistencyOk"] = False
+            except Exception:  # noqa: BLE001
+                pass
 
     async def _live_exit(self, **kwargs: Any) -> Any:
         """LIVE exit: two-leg opposite-side close (NOT a cancel). Place exit legs, link
@@ -469,11 +561,32 @@ class ExecutionService:
         fail-closed (flatten + halt + recon-required) inside _live_two_leg."""
         label = kwargs.get("label")
         trade_id = kwargs.get("trade_id")
+        # LIVE-24 (24B): NEVER regenerate on exit — read the entry's execution_id back
+        # from the trades row. Legacy (pre-LIVE-24) trades have NULL → proceed with
+        # execution_id=None and log; do NOT fail the exit for legacy trades.
+        execution_id = await self._read_trade_execution_id(trade_id)
+        if trade_id and not execution_id:
+            logger.info("EXECUTION_ID_MISSING_LEGACY | trade=%s — exit proceeds without "
+                        "execution timeline", trade_id)
+        await self._emit(execution_id, "EXIT_REQUESTED", {"trade_id": trade_id})
         entry_is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
         leg_result = await self._live_two_leg(label=label, is_long=entry_is_long,
-                                              intent="EXIT", time_tag=kwargs.get("exit_time"))
+                                              intent="EXIT", time_tag=kwargs.get("exit_time"),
+                                              execution_id=execution_id)
         if not getattr(leg_result, "accepted", False):
             return leg_result
         await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)
         self._mark_exit_pending(trade_id, kwargs.get("exit_reason"))
         return leg_result
+
+    @staticmethod
+    async def _read_trade_execution_id(trade_id: str | None) -> str | None:
+        if not trade_id:
+            return None
+        try:
+            from db.live_models import get_trade_execution_id
+            return await get_trade_execution_id(trade_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("EXECUTION_ID_READ_FAILED | trade=%s | %s",
+                           trade_id, type(exc).__name__)
+            return None

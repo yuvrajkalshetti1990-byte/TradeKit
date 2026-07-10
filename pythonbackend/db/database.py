@@ -151,6 +151,10 @@ async def init_db() -> None:
                 ("last_reconciled_at", "TEXT"),
                 ("reconciliation_status", "TEXT"),
                 ("reconciliation_reason", "TEXT"),
+                # LIVE-24 (24B): execution identity — one uuid per LIVE strategy
+                # action, shared by the trades row + both live_orders legs + fills +
+                # timeline. Additive, storage-only. PAPER rows default NULL.
+                ("execution_id", "TEXT"),
             ]
             _added_live: list[str] = []
             for col, coltype in _live_trade_cols:

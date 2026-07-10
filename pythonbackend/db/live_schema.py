@@ -133,12 +133,27 @@ CREATE TABLE IF NOT EXISTS live_reconciliation_state (
 )
 """
 
+# LIVE-24 (24C) — append-only execution timeline, scoped by execution_id. This is
+# the EXECUTION lifecycle audit (REQUESTED → READY → BROKER_* → TRADE_CREATED →
+# POSITION_* → RECONCILED). Deliberately SEPARATE from live_order_events (per-order
+# audit) — do NOT mix the two. Append-only; one row per emitted lifecycle event.
+EXECUTION_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS execution_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    execution_id TEXT NOT NULL,
+    event_type   TEXT NOT NULL,
+    ts           TEXT NOT NULL,
+    meta         TEXT
+)
+"""
+
 LIVE_TABLE_DDL: tuple[str, ...] = (
     LIVE_ORDERS_DDL,
     BROKER_FILLS_DDL,
     LIVE_ORDER_EVENTS_DDL,
     LIVE_RECONCILIATION_EVENTS_DDL,
     LIVE_RECONCILIATION_STATE_DDL,
+    EXECUTION_EVENTS_DDL,
 )
 
 # Additive columns for pre-existing tables created by an earlier LIVE-3 pass.
@@ -149,6 +164,8 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("transaction_type", "TEXT"),
         ("execution_broker", "TEXT"),
         ("raw_fill_json", "TEXT"),
+        # LIVE-24 (24B): execution identity on the fill row.
+        ("execution_id", "TEXT"),
     ],
     "live_order_events": [
         ("live_order_id", "TEXT"),
@@ -163,6 +180,8 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("reconciliation_status", "TEXT"),
         ("reconciliation_reason", "TEXT"),
         ("straddle_group_id", "TEXT"),
+        # LIVE-24 (24B): execution identity on each order leg.
+        ("execution_id", "TEXT"),
     ],
 }
 
@@ -178,6 +197,10 @@ LIVE_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_live_order_events_order_id ON live_order_events(broker_order_id)",
     "CREATE INDEX IF NOT EXISTS idx_live_recon_run_id ON live_reconciliation_events(run_id)",
     "CREATE INDEX IF NOT EXISTS idx_live_recon_trade_id ON live_reconciliation_events(trade_id)",
+    # LIVE-24 (24B/24C): execution_id lookups across orders, fills, and timeline.
+    "CREATE INDEX IF NOT EXISTS idx_live_orders_execution_id ON live_orders(execution_id)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_fills_execution_id ON broker_fills(execution_id)",
+    "CREATE INDEX IF NOT EXISTS idx_execution_events_execution_id ON execution_events(execution_id)",
 )
 
 

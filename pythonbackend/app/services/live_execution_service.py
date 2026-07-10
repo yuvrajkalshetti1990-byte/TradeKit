@@ -179,6 +179,8 @@ async def _persist_place_result(order, correlation_id, broker, account, result) 
         "validity": order.get("validity"), "requested_qty": order.get("qty"),
         "pending_qty": order.get("qty"), "correlation_id": correlation_id,
         "straddle_group_id": order.get("straddle_group_id"),
+        # LIVE-24 (24B): carry execution identity onto the persisted order leg.
+        "execution_id": order.get("execution_id"),
         "status": "CREATED",
     })
     if status == "ACKNOWLEDGED":

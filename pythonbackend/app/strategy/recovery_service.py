@@ -107,6 +107,31 @@ class RecoveryService:
                     "MTM_HALT_RESTORED | index=%s | scopes=%s", self._r.index_name, ", ".join(_restored_scopes)
                 )
 
+            # LIVE-23: restore persisted day-open anchors on EVERY startup (CLEAN_START +
+            # CRASH_RECOVERY). DayOpenService persists a confirmed day_open immediately at
+            # acquisition (~09:15), so a restart inside the 09:15–09:18 window must restore
+            # it here instead of re-waiting for the 09:18 bar. This restores day_open*
+            # METADATA ONLY — position rehydration below remains CRASH_RECOVERY-only.
+            from db.models import load_strike_state_json as _load_ss_json
+            for _do_label, _do_strike in self._r.strikes.items():
+                _do_meta = await _load_ss_json(_do_strike.strike_price, today_str)
+                if not _do_meta:
+                    continue
+                _do_rehydrated = StrikeState.from_dict(_do_meta)
+                if _do_rehydrated.day_open:
+                    _do_strike.day_open = _do_rehydrated.day_open
+                    _do_strike.ce_day_open = _do_rehydrated.ce_day_open
+                    _do_strike.pe_day_open = _do_rehydrated.pe_day_open
+                    _do_strike.day_open_source = _do_rehydrated.day_open_source
+                    _do_strike.day_open_timestamp = _do_rehydrated.day_open_timestamp
+                    _do_strike.day_open_confirmed = _do_rehydrated.day_open_confirmed
+                    _do_strike.day_open_mismatch = _do_rehydrated.day_open_mismatch
+                    logger.info(
+                        f"DAY_OPEN_RESTORED | strike={_do_label.value} | "
+                        f"day_open={_do_strike.day_open} | source={_do_strike.day_open_source} | "
+                        f"confirmed={_do_strike.day_open_confirmed}"
+                    )
+
             # CLEAN_START: skip position rehydration — no active positions to restore
             if getattr(self._r, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
                 # DB does not expose FORCED_TICK as a top-level field; any same-direction
@@ -164,20 +189,8 @@ class RecoveryService:
                         logger.info(
                             f"CRASH_RECOVERY [{label.value}]: forced_entry_used=True restored from DB."
                         )
-                    # TIER 3 RECOVERY: Restore session anchors from DB if today
-                    if rehydrated.day_open:
-                        strike.day_open = rehydrated.day_open
-                        strike.ce_day_open = rehydrated.ce_day_open
-                        strike.pe_day_open = rehydrated.pe_day_open
-                        strike.day_open_source = rehydrated.day_open_source
-                        strike.day_open_timestamp = rehydrated.day_open_timestamp
-                        strike.day_open_confirmed = rehydrated.day_open_confirmed
-                        strike.day_open_mismatch = rehydrated.day_open_mismatch
-                        logger.info(
-                            f"ANCHOR_RECOVERED [TIER 3] [{label.value}]: "
-                            f"day_open={strike.day_open} source={strike.day_open_source} "
-                            f"confirmed={strike.day_open_confirmed}"
-                        )
+                    # TIER 3 RECOVERY (session anchors / day_open): moved to the LIVE-23
+                    # block above the CLEAN_START guard so it runs on EVERY startup.
 
                     if rehydrated.indicators.recursive_state.rsi_avg_gain:
                         strike.indicators = rehydrated.indicators
