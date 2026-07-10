@@ -1,3 +1,16 @@
+# ── SSL cert patch (macOS) ────────────────────────────────────────────────────
+# Python 3.12 on macOS ships without system CA certs at the expected path,
+# causing FYERS WebSocket to fail with CERTIFICATE_VERIFY_FAILED.
+# We set SSL_CERT_FILE to the certifi bundle BEFORE any SSL connections open.
+import os as _os
+try:
+    import certifi as _certifi
+    _os.environ.setdefault("SSL_CERT_FILE", _certifi.where())
+    _os.environ.setdefault("REQUESTS_CA_BUNDLE", _certifi.where())
+except ImportError:
+    pass  # certifi not installed — fall back to system defaults
+# ─────────────────────────────────────────────────────────────────────────────
+
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

@@ -10,3 +10,4 @@ websockets>=13.0
 pydantic>=2.5.0
 fyers-apiv3>=3.0.0
 kiteconnect>=5.0.0
+certifi>=2024.0.0
