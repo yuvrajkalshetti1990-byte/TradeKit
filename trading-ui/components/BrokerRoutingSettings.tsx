@@ -505,7 +505,7 @@ const BrokerRoutingSettings = () => {
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Mode change failed');
       const d = json.data;
-      // Orchestrator returns its state (selectedMode/effectiveMode/...). Tolerate the
+      // Orchestrator returns its state (selectedMode/status/...). Tolerate the
       // older {mode,readiness,syncSteps} shape too.
       const sel: Mode = (d.selectedMode || d.mode || mode) as Mode;
       setRouting((prev) => (prev ? { ...prev, strategyExecutionMode: sel } : prev));

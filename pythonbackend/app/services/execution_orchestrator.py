@@ -1,26 +1,23 @@
 """LIVE-13 — Execution Orchestrator (LIVE preparation + readiness STATUS authority).
 
-SELECTED mode is the single execution ROUTING authority (see ``ExecutionService``):
+SELECTED mode is the SINGLE execution authority (see ``ExecutionService._mode``):
 routing follows the operator's selection ONLY and is never silently downgraded. This
 module owns the *other* half — LIVE preparation and the readiness STATUS system — and
 never re-routes execution.
 
-Two distinct concepts:
+  SELECTED mode    — the operator's desire (PAPER | LIVE). Persisted (one global
+                     store ``data/execution_orchestrator.json``). The single execution
+                     routing authority; the only operator execution control besides
+                     Emergency Stop.
+  executionStatus  — a runtime-computed READINESS STATUS (state machine below:
+                     PAPER / PREPARING_LIVE / WAITING_* / LIVE_ACTIVE / DEGRADED_* /
+                     EMERGENCY_STOPPED). Observability only — NEVER a routing input.
+                     ``ExecutionService`` routes on SELECTED mode and lets the
+                     readiness gate REJECT (never re-route) a not-ready LIVE order.
+                     NEVER persisted, NEVER trusted from disk — recomputed each tick.
 
-  SELECTED mode   — the operator's desire (PAPER | LIVE). Persisted (one global
-                    store ``data/execution_orchestrator.json``). The single execution
-                    routing authority; the only operator execution control besides
-                    Emergency Stop.
-  EFFECTIVE mode  — a runtime-computed READINESS STATUS signal (``LIVE`` == "LIVE
-                    execution is technically ready right now", else ``PAPER``). It is
-                    ``LIVE`` only when SELECTED is LIVE *and* every prerequisite is
-                    healthy *and* the market / day-open / first-tick gates are
-                    satisfied. It is surfaced for status/observability only (the
-                    read-only order poller gates on SELECTED mode, not this) — it is
-                    NOT an execution routing input. ``ExecutionService`` routes on
-                    SELECTED mode and lets the readiness gate REJECT (never re-route)
-                    a not-ready LIVE order. NEVER persisted, NEVER trusted from disk —
-                    recomputed each tick.
+(LIVE-27: the former ``effectiveMode`` runtime field — a PAPER/LIVE duplicate of this
+status — was removed entirely. ``status`` is the only readiness surface.)
 
 The orchestrator is the only caller of the retained enforcement services
 (``live_capability``, ``live_execution_arm``, ``live_kill_switch``): when LIVE is
@@ -34,8 +31,8 @@ path armed so open positions can still be EXITED. It therefore does NOT engage t
 kill switch or disarm capability/arm (either would also block exits). The kill switch
 remains the separate total-lockdown control.
 
-Fail-safe posture: default SELECTED=PAPER, default EFFECTIVE=PAPER, and the effective
-readiness status can only ever become LIVE after a successful ``evaluate()``.
+Fail-safe posture: default SELECTED=PAPER, default status=PAPER, and the readiness
+status can only ever become LIVE_ACTIVE after a successful ``evaluate()``.
 """
 from __future__ import annotations
 
@@ -71,7 +68,7 @@ _DEFAULT: dict[str, Any] = {
     "reason": None,
 }
 
-# ── Status values (effective-mode state machine) ────────────────────────────────
+# ── Status values (readiness-status state machine) ──────────────────────────────
 STATUS_PAPER = "PAPER"
 STATUS_PREPARING = "PREPARING_LIVE"
 STATUS_WAITING_MARKET = "WAITING_FOR_MARKET"
@@ -80,9 +77,14 @@ STATUS_WAITING_FIRST_TICK = "WAITING_FOR_FIRST_TICK"
 STATUS_LIVE_ACTIVE = "LIVE_ACTIVE"
 STATUS_DEGRADED = "DEGRADED_PAPER"
 STATUS_EMERGENCY = "EMERGENCY_STOPPED"
-# Finding 2 (P0) — LIVE health degraded WHILE real broker positions are open. Effective
-# mode is held at LIVE (never PAPER) so exits are not fake-closed; new entries blocked.
+# Finding 2 (P0) — LIVE health degraded WHILE real broker positions are open. Status is
+# held in this LIVE-family state (never a PAPER degrade) so exits are not fake-closed
+# (routing stays on SELECTED=LIVE); new entries blocked.
 STATUS_DEGRADED_OPEN_POSITIONS = "LIVE_DEGRADED_OPEN_POSITIONS"
+
+# Statuses in which LIVE execution is actively engaged (used only for display/warning
+# suppression — never for routing, which reads SELECTED mode exclusively).
+_LIVE_ENGAGED_STATUSES = (STATUS_LIVE_ACTIVE, STATUS_DEGRADED_OPEN_POSITIONS)
 
 _lock = threading.RLock()
 
@@ -131,8 +133,7 @@ def _persist(record: dict[str, Any]) -> dict[str, Any]:
 # ── Runtime (computed) state — never persisted ──────────────────────────────────
 class _Runtime:
     def __init__(self) -> None:
-        self.effective_mode: str = "PAPER"   # fail-safe default
-        self.status: str = STATUS_PAPER
+        self.status: str = STATUS_PAPER      # fail-safe default
         self.reason: str | None = None
         self.warnings: list[str] = []
         self.preparation: list[dict[str, Any]] = []
@@ -150,26 +151,16 @@ def get_selected_mode() -> str:
     return load_state()["selectedMode"]
 
 
-def get_effective_mode() -> str:
-    """READINESS STATUS signal — NOT a routing input. Returns 'LIVE' when all
-    prerequisites are met and market gates are satisfied, else 'PAPER'.
-    ``get_selected_mode()`` is the sole routing authority (see ExecutionService._mode).
-    Retained for status/observability and UI compatibility only."""
-    with _lock:
-        return _rt.effective_mode
-
-
 def is_emergency_stopped() -> bool:
     return load_state()["emergencyStop"] is True
 
 
 def get_state() -> dict[str, Any]:
-    """Full state for the status API. Combines persisted selected + runtime effective."""
+    """Full state for the status API. Combines persisted selected + runtime status."""
     st = load_state()
     with _lock:
         return {
             "selectedMode": st["selectedMode"],
-            "effectiveMode": _rt.effective_mode,
             "status": _rt.status,
             "reason": _rt.reason,
             "warnings": list(_rt.warnings),
@@ -182,12 +173,11 @@ def get_state() -> dict[str, Any]:
         }
 
 
-def _set_runtime(*, effective: str, status: str, reason: str | None,
+def _set_runtime(*, status: str, reason: str | None,
                  warnings: list[str] | None = None,
                  preparation: list[dict[str, Any]] | None = None) -> None:
     with _lock:
-        prev = _rt.effective_mode
-        _rt.effective_mode = "LIVE" if str(effective).upper() == "LIVE" else "PAPER"
+        prev = _rt.status
         _rt.status = status
         _rt.reason = reason
         if warnings is not None:
@@ -195,9 +185,8 @@ def _set_runtime(*, effective: str, status: str, reason: str | None,
         if preparation is not None:
             _rt.preparation = list(preparation)
         _rt.last_eval_at = _now_iso()
-    if prev != _rt.effective_mode:
-        logger.warning("EXEC_EFFECTIVE_MODE_CHANGED | %s -> %s | status=%s | reason=%s",
-                       prev, _rt.effective_mode, status, reason)
+    if prev != status:
+        logger.warning("EXEC_STATUS_CHANGED | %s -> %s | reason=%s", prev, status, reason)
 
 
 # ── Driving the retained enforcement services (orchestrator is the only caller) ──
@@ -225,7 +214,7 @@ def _arm_live(reason: str) -> None:
 
 def _stand_down_live(reason: str, *, engage_kill_switch: bool = True) -> None:
     """Disarm capability + arm and (optionally) engage the kill switch. The default
-    safe posture whenever effective mode is not LIVE. Idempotent; never raises."""
+    safe posture whenever LIVE is not selected-and-ready. Idempotent; never raises."""
     from app.services.live_capability import set_capability, is_capability_enabled
     from app.services.live_execution_arm import set_arm_state, is_execution_armed
     from app.adapters.live_kill_switch import engage_kill_switch as _engage, is_engaged
@@ -320,8 +309,7 @@ def set_selected_mode(mode: str, *, reason: str | None = None,
     if m == "PAPER":
         # Immediate safe stand-down; routing flips to PAPER at once (no waiting for tick).
         _stand_down_live("operator selected PAPER")
-        _set_runtime(effective="PAPER", status=STATUS_PAPER, reason=None,
-                     warnings=[], preparation=[])
+        _set_runtime(status=STATUS_PAPER, reason=None, warnings=[], preparation=[])
         with _lock:
             _rt.prep_started_at = None
     else:
@@ -375,23 +363,23 @@ def set_emergency_stop(engaged: bool, *, reason: str | None = None,
     logger.warning("EXEC_EMERGENCY_STOP | engaged=%s | by=%s", bool(engaged), record["emergencyStopBy"])
     if engaged:
         # Entry freeze only — DO NOT stand down the LIVE broker path (that would trap
-        # exits). Effective status shows EMERGENCY (readiness indicator, not routing).
-        _set_runtime(effective="PAPER", status=STATUS_EMERGENCY,
+        # exits). Status shows EMERGENCY (readiness indicator, not routing).
+        _set_runtime(status=STATUS_EMERGENCY,
                      reason="Emergency stop engaged — new LIVE entries frozen; exits allowed.",
                      warnings=[], preparation=[])
     return record
 
 
-# ── The periodic evaluation (effective-mode state machine) ──────────────────────
+# ── The periodic evaluation (readiness-status state machine) ────────────────────
 async def evaluate(index: str | None = None) -> dict[str, Any]:
-    """One orchestration tick. Computes effective mode, drives the enforcement
-    services, derives status/reason/warnings. Safe to call repeatedly; never raises."""
+    """One orchestration tick. Drives the enforcement services and derives the
+    readiness status/reason/warnings. Safe to call repeatedly; never raises."""
     try:
         return await _evaluate_inner(index)
-    except Exception as exc:  # never let a tick fail unsafely — fall back to PAPER
+    except Exception as exc:  # never let a tick fail unsafely — stand LIVE down
         logger.exception("EXEC_ORCH_EVALUATE_ERROR | %s", type(exc).__name__)
         _stand_down_live(f"evaluate error: {type(exc).__name__}")
-        _set_runtime(effective="PAPER", status=STATUS_DEGRADED,
+        _set_runtime(status=STATUS_DEGRADED,
                      reason="Switched to PAPER because LIVE execution is currently unavailable.")
         return get_state()
 
@@ -437,16 +425,16 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
             selected = "LIVE"  # fall through to the LIVE preparation path below
         else:
             _stand_down_live("selected PAPER")
-            _set_runtime(effective="PAPER", status=STATUS_PAPER, reason=None,
+            _set_runtime(status=STATUS_PAPER, reason=None,
                          warnings=([_ww] if _ww else []), preparation=[])
             return get_state()
 
     # 2. Emergency stop → ENTRY freeze. Do NOT stand down the LIVE broker path: exits
     #    must remain transmittable so open positions can be flattened. The entry freeze
     #    is enforced at the ExecutionService routing boundary (is_emergency_stopped()).
-    #    Effective status shows EMERGENCY (readiness indicator, not routing).
+    #    Status shows EMERGENCY (readiness indicator, not routing).
     if st["emergencyStop"]:
-        _set_runtime(effective="PAPER", status=STATUS_EMERGENCY,
+        _set_runtime(status=STATUS_EMERGENCY,
                      reason="Emergency stop engaged — new LIVE entries frozen; exits allowed.",
                      warnings=[], preparation=[])
         return get_state()
@@ -486,17 +474,16 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
     )
     live_allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
 
-    # 3e. Derive status + reason + effective mode.
-    effective, status, reason = _derive(report, verdict, live_allowed)
+    # 3e. Derive status + reason.
+    status, reason = _derive(report, verdict, live_allowed)
 
-    # 3e′. FINDING 2 (P0) — open-position orphan guard. NEVER demote LIVE→PAPER while
-    # there are open positions from the LIVE session: routing a subsequent exit to the
-    # PAPER adapter would fake-close the strategy trade (booking LTP P&L) while the REAL
-    # broker position stays open and unmanaged — unbounded loss. Instead hold effective
-    # LIVE so exits route to the broker (blocked by readiness until the session is
-    # restored — never faked), keep new entries blocked, and raise a CRITICAL alert.
-    if effective == "PAPER" and prep.has_active_positions(idx):
-        effective = "LIVE"
+    # 3e′. FINDING 2 (P0) — open-position orphan guard. NEVER report a PAPER-family
+    # degrade while there are open positions from the LIVE session: routing stays on
+    # SELECTED=LIVE regardless (routing never re-routes), so a subsequent exit goes to
+    # the broker (blocked by readiness until the session is restored — never faked).
+    # Surface the LIVE-family degraded status, keep new entries blocked, and raise a
+    # CRITICAL alert.
+    if status != STATUS_LIVE_ACTIVE and prep.has_active_positions(idx):
         status = STATUS_DEGRADED_OPEN_POSITIONS
         reason = ("CRITICAL: broker health degraded with open LIVE position(s). New "
                   "entries are blocked; exits will execute only when the broker session "
@@ -504,46 +491,45 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
         logger.critical("EXEC_LIVE_DEGRADED_OPEN_POSITIONS | %s", reason)
 
     # 3f. Timeout overlay (warning ~09:12, critical ~09:15) — never silent.
-    warnings = _timeout_overlay(report, effective, status, reason)
+    warnings = _timeout_overlay(report, status, reason)
     # Warmup-health: if the engine is not warmed by the deadline, Day Open + indicators
     # are delayed — surface it (observability only; never starts the engine).
     _ww = prep.warmup_warning(idx)
     if _ww and _ww not in warnings:
         warnings.insert(0, _ww)
 
-    _set_runtime(effective=effective, status=status, reason=reason,
-                 warnings=warnings, preparation=steps)
+    _set_runtime(status=status, reason=reason, warnings=warnings, preparation=steps)
     return get_state()
 
 
 def _derive(report: dict[str, Any], verdict: dict[str, Any],
-            live_allowed: bool) -> tuple[str, str, str | None]:
-    """Map the preparation report + readiness verdict to (effective, status, reason).
+            live_allowed: bool) -> tuple[str, str | None]:
+    """Map the preparation report + readiness verdict to (status, reason).
     Market-open / day-open / first-tick are EXPECTED preparation states, never
     failures."""
     # A non-market prerequisite is not yet satisfied. If every failed prerequisite is
     # auto-recoverable we are still PREPARING; otherwise we DEGRADE transparently.
     if report["has_blocking_failure"]:
         if report.get("recoverable_pending"):
-            return "PAPER", STATUS_PREPARING, report["operator_reason"]
-        return "PAPER", STATUS_DEGRADED, report["operator_reason"]
+            return STATUS_PREPARING, report["operator_reason"]
+        return STATUS_DEGRADED, report["operator_reason"]
 
     # Pre-market / day-open / first-tick gating (not failures).
     if not report["market_open"]:
-        return "PAPER", STATUS_WAITING_MARKET, "Waiting for market open."
+        return STATUS_WAITING_MARKET, "Waiting for market open."
     if not report["day_open_ok"]:
-        return "PAPER", STATUS_WAITING_DAY_OPEN, "Waiting for Day Open."
+        return STATUS_WAITING_DAY_OPEN, "Waiting for Day Open."
     if not report["first_tick_ok"]:
-        return "PAPER", STATUS_WAITING_FIRST_TICK, "Waiting for first market tick."
+        return STATUS_WAITING_FIRST_TICK, "Waiting for first market tick."
 
     # Market is open, day-open captured, first tick seen. Final readiness decides.
     if live_allowed:
-        return "LIVE", STATUS_LIVE_ACTIVE, None
+        return STATUS_LIVE_ACTIVE, None
 
     # Readiness still NO-GO for some recoverable reason → degrade transparently.
     reason = report.get("operator_reason") or \
         "Switched to PAPER because LIVE execution is currently unavailable."
-    return "PAPER", STATUS_DEGRADED, reason
+    return STATUS_DEGRADED, reason
 
 
 # Grace (minutes AFTER market open) before slow LIVE preparation becomes a warning.
@@ -557,14 +543,15 @@ _PREP_WARN_AFTER_OPEN_MIN = 3
 _PREP_CRIT_AFTER_OPEN_MIN = 5
 
 
-def _timeout_overlay(report: dict[str, Any], effective: str, status: str,
+def _timeout_overlay(report: dict[str, Any], status: str,
                      reason: str | None) -> list[str]:
-    """Post-open-only preparation warnings. Returns [] while effective mode is LIVE and
-    (critically) BEFORE the market opens — normal pre-market waiting is never surfaced
-    as a warning. After open, a warning appears only once preparation exceeds a
-    reasonable grace, anchored to minutes-since-open, not a fixed clock deadline."""
+    """Post-open-only preparation warnings. Returns [] while LIVE is actively engaged
+    (LIVE_ACTIVE / LIVE_DEGRADED_OPEN_POSITIONS) and (critically) BEFORE the market
+    opens — normal pre-market waiting is never surfaced as a warning. After open, a
+    warning appears only once preparation exceeds a reasonable grace, anchored to
+    minutes-since-open, not a fixed clock deadline."""
     warnings: list[str] = []
-    if effective == "LIVE" or not report.get("market_open"):
+    if status in _LIVE_ENGAGED_STATUSES or not report.get("market_open"):
         return warnings
     mins_since_open = max(0, int(report["now_min_ist"]) - _MARKET_OPEN_MIN)
     pending = (reason or "completing LIVE preparation").rstrip(".")

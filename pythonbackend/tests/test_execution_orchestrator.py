@@ -1,6 +1,6 @@
 """LIVE-13 — Execution Orchestrator state-machine tests.
 
-Pure unit tests of the selected/effective state machine. Health assessment, the
+Pure unit tests of the selected-mode / readiness-status state machine. Health assessment, the
 readiness gate, and the enforcement-service drivers are all monkeypatched so these
 tests are deterministic, offline, and have no disk/broker side effects. Async entry
 points are driven with ``asyncio.run`` so no pytest-asyncio plugin is required.
@@ -81,9 +81,8 @@ def test_paper_selected_routes_paper(monkeypatch):
     orch.set_selected_mode("PAPER")
     st = asyncio.run(orch.evaluate("NIFTY"))
     assert st["selectedMode"] == "PAPER"
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_PAPER
-    assert orch.get_effective_mode() == "PAPER"
+    assert "effectiveMode" not in st  # LIVE-27: concept removed entirely
 
 
 # ── Scenario 2: LIVE + everything healthy → routes LIVE ─────────────────────────
@@ -93,7 +92,6 @@ def test_live_all_green_routes_live(monkeypatch):
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
     assert st["selectedMode"] == "LIVE"
-    assert st["effectiveMode"] == "LIVE"
     assert st["status"] == orch.STATUS_LIVE_ACTIVE
     assert st["reason"] is None
 
@@ -107,7 +105,6 @@ def test_live_recoverable_pending_is_preparing(monkeypatch):
     _set_readiness(monkeypatch, False)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_PREPARING
     assert "Broker session expired" in st["reason"]
 
@@ -121,15 +118,15 @@ def test_live_hard_failure_is_degraded(monkeypatch):
     _set_readiness(monkeypatch, False)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_DEGRADED
     assert st["reason"] == "Static IP is not allowlisted."
 
 
 # ── Finding 2 (P0): open-position orphan guard — NEVER demote to PAPER with open positions
 def test_open_position_orphan_guard_holds_live(monkeypatch):
-    """LIVE health degrades (session lost) WHILE a real position is open → effective
-    mode is held at LIVE (never PAPER), so the exit is not fake-closed. Critical alert."""
+    """LIVE health degrades (session lost) WHILE a real position is open → status is
+    held in the LIVE-family degraded state (never a PAPER degrade); routing stays on
+    SELECTED=LIVE so the exit is not fake-closed. Critical alert."""
     rep = _report(technical_ready=False, has_blocking_failure=True, recoverable_pending=False,
                   operator_reason="Broker session expired. Automatic retry in progress.")
     monkeypatch.setattr(prep, "assess", _make_async(rep))
@@ -137,7 +134,6 @@ def test_open_position_orphan_guard_holds_live(monkeypatch):
     _set_readiness(monkeypatch, False)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "LIVE"   # held — NOT demoted to PAPER
     assert st["status"] == orch.STATUS_DEGRADED_OPEN_POSITIONS
     assert "CRITICAL" in (st["reason"] or "")
 
@@ -151,7 +147,6 @@ def test_degrade_to_paper_safe_when_no_open_positions(monkeypatch):
     _set_readiness(monkeypatch, False)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_DEGRADED
 
 
@@ -162,7 +157,6 @@ def test_live_market_closed_waits(monkeypatch):
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_WAITING_MARKET
     assert st["reason"] == "Waiting for market open."
 
@@ -174,7 +168,6 @@ def test_live_waiting_day_open(monkeypatch):
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_WAITING_DAY_OPEN
     assert st["reason"] == "Waiting for Day Open."
 
@@ -186,7 +179,6 @@ def test_live_waiting_first_tick(monkeypatch):
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     st = asyncio.run(orch.evaluate("NIFTY"))
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_WAITING_FIRST_TICK
     assert st["reason"] == "Waiting for first market tick."
 
@@ -199,23 +191,23 @@ def test_emergency_stop_forces_paper(monkeypatch):
     orch.set_emergency_stop(True, reason="operator brake")
     st = asyncio.run(orch.evaluate("NIFTY"))
     assert st["selectedMode"] == "LIVE"  # selection unchanged
-    assert st["effectiveMode"] == "PAPER"
     assert st["status"] == orch.STATUS_EMERGENCY
     # clearing it allows auto-restore to LIVE
     orch.set_emergency_stop(False)
     st2 = asyncio.run(orch.evaluate("NIFTY"))
-    assert st2["effectiveMode"] == "LIVE"
+    assert st2["status"] == orch.STATUS_LIVE_ACTIVE
 
 
 # ── Selecting PAPER immediately stands LIVE down (no waiting for a tick) ─────────
-def test_select_paper_immediately_effective_paper(monkeypatch):
+def test_select_paper_immediately_stands_down(monkeypatch):
     monkeypatch.setattr(prep, "assess", _make_async(_report()))
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     asyncio.run(orch.evaluate("NIFTY"))
-    assert orch.get_effective_mode() == "LIVE"
+    assert orch.get_state()["status"] == orch.STATUS_LIVE_ACTIVE
     orch.set_selected_mode("PAPER")  # synchronous stand-down
-    assert orch.get_effective_mode() == "PAPER"
+    assert orch.get_state()["status"] == orch.STATUS_PAPER
+    assert orch.get_selected_mode() == "PAPER"
 
 
 # ── Timeout overlay: warning only AFTER market open + grace (elapsed-since-open) ────
@@ -245,20 +237,44 @@ def test_no_prep_warning_before_market_open(monkeypatch):
     assert st["status"] == "WAITING_FOR_MARKET"
 
 
-# ── Default posture: effective mode is PAPER before any evaluation ──────────────
-def test_default_effective_is_paper():
+# ── Default posture: readiness status is PAPER before any evaluation ────────────
+def test_default_status_is_paper():
     orch.reset_for_tests()
-    assert orch.get_effective_mode() == "PAPER"
+    assert orch.get_state()["status"] == orch.STATUS_PAPER
 
 
-# ── Restart safety: effective is never trusted from disk (recomputed) ───────────
-def test_restart_recomputes_effective(monkeypatch):
+# ── Restart safety: readiness status is never trusted from disk (recomputed) ────
+def test_restart_recomputes_status(monkeypatch):
     # Persist LIVE selection, then simulate a fresh process (reset runtime only).
     monkeypatch.setattr(prep, "assess", _make_async(_report()))
     _set_readiness(monkeypatch, True)
     orch.set_selected_mode("LIVE")
     asyncio.run(orch.evaluate("NIFTY"))
-    assert orch.get_effective_mode() == "LIVE"
+    assert orch.get_state()["status"] == orch.STATUS_LIVE_ACTIVE
     orch.reset_for_tests()                      # fresh process
-    assert orch.get_effective_mode() == "PAPER"  # never trusted from disk
+    assert orch.get_state()["status"] == orch.STATUS_PAPER  # never trusted from disk
     assert orch.get_selected_mode() == "LIVE"    # selection survives
+
+
+# ── LIVE-27 regression: PAPER→LIVE→PAPER→LIVE→PAPER — routing flips immediately ─
+def test_mode_flips_route_immediately_no_stale_state(monkeypatch):
+    """Selected mode is the ONLY execution authority. Every flip must be visible
+    IMMEDIATELY at the routing boundary (ExecutionService._mode) with no stale
+    runtime state left behind — no second mode field exists to disagree with it."""
+    from app.services.execution_service import ExecutionService
+
+    async def _no_exposure(_idx):
+        return {"blocked": False, "reasons": [], "evidence": {}}
+    monkeypatch.setattr(prep, "unresolved_live_exposure", _no_exposure)
+    svc = ExecutionService(runner=None)
+
+    for target in ("PAPER", "LIVE", "PAPER", "LIVE", "PAPER"):
+        asyncio.run(orch.request_selected_mode(target, index="NIFTY"))
+        st = orch.get_state()
+        assert orch.get_selected_mode() == target      # persisted authority
+        assert st["selectedMode"] == target            # status API agrees
+        assert svc._mode == target                     # routing boundary agrees NOW
+        assert "effectiveMode" not in st               # no duplicate mode state
+        if target == "PAPER":
+            # Synchronous stand-down: no stale LIVE readiness status survives the flip.
+            assert st["status"] == orch.STATUS_PAPER

@@ -95,15 +95,15 @@ def _merge_execution_orchestrator(data: dict[str, Any]) -> dict[str, Any]:
     ``executionMode`` reports the SELECTED mode — the honest execution ROUTING
     authority — so the UI never implies PAPER while the operator has LIVE selected (and
     vice versa). Readiness is surfaced separately as ``liveReady`` +
-    ``executionStatus`` / ``executionReason`` / ``executionWarnings``. ``effectiveMode``
-    is retained (compat) but now denotes the readiness STATUS signal, not routing."""
+    ``executionStatus`` / ``executionReason`` / ``executionWarnings``. (LIVE-27: the
+    duplicated ``effectiveMode`` field was removed; ``executionStatus`` is the only
+    readiness status surface.)"""
     try:
         from app.services import execution_orchestrator as orch
         st = orch.get_state()
         data["selectedMode"] = st["selectedMode"]
-        data["effectiveMode"] = st["effectiveMode"]        # readiness status (NOT routing)
         data["executionMode"] = st["selectedMode"]         # routing authority = SELECTED
-        data["liveReady"] = (st["effectiveMode"] == "LIVE")
+        data["liveReady"] = (st["status"] == orch.STATUS_LIVE_ACTIVE)
         data["executionStatus"] = st["status"]
         data["executionReason"] = st["reason"]
         data["executionWarnings"] = st["warnings"]

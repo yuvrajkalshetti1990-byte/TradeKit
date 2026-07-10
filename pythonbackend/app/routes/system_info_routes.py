@@ -276,7 +276,6 @@ async def system_diagnostics(index: str = "NIFTY") -> dict[str, Any]:
         _OK if exec_status in ("READY", "LIVE") else (_UNKNOWN if exec_status is None else _WARN),
         status_data.get("executionReason") or (exec_status or "UNKNOWN"),
         {"selectedMode": selected,
-         "effectiveMode": status_data.get("effectiveMode"),
          "executionStatus": exec_status,
          "emergencyStop": status_data.get("emergencyStop"),
          "warnings": status_data.get("executionWarnings"),

@@ -48,7 +48,7 @@ def _status(**over):
         "barIndex": 42, "currentTime": "2026-07-03T09:18:00Z",
         "readyForNormalSignals": True, "strategyWarmingUp": False,
         "readinessReason": "READY_FOR_NORMAL_SIGNALS",
-        "executionStatus": "READY", "selectedMode": "PAPER", "effectiveMode": "PAPER",
+        "executionStatus": "READY", "selectedMode": "PAPER",
         "emergencyStop": False, "executionReason": "PAPER_OK", "executionWarnings": [],
         "strikes": {"S3": {"dayOpen": 120.5, "dayOpenSource": "BROKER_OPTION_OPEN_0915",
                             "dayOpenTimestamp": "2026-07-03T09:15:03Z"}},

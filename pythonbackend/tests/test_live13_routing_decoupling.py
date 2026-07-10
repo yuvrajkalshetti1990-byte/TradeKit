@@ -2,7 +2,7 @@
 
 Verifies:
   * execution routing is exactly PAPER | LIVE, decided ONLY at the routing boundary;
-  * routing follows the operator's SELECTED mode (not the effective readiness signal);
+  * routing follows the operator's SELECTED mode (readiness is a status, never a router);
   * selecting PAPER routes only paper orders;
   * selecting LIVE routes only live orders — a not-ready LIVE entry is REJECTED with an
     explicit reason, NEVER silently downgraded to the paper adapter;
@@ -108,7 +108,6 @@ def test_engine_autostart_is_independent_of_execution_routing():
     import app.services.auto_schedule as sched
     src = inspect.getsource(sched.run_tick)
     assert "get_selected_mode" not in src
-    assert "get_effective_mode" not in src
     assert "selectedMode" not in src
     # The renamed engine-lifecycle setting drives it (not a paper/live concept).
     assert "autoStartEngineEnabled" in src

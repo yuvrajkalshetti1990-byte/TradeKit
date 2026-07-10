@@ -51,7 +51,6 @@ interface MarketOpenEntry { enabled: boolean; waitSec: number; sides: MoeSide[];
 // GET /api/v1/live/execution-mode — execution orchestrator state (routing authority).
 interface ExecModeState {
   selectedMode?: string;
-  effectiveMode?: string;
   status?: string;
   reason?: string | null;
   emergencyStop?: boolean;
@@ -300,8 +299,8 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
   })();
 
   // Execution — LIVE-26: selected mode + routing (execution orchestrator, the
-  // routing authority) + LIVE readiness verdict + derived entry gate. Replaces
-  // the old effectiveMode-centric presentation. Presentation only — no new logic.
+  // routing authority) + LIVE readiness verdict + derived entry gate.
+  // Presentation only — no new logic.
   const exec = (() => {
     if (!execMode) return { text: 'UNKNOWN', tone: 'grey' as Tone, detail: '—', foot: undefined as string | undefined };
     const selected = (execMode.selectedMode || '—').toUpperCase();

@@ -256,11 +256,11 @@ class StrategyConfig:
     trading_mode: str = "live"
 
     # Execution Mode — DEMOTED (LIVE-13). This field is NO LONGER the routing
-    # authority. The single source of truth for execution routing is
-    # ``execution_orchestrator`` (selected + effective mode). This field is retained
-    # only as a non-authoritative compat value; routing/behavior must read
-    # ``execution_orchestrator.get_effective_mode()`` instead of this. Default and
-    # invalid values MUST still resolve to "PAPER" for safety.
+    # authority. The single source of truth for execution routing is the operator's
+    # SELECTED mode: routing/behavior must read
+    # ``execution_orchestrator.get_selected_mode()`` instead of this. This field is
+    # retained only as a non-authoritative compat value. Default and invalid values
+    # MUST still resolve to "PAPER" for safety.
     execution_mode: str = "PAPER"
 
     # Timeframe in minutes (3 for NIFTY straddle)

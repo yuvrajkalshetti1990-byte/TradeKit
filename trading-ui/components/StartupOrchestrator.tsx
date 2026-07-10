@@ -28,8 +28,7 @@ interface PrepStep {
 // Full execution-mode state returned by the backend
 interface ExecutionModeState {
   selectedMode: 'PAPER' | 'LIVE';       // execution ROUTING authority (operator intent)
-  effectiveMode: 'PAPER' | 'LIVE';      // readiness STATUS signal ('LIVE' == live execution ready now) — NOT routing
-  status: string;
+  status: string;                       // readiness STATUS (LIVE_ACTIVE == live execution ready now) — NOT routing
   reason: string | null;
   warnings: string[];
   preparation: PrepStep[];
