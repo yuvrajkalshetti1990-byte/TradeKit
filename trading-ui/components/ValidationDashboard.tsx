@@ -33,6 +33,8 @@ interface ValidationData {
     restarts: number;
     drift_alerts: number;
     stale_data: number;
+    stale_data_age_sec?: number | null;
+    stale_data_status?: string; // HEALTHY | WARNING | CRITICAL | UNKNOWN
   };
   regime: {
     by_type: Record<string, { pnl: number; trades: number; win_rate: number }>;
@@ -237,6 +239,32 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
               </div>
               <span className={`font-mono font-bold ${(data?.integrity?.drift_alerts || 0) > 0 ? 'text-orange-400' : 'text-green-400'}`}>
                 {data?.integrity?.drift_alerts || 0}
+              </span>
+            </div>
+            {/* Stale Data — reused from Market Data Health worst tick age (not recomputed) */}
+            <div className="flex items-center justify-between p-3 bg-gray-800/30 rounded-lg">
+              <div className="flex items-center gap-3">
+                <Clock className="text-gray-500" size={18} />
+                <span className="text-sm text-gray-300">Stale Data</span>
+              </div>
+              <span className={`font-mono font-bold text-xs ${
+                data?.integrity?.stale_data_status === 'CRITICAL' ? 'text-red-400'
+                : data?.integrity?.stale_data_status === 'WARNING' ? 'text-orange-400'
+                : data?.integrity?.stale_data_status === 'HEALTHY' ? 'text-green-400'
+                : 'text-gray-500'}`}>
+                {data?.integrity?.stale_data_status || 'UNKNOWN'}
+                {data?.integrity?.stale_data_age_sec != null && ` · ${Math.round(data.integrity.stale_data_age_sec)}s`}
+                {(data?.integrity?.stale_data || 0) > 0 && ` · ${data?.integrity?.stale_data} stale`}
+              </span>
+            </div>
+            {/* State Divergence — runner.invariant_breach (memory vs DB), real value */}
+            <div className="flex items-center justify-between p-3 bg-gray-800/30 rounded-lg">
+              <div className="flex items-center gap-3">
+                <ShieldCheck className="text-gray-500" size={18} />
+                <span className="text-sm text-gray-300">State Divergence</span>
+              </div>
+              <span className={`font-mono font-bold text-xs ${data?.summary?.invariant_breach ? 'text-red-400' : 'text-green-400'}`}>
+                {data?.summary?.invariant_breach ? 'BREACH' : 'NONE'}
               </span>
             </div>
           </div>

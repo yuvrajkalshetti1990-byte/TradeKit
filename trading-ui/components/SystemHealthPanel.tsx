@@ -16,6 +16,7 @@ import { usePolling } from '@/hooks/usePolling';
 import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
 import SystemDiagnostics from '@/components/SystemDiagnostics';
 
+interface FirstTick { ltp: number | null; at: string | null; }
 interface AnchorRow {
   label: string;
   strike: number | null;
@@ -25,6 +26,35 @@ interface AnchorRow {
   dayOpenConfirmed: boolean | null;
   dayOpenMismatch: boolean | null;
   dayOpenTimestamp: string | null;
+  ceFirstTick?: FirstTick | null;
+  peFirstTick?: FirstTick | null;
+  persisted?: boolean | null;
+}
+// LIVE-26 — read-only view of the LIVE-25 MarketOpenEntryService state.
+interface MoeDecision { outcome: string; detail: string; entryPrice: number | null; at: string | null; }
+interface MoeStrikeRow {
+  label: string;
+  strike: number | null;
+  state: string; // WAITING_START | WAITING_CE | WAITING_PE | WAITING_CE_PE | READY | COMPLETED | TIMEOUT | BLOCKED_TIME_EXIT | INVALID_START_TIME
+  ceFirstTick: FirstTick | null;
+  peFirstTick: FirstTick | null;
+  decision: MoeDecision | null;
+}
+interface MoeSide {
+  side: string;
+  enabled: boolean;
+  configuredStartTime: string | null;
+  deadline: string | null;
+  perStrike: MoeStrikeRow[];
+}
+interface MarketOpenEntry { enabled: boolean; waitSec: number; sides: MoeSide[]; }
+// GET /api/v1/live/execution-mode — execution orchestrator state (routing authority).
+interface ExecModeState {
+  selectedMode?: string;
+  effectiveMode?: string;
+  status?: string;
+  reason?: string | null;
+  emergencyStop?: boolean;
 }
 interface MarketDataHealth {
   index?: string;
@@ -73,6 +103,7 @@ interface MarketDataHealth {
     dataFreshSec?: number | null;
   };
   openAnchor?: { perStrike?: AnchorRow[] };
+  marketOpenEntry?: MarketOpenEntry | null;
   readiness?: {
     marketDataArmed?: boolean;
     strategyWarmingUp?: boolean;
@@ -169,6 +200,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
   const [health, setHealth] = useState<MarketDataHealth | null>(null);
   const [readiness, setReadiness] = useState<BrokerReadiness | null>(null);
   const [liveReadiness, setLiveReadiness] = useState<LiveReadiness | null>(null);
+  const [execMode, setExecMode] = useState<ExecModeState | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [readinessError, setReadinessError] = useState<string | null>(null);
   const [lastFetch, setLastFetch] = useState<Date | null>(null);
@@ -199,6 +231,12 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         const res = await fetch('/api/v1/live/readiness');
         const json = await res.json();
         if (!isCancelled() && res.ok && json?.data) setLiveReadiness(json.data);
+      } catch { /* read-only; ignore */ }
+      // Execution orchestrator state (read-only GET — routing/selected mode authority).
+      try {
+        const res = await fetch('/api/v1/live/execution-mode');
+        const json = await res.json();
+        if (!isCancelled() && res.ok && json?.data) setExecMode(json.data);
       } catch { /* read-only; ignore */ }
       if (!isCancelled()) setLastFetch(new Date());
   }, pollMs, { deps: [indexName, pollMs] });
@@ -261,14 +299,26 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
     return { text: a.tokenValid || 'UNKNOWN', tone: 'warn' as Tone, detail: '—' };
   })();
 
-  // Execution eligibility
+  // Execution — LIVE-26: selected mode + routing (execution orchestrator, the
+  // routing authority) + LIVE readiness verdict + derived entry gate. Replaces
+  // the old effectiveMode-centric presentation. Presentation only — no new logic.
   const exec = (() => {
-    const e = readiness?.executionEligibility;
-    if (!e) return { text: 'UNKNOWN', tone: 'grey' as Tone, detail: '—' };
-    const status = (e.status || '').toUpperCase();
-    const tone: Tone = status === 'OK' ? 'ok' : status === 'BLOCKED' ? 'bad' : 'warn';
-    return { text: `${e.executionMode || '—'} · ${status || 'UNKNOWN'}`, tone,
-      detail: e.reason || (e.liveAllowed ? 'LIVE allowed' : 'LIVE not allowed') };
+    if (!execMode) return { text: 'UNKNOWN', tone: 'grey' as Tone, detail: '—', foot: undefined as string | undefined };
+    const selected = (execMode.selectedMode || '—').toUpperCase();
+    const liveReady = liveReadiness?.liveReady === true;
+    // Entry gate: emergency stop blocks everything; LIVE routing needs the
+    // backend LIVE-readiness verdict; PAPER routing is open otherwise.
+    const gateBlocked = execMode.emergencyStop === true || (selected === 'LIVE' && !liveReady);
+    const gateWhy = execMode.emergencyStop === true ? 'emergency stop'
+      : selected === 'LIVE' && !liveReady ? (liveReadiness?.blockers?.[0] || 'LIVE not ready')
+      : null;
+    const tone: Tone = gateBlocked ? 'bad' : selected === 'LIVE' ? 'warn' : 'ok';
+    return {
+      text: `${selected} · GATE ${gateBlocked ? 'BLOCKED' : 'OPEN'}`,
+      tone,
+      detail: `routing ${selected} · liveReady ${liveReady ? 'YES' : 'NO'}${gateWhy ? ` · ${gateWhy}` : ''}`,
+      foot: execMode.reason || undefined,
+    };
   })();
 
   // Symbol master
@@ -356,6 +406,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
   const subs = health?.subscriptions;
   const tickAges = health?.ticks?.tickAgeSecBySymbol || {};
   const anchorRows = health?.openAnchor?.perStrike || [];
+  const moe = health?.marketOpenEntry;
   const tickFeedUnusableNote = tf?.usable === false && sessionOpen && !isHoliday;
 
   return (
@@ -389,7 +440,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         <StatusCard title="Normal Signals"    badge={normalSignals.text} tone={normalSignals.tone} detail={normalSignals.detail} />
         <StatusCard title="Ignore Logic"      badge={ignoreLogic.text}   tone={ignoreLogic.tone}   detail={ignoreLogic.detail} />
         <StatusCard title="Broker Auth"      badge={auth.text}   tone={auth.tone}   detail={auth.detail} />
-        <StatusCard title="Execution"        badge={exec.text}   tone={exec.tone}   detail={exec.detail} />
+        <StatusCard title="Execution"        badge={exec.text}   tone={exec.tone}   detail={exec.detail} foot={exec.foot} />
         <StatusCard title="Symbol Master"    badge={sm.text}     tone={sm.tone}     detail={sm.detail} />
         <StatusCard title="History Fetch"    badge={hist.text}   tone={hist.tone}   detail={hist.detail} />
         <StatusCard title="Open Anchor"      badge={anchor.text} tone={anchor.tone} detail={anchor.detail} />
@@ -468,19 +519,86 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         </div>
       </section>
 
+      {/* Market Open Entry section — LIVE-26 read-only view of MarketOpenEntryService
+          (LIVE-25). Timing/decision facts come from the backend verbatim. */}
+      <section className="bg-gray-800 border border-gray-700 rounded-md p-4 overflow-x-auto">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-semibold">Market Open Entry</h3>
+          <div className="flex items-center gap-2">
+            {(moe?.sides || []).map((s) => (
+              <Badge key={s.side}
+                     text={`${s.side} ${s.enabled ? `ARMED @ ${s.configuredStartTime || '—'}` : 'OFF'}`}
+                     tone={s.enabled ? 'info' : 'grey'} />
+            ))}
+            {!moe && <Badge text="NO DATA" tone="grey" />}
+          </div>
+        </div>
+        {!moe?.enabled ? (
+          <div className="text-xs text-gray-500">
+            {moe ? 'Market-open (ignore-logic) entry is not enabled for any side.' : 'No data yet.'}
+          </div>
+        ) : (
+          <table className="w-full text-xs">
+            <thead className="text-gray-400">
+              <tr>
+                {['side','strike','state','start','deadline','CE first tick','PE first tick','decision / reason']
+                  .map((h) => <th key={h} className="text-left p-2 whitespace-nowrap">{h}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {moe.sides.filter((s) => s.enabled).flatMap((s) =>
+                (s.perStrike.length === 0
+                  ? [(
+                    <tr key={`${s.side}-empty`} className="border-t border-gray-700/60">
+                      <td className="p-2 text-gray-300">{s.side}</td>
+                      <td colSpan={7} className="p-2 text-gray-500">No strike data yet (engine not running).</td>
+                    </tr>
+                  )]
+                  : s.perStrike.map((r) => (
+                    <tr key={`${s.side}-${r.label}`} className="border-t border-gray-700/60">
+                      <td className="p-2 text-gray-300">{s.side} · {r.label}</td>
+                      <td className="p-2 text-gray-300">{r.strike ?? '—'}</td>
+                      <td className="p-2"><Badge text={r.state} tone={moeStateTone(r.state)} /></td>
+                      <td className="p-2 text-gray-300">{s.configuredStartTime ?? '—'}</td>
+                      <td className="p-2 text-gray-300">{fmtIso(s.deadline)}</td>
+                      <td className="p-2 text-gray-300">{fmtFirstTick(r.ceFirstTick)}</td>
+                      <td className="p-2 text-gray-300">{fmtFirstTick(r.peFirstTick)}</td>
+                      <td className="p-2 text-gray-400">
+                        {r.decision
+                          ? <>
+                              <span className="font-semibold text-gray-300">{r.decision.outcome}</span>
+                              {r.decision.entryPrice != null && ` @ ${r.decision.entryPrice.toFixed(2)}`}
+                              {r.decision.at && ` (${fmtIso(r.decision.at)})`}
+                              <div className="text-[10px] text-gray-500">{r.decision.detail}</div>
+                            </>
+                          : '—'}
+                      </td>
+                    </tr>
+                  )))
+              )}
+            </tbody>
+          </table>
+        )}
+        {moe?.enabled && (
+          <div className="mt-2 text-[10px] text-gray-500">
+            Bounded wait: {moe.waitSec}s after start time; expires loudly (one-shot per strike per session).
+          </div>
+        )}
+      </section>
+
       {/* Open Anchor section */}
       <section className="bg-gray-800 border border-gray-700 rounded-md p-4 overflow-x-auto">
         <h3 className="text-sm font-semibold mb-3">Open Anchor (per strike)</h3>
         <table className="w-full text-xs">
           <thead className="text-gray-400">
             <tr>
-              {['label','strike','open','openReliable','dayOpenSource','dayOpenConfirmed','dayOpenMismatch','dayOpenTimestamp']
+              {['label','strike','open','openReliable','dayOpenSource','dayOpenConfirmed','dayOpenMismatch','dayOpenTimestamp','CE first tick','PE first tick','persisted']
                 .map((h) => <th key={h} className="text-left p-2 whitespace-nowrap">{h}</th>)}
             </tr>
           </thead>
           <tbody>
             {anchorRows.length === 0 && (
-              <tr><td colSpan={8} className="p-3 text-center text-gray-500">No strike data yet.</td></tr>
+              <tr><td colSpan={11} className="p-3 text-center text-gray-500">No strike data yet.</td></tr>
             )}
             {anchorRows.map((r) => {
               const rowTone: Tone = r.dayOpenMismatch ? 'bad' :
@@ -496,6 +614,13 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
                   <td className="p-2"><Badge text={fmtBool(r.dayOpenConfirmed)} tone={r.dayOpenConfirmed ? 'ok' : 'warn'} /></td>
                   <td className="p-2"><Badge text={fmtBool(r.dayOpenMismatch)} tone={r.dayOpenMismatch ? 'bad' : 'ok'} /></td>
                   <td className="p-2 text-gray-300">{fmtIso(r.dayOpenTimestamp)}</td>
+                  <td className="p-2 text-gray-300">{fmtFirstTick(r.ceFirstTick)}</td>
+                  <td className="p-2 text-gray-300">{fmtFirstTick(r.peFirstTick)}</td>
+                  <td className="p-2">
+                    {r.persisted == null
+                      ? <span className="text-gray-500">—</span>
+                      : <Badge text={r.persisted ? 'Yes' : 'No'} tone={r.persisted ? 'ok' : 'warn'} />}
+                  </td>
                   <td className="p-2 hidden">{/* row tone marker; helps tone be exported via classNames if needed */}{rowTone}</td>
                 </tr>
               );
@@ -517,6 +642,35 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
         <div className="mb-3">
           <BrokerAuthCapabilities />
         </div>
+        {/* LIVE-26 — key runtime facts, verbatim from GET /api/v1/live/readiness
+            evidence (the same facts the LIVE submit gate evaluates). */}
+        {(() => {
+          const ev = (liveReadiness?.evidence || {}) as Record<string, unknown>;
+          const fact = (v: unknown): { text: string; tone: Tone } =>
+            v === true ? { text: 'READY', tone: 'ok' }
+            : v === false ? { text: 'NOT READY', tone: 'bad' }
+            : { text: 'UNKNOWN', tone: 'grey' };
+          const rows: Array<{ label: string; v: unknown }> = [
+            { label: 'Broker Connected', v: ev.brokerSessionReady },
+            { label: 'Token Valid', v: ev.tokenValid },
+            { label: 'Instrument Master Fresh', v: ev.instrumentMasterReady },
+            { label: 'Static IP Ready', v: ev.staticIpv4Ok },
+            { label: 'Order Placement Ready', v: liveReadiness?.liveReady },
+          ];
+          return (
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs mb-3">
+              {rows.map((r) => {
+                const f = fact(r.v);
+                return (
+                  <div key={r.label} className="bg-gray-900 border border-gray-700 rounded p-2">
+                    <div className="text-[10px] uppercase tracking-wide text-gray-500">{r.label}</div>
+                    <Badge text={f.text} tone={f.tone} />
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
           <KV k="overallStatus" v={readiness?.overallStatus} />
           <KV k="tokenPresent" v={fmtBool(readiness?.auth?.tokenPresent)} />
@@ -641,6 +795,20 @@ function fmtBool(b?: boolean | null): string {
   if (b === true) return 'true';
   if (b === false) return 'false';
   return '—';
+}
+
+function fmtFirstTick(t?: FirstTick | null): string {
+  if (!t || t.ltp == null) return '—';
+  const at = t.at ? ` @ ${new Date(t.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
+  return `${t.ltp.toFixed(2)}${at}`;
+}
+
+function moeStateTone(state: string): Tone {
+  if (state === 'COMPLETED' || state === 'READY') return 'ok';
+  if (state === 'TIMEOUT' || state === 'BLOCKED_TIME_EXIT' || state === 'INVALID_START_TIME') return 'bad';
+  if (state.startsWith('WAITING_CE') || state.startsWith('WAITING_PE')) return 'warn';
+  if (state === 'WAITING_START') return 'info';
+  return 'grey';
 }
 
 function warningTone(w: string): Tone {

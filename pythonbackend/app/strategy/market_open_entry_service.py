@@ -102,6 +102,14 @@ class MarketOpenEntryService:
                   start_dt: datetime | None, deadline: datetime | None,
                   outcome: str, detail: str, entry_price: float | None = None) -> None:
         """The single terminal decision record — one line, all facts."""
+        # LIVE-26 — keep the same terminal record in _moe_runtime (memory-only
+        # observability for /market-data/health). No behavior depends on it.
+        rt = self._rt(now)
+        rt["decided"].add((label.value, side))
+        rt.setdefault("decisions", {})[f"{label.value}:{side}"] = {
+            "outcome": outcome, "detail": detail, "entryPrice": entry_price,
+            "at": now.isoformat(),
+        }
         logger.info(
             "MARKET_OPEN_ENTRY_DECISION | side=%s | strike=%s | outcome=%s | detail=%s | "
             "now=%s | start=%s | deadline=%s | entry_price=%s | "

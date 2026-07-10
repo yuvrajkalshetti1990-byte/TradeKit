@@ -22,6 +22,10 @@ class TelemetryIntegrity(BaseModel):
     restarts: int = 0
     drift_alerts: int = 0
     stale_data: int = 0
+    # LIVE-26 — reused from Market Data Health tick_feed_status (worst tick age);
+    # not recomputed here. UNKNOWN when the engine is not running / no ticks yet.
+    stale_data_age_sec: Optional[float] = None
+    stale_data_status: str = "UNKNOWN"  # HEALTHY | WARNING | CRITICAL | UNKNOWN
 
 class TelemetryRegime(BaseModel):
     """Performance breakdown by regime and session."""

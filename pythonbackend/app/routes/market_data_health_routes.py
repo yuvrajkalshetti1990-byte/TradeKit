@@ -45,6 +45,19 @@ def _elapsed(dt: datetime | None) -> float | None:
     return round((now - dt).total_seconds(), 1)
 
 
+def _first_tick(ltp: float | None, ltt_epoch: int) -> dict[str, Any] | None:
+    """First-session-tick view {ltp, at} from StrikeState fields; None when no tick yet."""
+    if ltp is None:
+        return None
+    at: str | None = None
+    if ltt_epoch:
+        try:
+            at = datetime.fromtimestamp(ltt_epoch, IST).isoformat()
+        except Exception:
+            at = None
+    return {"ltp": ltp, "at": at}
+
+
 @router.get("/health")
 async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     try:
@@ -92,6 +105,7 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     ws_last_reconnect_reason = getattr(runner, "_ws_last_reconnect_reason", None) if runner else None
 
     # ── Subscriptions: expected vs subscribed ─────────────────────────────────
+    cfg = None
     try:
         cfg = runner.config if runner else StrategyConfig.load_from_disk(idx)
         expected_symbols: list[str] = []
@@ -197,7 +211,18 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
 
     if runner is not None:
         from app.strategy.types import StrikeLabel
+        _today_str = datetime.now(IST).strftime("%Y-%m-%d")
         for label, strike in runner.strikes.items():
+            # LIVE-26 — persisted truth: does today's strike_state DB row already
+            # hold a confirmed day_open? Read-only, best-effort (never breaks health).
+            persisted: bool | None = None
+            try:
+                from db.models import load_strike_state_json
+                _row = await load_strike_state_json(strike.strike_price, _today_str)
+                persisted = bool(_row and _row.get("dayOpen") is not None
+                                 and _row.get("dayOpenConfirmed"))
+            except Exception:
+                persisted = None
             open_anchor_per_strike.append({
                 "label": label.value,
                 "strike": strike.strike_price,
@@ -207,6 +232,9 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
                 "dayOpenTimestamp": strike.day_open_timestamp,
                 "dayOpenConfirmed": strike.day_open_confirmed,
                 "dayOpenMismatch": strike.day_open_mismatch,
+                "ceFirstTick": _first_tick(strike.ce_first_session_ltp, strike.ce_first_session_ltt),
+                "peFirstTick": _first_tick(strike.pe_first_session_ltp, strike.pe_first_session_ltt),
+                "persisted": persisted,
             })
             if not strike.day_open_confirmed:
                 has_anchor_pending = True
@@ -236,6 +264,84 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     # independent of whether the SDK socket claims connected.
     if engine_running and is_session_open and not is_holiday and not tick_feed_usable:
         warnings.append("TICK_FEED_UNUSABLE")
+
+    # ── Market-open entry section (LIVE-26) ──────────────────────────────────
+    # Read-only VIEW of the LIVE-25 MarketOpenEntryService state: config arming,
+    # the service's own timing constants, per-strike session-tick validity, and
+    # the terminal decision it recorded in runner._moe_runtime. No timing or
+    # entry logic is re-implemented here — parse_start_time and the wait bound
+    # are imported from the service (single owner).
+    market_open_entry: dict[str, Any] | None = None
+    try:
+        from datetime import timedelta
+        from app.strategy.market_open_entry_service import (
+            MARKET_OPEN_TICK_WAIT_SEC, parse_start_time,
+        )
+        moe_decisions: dict[str, Any] = {}
+        if runner is not None:
+            _rt = getattr(runner, "_moe_runtime", None) or {}
+            if _rt.get("date") == now_ist.strftime("%Y-%m-%d"):
+                moe_decisions = _rt.get("decisions", {}) or {}
+        sides: list[dict[str, Any]] = []
+        for side_name, leg in (("SHORT", cfg.short if cfg else None),
+                               ("LONG", cfg.long if cfg else None)):
+            side_enabled = bool(leg is not None
+                                and getattr(leg, "enabled", False)
+                                and getattr(leg, "ignore_logic", False))
+            start_time_str = getattr(leg, "start_time", None) if leg else None
+            start_dt = parse_start_time(now_ist, start_time_str)
+            deadline = (start_dt + timedelta(seconds=MARKET_OPEN_TICK_WAIT_SEC)
+                        if start_dt else None)
+            per_strike: list[dict[str, Any]] = []
+            if side_enabled and runner is not None:
+                for label, strike in runner.strikes.items():
+                    decision = moe_decisions.get(f"{label.value}:{side_name}")
+                    if decision:
+                        state = {"ENTER": "COMPLETED", "EXPIRED": "TIMEOUT"}.get(
+                            decision["outcome"], decision["outcome"])
+                    elif strike.forced_entry_used:
+                        state = "COMPLETED"
+                        decision = {"outcome": "USED", "entryPrice": None, "at": None,
+                                    "detail": "forced_entry_used=True (fired before this "
+                                              "process started or restored on restart)"}
+                    elif start_dt is None:
+                        state = "INVALID_START_TIME"
+                    elif now_ist < start_dt:
+                        state = "WAITING_START"
+                    elif deadline is not None and now_ist > deadline:
+                        state = "TIMEOUT"  # expires loudly on the next tick
+                    elif strike.ce_session_tick_valid and strike.pe_session_tick_valid:
+                        state = "READY"    # executes on the next fresh tick
+                    elif not strike.ce_session_tick_valid and not strike.pe_session_tick_valid:
+                        state = "WAITING_CE_PE"
+                    elif not strike.ce_session_tick_valid:
+                        state = "WAITING_CE"
+                    else:
+                        state = "WAITING_PE"
+                    per_strike.append({
+                        "label": label.value,
+                        "strike": strike.strike_price,
+                        "state": state,
+                        "ceFirstTick": _first_tick(strike.ce_first_session_ltp,
+                                                   strike.ce_first_session_ltt),
+                        "peFirstTick": _first_tick(strike.pe_first_session_ltp,
+                                                   strike.pe_first_session_ltt),
+                        "decision": decision,
+                    })
+            sides.append({
+                "side": side_name,
+                "enabled": side_enabled,
+                "configuredStartTime": start_time_str,
+                "deadline": deadline.isoformat() if deadline else None,
+                "perStrike": per_strike,
+            })
+        market_open_entry = {
+            "enabled": any(s["enabled"] for s in sides),
+            "waitSec": MARKET_OPEN_TICK_WAIT_SEC,
+            "sides": sides,
+        }
+    except Exception:
+        market_open_entry = None
 
     # ── Overall status ────────────────────────────────────────────────────────
     if not engine_running:
@@ -342,6 +448,7 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
             "openAnchor": {
                 "perStrike": open_anchor_per_strike,
             },
+            "marketOpenEntry": market_open_entry,
             "warnings": warnings,
         },
     }

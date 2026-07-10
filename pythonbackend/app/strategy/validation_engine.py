@@ -81,6 +81,35 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
             system_events=system_events
         )
 
+        # LIVE-26 — runtime truth reused from existing authorities (no recomputation):
+        #   invariant_breach ← runner.invariant_breach (memory/DB state divergence,
+        #                      same flag /strategy/status exposes — LIVE-24 chain)
+        #   stale data       ← runner.tick_feed_status() (same worst-tick-age source
+        #                      as /market-data/health tickFeed.worstTickAgeSec)
+        invariant_breach = False
+        stale_age: float | None = None
+        stale_count = 0
+        stale_status = "UNKNOWN"
+        try:
+            from app.strategy.strategy_runner import get_runner
+            runner = get_runner(IndexType(index_name))
+            invariant_breach = bool(getattr(runner, "invariant_breach", False))
+            if runner is not None and runner.state.engine_running:
+                feed = runner.tick_feed_status()
+                stale_age = feed.get("worst_tick_age_sec")
+                stale_count = len(feed.get("stale_symbols") or [])
+                if stale_age is not None:
+                    stale_status = ("HEALTHY" if stale_age <= 60
+                                    else "WARNING" if stale_age <= 300 else "CRITICAL")
+        except Exception:
+            logger.warning("Telemetry runtime facts unavailable; reporting UNKNOWN.", exc_info=True)
+
+        response.summary.invariant_breach = invariant_breach
+        response.integrity.stale_data = stale_count
+        response.integrity.stale_data_age_sec = stale_age
+        response.integrity.stale_data_status = stale_status
+        response.badges.data_healthy = stale_status == "HEALTHY"
+
         if not trades:
             logger.warning(f"No trades found for {index_name}, returning safe default telemetry contract.")
             return response.serialize()
@@ -193,26 +222,29 @@ async def get_validation_metrics(index_name: str) -> dict[str, Any]:
             active_signal_trades=active_trades_count,
             closed_signal_trades=closed_trades_count,
             cancelled_signal_trades=cancelled_trades_count,
-            max_drawdown=round(max_dd, 2)
+            max_drawdown=round(max_dd, 2),
+            invariant_breach=invariant_breach
         )
-        
+
         response.integrity = TelemetryIntegrity(
             duplicates=duplicate_count,
             restarts=restart_count,
             drift_alerts=drift_alerts,
-            stale_data=0
+            stale_data=stale_count,
+            stale_data_age_sec=stale_age,
+            stale_data_status=stale_status
         )
-        
+
         response.regime = TelemetryRegime(
             by_type=regime_stats,
             by_session=session_stats
         )
-        
+
         response.badges = TelemetryBadges(
             pine_match=drift_alerts == 0,
             restart_safe=restart_count < 5,
             duplicate_free=duplicate_count == 0,
-            data_healthy=True
+            data_healthy=stale_status == "HEALTHY"
         )
 
         return response.serialize()

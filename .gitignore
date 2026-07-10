@@ -30,6 +30,7 @@ trading-ui/next-env.d.ts
 __pycache__/
 *.py[cod]
 *.pyo
+.venv/
 pythonbackend/.venv/
 pythonbackend/venv/
 pythonbackend/*.egg-info/
