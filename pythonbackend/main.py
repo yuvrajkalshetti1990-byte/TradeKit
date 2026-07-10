@@ -135,6 +135,17 @@ def _diagnostics_step() -> None:
     log_startup_diagnostics()
 
 
+def _symbol_master_freshness_step() -> None:
+    # SM-AUTO — self-healing Symbol Master: if the active master outlived its weekly
+    # contracts (weekly roll passed → expiry resolution degrades to monthly-only),
+    # refresh it in the background via the existing refresh pipeline and hot-reload
+    # the cache. Guarded (never while an engine runs), throttled, fail-closed —
+    # boot never blocks on the download.
+    import asyncio as _asyncio
+    from app.services.symbol_master_autorefresh import maybe_auto_refresh
+    _asyncio.get_running_loop().create_task(maybe_auto_refresh("STARTUP"))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize SQLite database on startup (NOT wrapped: a failed DB init must
@@ -149,6 +160,7 @@ async def lifespan(app: FastAPI):
     await _startup_step("AUTO_SCHEDULER_STARTUP", _scheduler_step)
     await _startup_step("LIVE_ORDER_POLLER_STARTUP", _order_poller_step)
     await _startup_step("RUNTIME_DIAGNOSTICS_STARTUP", _diagnostics_step)
+    await _startup_step("SYMBOL_MASTER_FRESHNESS", _symbol_master_freshness_step)
     yield
     # Shutdown: stop the scheduler + poller cleanly.
     try:

@@ -17,6 +17,18 @@ import pytest
 
 import app.routes.auto_strike_routes as asr
 import app.services.auto_schedule as sch
+import app.services.symbol_master_autorefresh as ar
+
+
+@pytest.fixture(autouse=True)
+def _no_sm_auto_refresh(monkeypatch):
+    """SM-AUTO: broker_expiries kicks a background master refresh when it
+    computes STALE_MASTER_SUSPECTED. Stub it here so the stale-warning tests
+    never trigger a real FYERS download — the refresh path has its own tests
+    (test_symbol_master_autorefresh.py)."""
+    async def _noop(trigger):
+        return {"refreshed": False, "reason": "TEST_STUB"}
+    monkeypatch.setattr(ar, "maybe_auto_refresh", _noop)
 
 
 # NIFTY-like master: Tuesday weeklies; monthly = last expiry of each month.

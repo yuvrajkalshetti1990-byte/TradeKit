@@ -199,9 +199,15 @@ async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
     if idx not in _MONTHLY_ONLY_INDICES and future and not _future_weekly_contracts:
         warnings.append(
             "STALE_MASTER_SUSPECTED: no weekly contracts >= today in master — "
-            "currentWeekly is falling back to a monthly. Refresh the symbol master "
-            "(scripts/monthly_refresh_symbol_master.py --replace-active) and restart the backend."
+            "currentWeekly is falling back to a monthly. Auto-refresh triggered "
+            "(SM-AUTO); if it cannot run (engine running / download failed) refresh "
+            "manually: scripts/monthly_refresh_symbol_master.py --replace-active."
         )
+        # SM-AUTO — self-heal: kick the guarded, throttled background refresh so a
+        # long-running backend repairs itself the moment the popup surfaces this.
+        # Never blocks this response; never swaps the master while an engine runs.
+        from app.services.symbol_master_autorefresh import kick_background_refresh
+        kick_background_refresh("EXPIRIES_ENDPOINT")
 
     # monthly: current-month monthly if not passed, else next available monthly.
     future_monthlies = sorted(d for d in monthlies_all if d >= today)

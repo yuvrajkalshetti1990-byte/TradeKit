@@ -138,6 +138,19 @@ def ensure_loaded() -> tuple[bool, str | None]:
             return False, _master_load_error
 
 
+def reload() -> tuple[bool, str | None]:
+    """Force a re-load of the master from disk. Used after an in-process refresh
+    (symbol_master_autorefresh) atomically replaced the active CompactScrip.csv —
+    clears the cache AND the sticky load error, then loads fresh. Thread-safe.
+    Removes the old 'backend restart required' constraint for master replacement."""
+    global _master_cache, _master_path_used, _master_load_error
+    with _master_lock:
+        _master_cache = None
+        _master_path_used = None
+        _master_load_error = None
+    return ensure_loaded()
+
+
 def lookup(trading_symbol_no_prefix: str) -> _SymbolRow | None:
     """Look up a symbol by trading_symbol (without exchange prefix).
 
