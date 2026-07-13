@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { AppProviders } from "@/providers/AppProviders";
 
 export const metadata: Metadata = {
   title: "Trading Dashboard",
@@ -19,7 +20,7 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning={true}>
       <body className="antialiased" suppressHydrationWarning={true}>
-        {children}
+        <AppProviders>{children}</AppProviders>
       </body>
     </html>
   );
