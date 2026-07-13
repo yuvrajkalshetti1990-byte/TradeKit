@@ -73,7 +73,7 @@ const MobileTradingDashboard = () => {
         </div>
         
         <div className="text-xs text-gray-400">
-          {activeTab === 'strikes' ? '5 Strikes' : activeTab === 'account' ? '2 Positions' : 'NIFTY Chart'}
+          {activeTab === 'strikes' ? 'Strikes' : activeTab === 'account' ? 'Account' : 'Chart'}
         </div>
       </div>
 
