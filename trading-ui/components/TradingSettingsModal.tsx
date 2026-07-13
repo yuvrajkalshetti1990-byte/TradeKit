@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import BrokerRoutingSettings from './BrokerRoutingSettings';
 import AutomationSettings from './AutomationSettings';
 import RiskLimitsSettings from './RiskLimitsSettings';
+import { getAuthStatusRaw, saveAuthCredentials } from '@/services/broker';
 
 interface TradingSettingsModalProps {
   isOpen: boolean;
@@ -54,7 +55,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
   const refreshAuthStatus = async () => {
     setStatusLoading(true);
     try {
-      const res = await fetch('/auth/status');
+      const res = await getAuthStatusRaw();
       const data = await res.json();
       setConnStatus({
         fyersConnected: !!data.fyersConnected,
@@ -96,11 +97,7 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
       // nginx proxies it on the server. A hardcoded 127.0.0.1:8000 resolves
       // to the VISITOR's machine from the browser and is mixed-content-
       // blocked on the HTTPS site ("TypeError: Failed to fetch").
-      const response = await fetch('/auth/credentials', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings)
-      });
+      const response = await saveAuthCredentials(settings);
       
       const data = await response.json();
       

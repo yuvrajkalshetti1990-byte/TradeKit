@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react';
+import { getStrategyHistoryRaw } from '@/services/history';
 
 interface HistoryTrade {
   trade_id: string;
@@ -70,7 +71,7 @@ const TradingHistory = ({ className = "" }: { className?: string }) => {
     const fetchHistory = async () => {
       setLoading(true);
       try {
-        const res = await fetch('/api/v1/strategy/history');
+        const res = await getStrategyHistoryRaw();
         const data = await res.json();
         if (data.status === 'success') {
           const signal = (data.data as HistoryTrade[]).filter(

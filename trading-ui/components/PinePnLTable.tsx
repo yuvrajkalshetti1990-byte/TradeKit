@@ -1,6 +1,7 @@
 'use client'
 
 import { usePolling } from '@/hooks/usePolling';
+import { bookTrade, getStrategyConfigRaw, getStrategyStatusRaw } from '@/services/strategy';
 import React, { useState, useEffect, useCallback } from 'react';
 
 interface StrikeState {
@@ -66,8 +67,8 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
   const fetchState = useCallback(async () => {
     try {
       const [statusRes, configRes] = await Promise.all([
-        fetch('/api/v1/strategy/status?index=NIFTY'),
-        fetch('/api/v1/strategy/config?index=NIFTY')
+        getStrategyStatusRaw('NIFTY'),
+        getStrategyConfigRaw('NIFTY')
       ]);
       const statusResult = await statusRes.json();
       const configResult = await configRes.json();
@@ -93,11 +94,7 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
     setBookingId(tradeId);
     setBookResult(null);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: 'NIFTY' }),
-      });
+      const res = await bookTrade(tradeId, 'NIFTY');
       const data = await res.json();
       if (data.status === 'success') {
         const d = data.data;

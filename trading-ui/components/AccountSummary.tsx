@@ -3,7 +3,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Shield } from 'lucide-react';
 import { useStrategyTrades } from '@/providers/StrategyProvider';
-import { getStrategyTrades } from '@/services/strategy';
+import {
+  bookTrade, deleteRiskControls, engineAction, getRiskControlsRaw,
+  getStrategyTrades, resetMtm as apiResetMtm, saveMtmConfig as apiSaveMtmConfig, saveRiskControls,
+} from '@/services/strategy';
+import { getBrokerAccountsRaw } from '@/services/broker';
 
 // Public, masked broker account shape from GET /api/v1/broker/accounts.
 // Owned by Settings > Broker Routing. No secrets/tokens are ever read here.
@@ -329,10 +333,7 @@ const AccountSummary = ({
     setSavingScope(scope);
     setSaveStrategyError(null);
     try {
-      const res = await fetch('/api/v1/mtm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await apiSaveMtmConfig({
           index,
           scope,
           enabled: cfg.enabled,
@@ -340,7 +341,6 @@ const AccountSummary = ({
           trail_trigger: cfg.trailTrigger,
           trail_jump: cfg.trailJump,
           mtm_sl: cfg.mtmSl,
-        }),
       });
       let data: Record<string, unknown> | null = null;
       try { data = await res.json(); } catch { /* non-JSON */ }
@@ -360,7 +360,7 @@ const AccountSummary = ({
   const resetMtm = async (scope: string) => {
     setResettingScope(scope);
     try {
-      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=${scope}`, { method: 'POST' });
+      const res = await apiResetMtm(index, scope);
       if (res.ok) {
         dirtyStrategyRef.current = false;
         setSaveStrategyError(null);
@@ -420,7 +420,7 @@ const AccountSummary = ({
           const results = await Promise.all(
             activeIds.map(async (id: string) => {
               try {
-                const r = await fetch(`/api/v1/strategy/trades/${id}/risk-controls`);
+                const r = await getRiskControlsRaw(id);
                 if (!r.ok) return null;
                 const j = await r.json();
                 return { id, sl: j.sl, target: j.target };
@@ -489,7 +489,7 @@ const AccountSummary = ({
   // early return below — otherwise hook order changes between renders (React #310).
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/v1/broker/accounts')
+    getBrokerAccountsRaw()
       .then((r) => r.json())
       .then((j) => {
         if (cancelled) return;
@@ -513,11 +513,7 @@ const AccountSummary = ({
     setBookingId(tradeId);
     setBookResult(null);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index }),
-      });
+      const res = await bookTrade(tradeId, index);
       const data = await res.json();
       if (data.status === 'success') {
         const d = data.data;
@@ -576,11 +572,7 @@ const AccountSummary = ({
     setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
     setRowRiskSaving(tradeId);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sl, target }),
-      });
+      const res = await saveRiskControls(tradeId, { sl, target });
       const data = await res.json();
       if (res.ok) {
         dirtyRowRiskRef.current.delete(tradeId);
@@ -606,7 +598,7 @@ const AccountSummary = ({
     setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
     setRowRiskSaving(tradeId);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, { method: 'DELETE' });
+      const res = await deleteRiskControls(tradeId);
       if (res.ok) {
         dirtyRowRiskRef.current.delete(tradeId);
         setRowRisk((prev) => ({ ...prev, [tradeId]: { sl: '', target: '' } }));
@@ -676,12 +668,7 @@ const AccountSummary = ({
   const toggleStrategy = async () => {
     setIsProcessing(true);
     try {
-      const endpoint = engineRunning ? '/api/v1/strategy/stop' : '/api/v1/strategy/start';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index })
-      });
+      const res = await engineAction(engineRunning ? 'stop' : 'start', { index });
       const data = await res.json();
       if (data.status === 'success') {
         setEngineRunning(!engineRunning);

@@ -1,5 +1,6 @@
 'use client';
 import React, { useState, useEffect } from 'react';
+import { aiConnect, getAiStatusRaw } from '@/services/aiAnalysis';
 
 export default function SystemStatus() {
   const [status, setStatus] = useState<'Connected' | 'Disconnected' | 'Error'>('Disconnected');
@@ -7,7 +8,7 @@ export default function SystemStatus() {
 
   const checkStatus = async () => {
     try {
-      const res = await fetch('http://localhost:8000/api/v1/ai-analysis/status');
+      const res = await getAiStatusRaw();
       const data = await res.json();
       if (data.status === 'connected') {
         setStatus('Connected');
@@ -24,7 +25,7 @@ export default function SystemStatus() {
 
   const connectMCP = async () => {
     try {
-      await fetch('http://localhost:8000/api/v1/ai-analysis/connect', { method: 'POST' });
+      await aiConnect();
       setMessage('Connection attempt started...');
       setTimeout(checkStatus, 2000);
     } catch (err) {

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useManualTrades } from '@/providers/StrategyProvider';
+import { manualTradeExit, resetMtm, saveMtmConfig } from '@/services/strategy';
 
 interface MtmSavedConfig {
   enabled: boolean;
@@ -122,10 +123,7 @@ const OngoingTradesTable = ({
     setSavingManual(true);
     setSaveMtmError(null);
     try {
-      const res = await fetch('/api/v1/mtm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await saveMtmConfig({
           index,
           scope: 'manual',
           enabled: manualCfg.enabled,
@@ -133,7 +131,6 @@ const OngoingTradesTable = ({
           trail_trigger: manualCfg.trailTrigger,
           trail_jump: manualCfg.trailJump,
           mtm_sl: manualCfg.mtmSl,
-        }),
       });
       let data: Record<string, unknown> | null = null;
       try { data = await res.json(); } catch { /* non-JSON */ }
@@ -156,7 +153,7 @@ const OngoingTradesTable = ({
   const resetManualMtm = async () => {
     setResettingManual(true);
     try {
-      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=manual`, { method: 'POST' });
+      const res = await resetMtm(index, 'manual');
       if (res.ok) {
         dirtyManualRef.current = false;
         setSaveMtmError(null);
@@ -176,17 +173,13 @@ const OngoingTradesTable = ({
       // QTP-3/4: close by manual_trade_id — closes exactly this row and works
       // for both STRADDLE and SINGLE_LEG. Never a label+direction close, so a
       // single-leg CE row can never close its PE sibling.
-      const res = await fetch('/api/v1/manual-trades/exit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await manualTradeExit({
           index: trade.index,
           label: trade.label,
           direction: trade.direction,
           manual_trade_id: trade.manual_trade_id,
           source: 'ROW',
           price_mode: 'MARKET',
-        }),
       });
       const data = await res.json();
       if (data.status === 'success') {

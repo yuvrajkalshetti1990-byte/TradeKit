@@ -1,6 +1,11 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import {
+  getAutomationSettingsRaw, getAutomationStatusRaw, saveAutomationSettings,
+  triggerStrikeMasterManual,
+} from '@/services/automation';
+import { autoStrikesPreviewRaw } from '@/services/strategy';
 
 // Phase A — Automation settings UI. PAPER-only preferences. This panel persists
 // user preferences for the (future) auto-start / auto-strike scheduler. It does
@@ -50,7 +55,7 @@ const AutomationSettings = () => {
 
   const refreshStatus = async () => {
     try {
-      const st = await fetch('/api/v1/automation/status');
+      const st = await getAutomationStatusRaw();
       if (st.ok) {
         const sd = (await st.json()).data;
         setStatusSource(sd.strikeSelectionSource ?? 'NOT_SELECTED');
@@ -64,7 +69,7 @@ const AutomationSettings = () => {
   useEffect(() => {
     (async () => {
       try {
-        const r = await fetch('/api/v1/automation/settings');
+        const r = await getAutomationSettingsRaw();
         if (r.ok) {
           const d = (await r.json()).data;
           setS({ ...DEFAULTS, ...d });
@@ -92,7 +97,7 @@ const AutomationSettings = () => {
         params.set('referenceMode', 'LIVE_QUOTE');
         params.set('referenceTime', s.autoStrikeSelectionTimeIst);
       }
-      const r = await fetch(`/api/v1/strategy/auto-strikes/preview?${params.toString()}`);
+      const r = await autoStrikesPreviewRaw(params.toString());
       const body = await r.json();
       if (body.status !== 'success') {
         setManualMsg({ kind: 'err', text: body.message || body.code || 'Preview failed.' });
@@ -118,14 +123,10 @@ const AutomationSettings = () => {
     setSavingManual(true);
     setManualMsg(null);
     try {
-      const r = await fetch('/api/v1/automation/strike-master/manual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          index: s.defaultIndex,
-          strikes: preview.resolvedStrikes,
-          expiry: preview.expiry,
-        }),
+      const r = await triggerStrikeMasterManual({
+        index: s.defaultIndex,
+        strikes: preview.resolvedStrikes,
+        expiry: preview.expiry,
       });
       if (r.ok) {
         setManualMsg({ kind: 'ok', text: 'Saved as MANUAL selection for today (overrides auto).' });
@@ -152,11 +153,7 @@ const AutomationSettings = () => {
     setSaving(true);
     setMsg(null);
     try {
-      const r = await fetch('/api/v1/automation/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(s),
-      });
+      const r = await saveAutomationSettings(s);
       if (r.ok) {
         setS({ ...DEFAULTS, ...(await r.json()).data });
         setMsg({ kind: 'ok', text: 'Saved.' });
