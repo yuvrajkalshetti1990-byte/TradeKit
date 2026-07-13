@@ -3,10 +3,9 @@
 The frontend equivalent of `ARCHITECTURE.md`. This is the living reference for how
 `trading-ui/` is structured: who owns which fact, who polls, who fetches, who renders.
 
-> Status: **Phase 2 (scaffold)**. The Laws, domains, and ownership tables below are
-> the TARGET and are binding for all new work. Sections marked **[current]** describe
-> what exists today and will be reconciled in Phases 3–6. Rollout record and the
-> original reverse-engineering audit live in the project plan (`frontend-ia-redesign`).
+> Status: **Phases 0–6 implemented.** The Laws, domains, and ownership tables below
+> are binding for all new frontend work. The rollout record and the original
+> reverse-engineering audit live in the project plan (`frontend-ia-redesign`).
 >
 > Last updated: 2026-07-13
 
@@ -183,10 +182,11 @@ Four operator priorities. **All layout work must respect these.**
 | **P2** — one click away | Validation · Diagnostics · Readiness · Reconciliation | Validation surface |
 | **P3** — deliberate navigation | History · Charts · AI Analysis · Settings | routes / modals |
 
-**[current] gaps** (to close in Phase 6): Tick Feed health and Market Open Entry are
-P0 but live inside the P2 Validation tab; Selected Mode is P0 but is only rendered
-inside StartupOrchestrator / BrokerRoutingSettings; Emergency Stop is P0 but sits
-behind a settings modal.
+**Closed in Phase 6:** Tick Feed (● TICK chip) and Market Open Entry (◔ MOE ARMED
+chip) sit in the command bar next to Last Data; an engaged Emergency Stop shows a
+pulsing ⛔ E-STOP chip in the Navbar; Selected Mode was already a Navbar badge.
+Deep detail (per-strike MOE decisions, readiness breakdowns) stays in Validation —
+the chips are pointers, not duplicates.
 
 ### Layout zones
 1. **Global chrome** (Navbar) — connection · index ticker · engine badge · mode badge. P0 authorities.
@@ -274,9 +274,9 @@ Never show HALTED for an intentional user stop.
 | 1 | Kill double-mount (`useIsMobile` mount switch — mobile OR desktop, never both) | **done** — 226 → 179 desktop / 137 mobile req/min, measured |
 | 2 | Scaffold: this doc, providers/, services/ | **done** — folded into the Phase 3 branch |
 | 3 | Move polling into providers | **done** — 179/137 → 155/113 req/min; every endpoint at rate × 1 |
-| 4 | Components become pure renderers | pending |
-| 5 | Dedupe (MtmProtectionPanel, IndexSelector, useBookTrade) + index correctness | pending |
-| 6 | Information-hierarchy polish (P0 promotion, nav reconciliation) | pending |
+| 4 | Components become pure renderers | **done** — zero `fetch()` outside services/ (sole exception: the server-side proxy route); ai-analysis localhost fix |
+| 5 | Dedupe + index correctness | **done** — `useMtmProtection` (3→1), `useBookTrade` (2→1), `IndexSelector`; snapshot follows `selectedIndex` (F4) |
+| 6 | Information-hierarchy polish | **done** — TICK + MOE chips in command bar, E-STOP chip in Navbar, history→/trades link |
 
 Success criteria: zero duplicate polling · zero duplicated API calls · zero
 component-owned polling · zero duplicated MTM forms · zero duplicated BOOK logic ·

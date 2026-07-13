@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useAuth } from "@/providers/AuthProvider";
-import { useIndexQuotes, useSelectedIndex } from "@/providers/MarketProvider";
+import { useIndexQuotes, useMarketHealth, useSelectedIndex } from "@/providers/MarketProvider";
 import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
 import { getIndexQuotes } from "@/services/market";
 import {
@@ -195,6 +195,15 @@ export default function Home() {
   // (HDFC Sky OAuth callback handler removed 2026-06-11 — broker retired.
   //  Zerodha's request_token is handled server-side at /auth/zerodha/callback,
   //  which forwards only an opaque ?zerodha_callback= id to this page.)
+
+  // P0 chips (Phase 6): tick-feed + market-open-entry state from the single
+  // market-data/health poller (MarketProvider). Read-only display.
+  const marketHealth = useMarketHealth() as {
+    tickFeed?: { usable?: boolean };
+    marketOpenEntry?: { enabled?: boolean } | null;
+  } | null;
+  const tickUsable: boolean | null = marketHealth?.tickFeed?.usable ?? null;
+  const moeEnabled = marketHealth?.marketOpenEntry?.enabled === true;
 
   // Phase 3: MTM comes from StrategyProvider (the single /mtm/summary poller).
   // `refreshMtmSummary` stays as the out-of-band refresh after a save/reset — the
@@ -704,6 +713,34 @@ export default function Home() {
               >
                 ⏱ Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}
               </span>
+
+              {/* P0 promotion (Phase 6): tick-feed health, always visible — was
+                  buried in the Validation tab. Grey = unknown (no health payload
+                  yet), green = usable, red = feed not usable. Read-only. */}
+              <span
+                className={`ml-2 inline-flex items-center gap-1 text-[11px] rounded px-2 py-0.5 border ${
+                  tickUsable === null
+                    ? 'text-gray-500 bg-gray-800/40 border-gray-700/50'
+                    : tickUsable
+                      ? 'text-green-400 bg-green-900/20 border-green-700/40'
+                      : 'text-red-400 bg-red-900/20 border-red-700/40'
+                }`}
+                title="Live tick-feed health (market-data/health → tickFeed.usable). Full detail lives in the Validation tab."
+              >
+                ● TICK {tickUsable === null ? '—' : tickUsable ? 'OK' : 'STALE'}
+              </span>
+
+              {/* P0 promotion (Phase 6): market-open entry armed state — was only
+                  visible inside the Validation tab. Shown only when configured. */}
+              {moeEnabled && (
+                <button
+                  onClick={() => setActiveTab('validation')}
+                  className="ml-2 inline-flex items-center gap-1 text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-0.5"
+                  title="Market-open entry is configured. Click for the full per-strike decision state in the Validation tab."
+                >
+                  ◔ MOE ARMED
+                </button>
+              )}
             </div>
 
             {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined.
@@ -942,6 +979,12 @@ export default function Home() {
 
               {activeTab === 'history' && (
                 <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
+                  <div className="flex justify-end mb-2">
+                    <a href="/trades" className="text-xs text-blue-400 hover:text-blue-300 underline"
+                       title="Full trades view — includes the Pine Script P&L table">
+                      Full trades + Pine P&L →
+                    </a>
+                  </div>
                   <TradingHistory />
                 </div>
               )}

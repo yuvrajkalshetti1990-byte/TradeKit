@@ -70,6 +70,7 @@ const Navbar: React.FC<NavbarProps> = ({
   // from localStorage: that would let one environment's UI preference bleed into another.
   const tradingMode: 'paper' | 'live' =
     execMode?.selectedMode === 'LIVE' ? 'live' : 'paper';
+  const emergencyStop = (execMode as { emergencyStop?: boolean } | null)?.emergencyStop === true;
 
   return (
     <header className="fixed top-0 left-0 right-0 h-14 z-50 topbar-dark">
@@ -125,6 +126,14 @@ const Navbar: React.FC<NavbarProps> = ({
           }`} style={tradingMode === 'live' ? { color: 'var(--bear)' } : { color: 'var(--accent)', borderColor: 'var(--accent)' }}>
             {tradingMode}
           </div>
+          {/* P0 promotion (Phase 6): engaged emergency stop is never hidden —
+              it previously surfaced only inside StartupOrchestrator's panel. */}
+          {emergencyStop && (
+            <div className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-red-900/70 border border-red-500 text-red-200 animate-pulse"
+                 title="Execution emergency stop is ENGAGED — no LIVE orders will be sent. Disengage from the engine panel.">
+              ⛔ E-STOP
+            </div>
+          )}
           <span style={{ color: 'var(--line)' }}>|</span>
           <div>
             <span style={{ color: 'var(--text-mid)' }}>NIFTY: </span>
