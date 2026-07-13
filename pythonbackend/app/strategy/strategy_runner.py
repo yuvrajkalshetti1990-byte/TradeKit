@@ -181,6 +181,19 @@ class StrategyRunner:
         # by the tick loop whenever any position's strike is stale. Read-only display
         # flag — never gates strategy math.
         self.mtm_trusted: bool = True
+        # WS-pipeline observability counters (read-only telemetry; cumulative per
+        # process, never reset on reconnect so a silent pipeline death stays visible).
+        # frames_received counts every raw WS callback BEFORE any filtering;
+        # frames_filtered counts frames dropped by the symbol/ltp guard;
+        # enqueue_error_count counts call_soon_threadsafe failures — previously a
+        # silent discard, which left the 2026-07-10 zero-tick incident with no evidence.
+        self._ws_frames_received: int = 0
+        self._ws_frames_filtered: int = 0
+        self._ws_enqueue_error_count: int = 0
+        self._ws_enqueue_error_last_log_mono: float = 0.0
+        # One TOKEN_EXPIRED operational event per session date (the CRITICAL log
+        # line still fires on every watchdog reconnect attempt).
+        self._token_expired_event_date: str | None = None
         # Stale-tick reconnect/resubscribe watchdog state
         self._ws_reconnect_count: int = 0
         self._ws_last_reconnect_at: datetime | None = None
@@ -415,9 +428,9 @@ class StrategyRunner:
                 if not is_valid:
                     await save_operational_event(
                         event_type="AUTH_FAILURE",
-                        severity="CRITICAL",
+                        index_name=self.config.index.value,
                         message="Fyers token invalid or expired during reconciliation",
-                        metadata={"index": self.config.index.value}
+                        details={"severity": "CRITICAL"}
                     )
                     raise RuntimeError("Broker authentication missing or expired. Please login to Fyers.")
 
@@ -432,9 +445,9 @@ class StrategyRunner:
                         logger.error(msg)
                         await save_operational_event(
                             event_type="AUTH_FAILURE",
-                            severity="CRITICAL",
+                            index_name=self.config.index.value,
                             message=msg,
-                            metadata={"broker_response": profile}
+                            details={"severity": "CRITICAL", "broker_response": profile}
                         )
                         raise RuntimeError(msg)
                     
@@ -793,21 +806,65 @@ class StrategyRunner:
             logger.warning("WS_START_SKIPPED | reason=no_access_token")
             return
 
+        # 2026-07-13 P0: an expired token makes the Fyers WS token-exchange fail
+        # with -99 INSIDE the SDK — our error callback never fires and last_error
+        # stays None, so both 07-10 and 07-13 market opens died silently. Detect
+        # it locally (JWT exp) and surface it loudly. Flow is unchanged: we still
+        # attempt the subscribe so the reconnect watchdog keeps its retry cadence
+        # and heals the moment a fresh token arrives.
+        from app.models.fyers_model import get_token_expiry, is_token_expired
+        if is_token_expired() is True:
+            _exp = get_token_expiry()
+            _exp_s = _exp.isoformat() if _exp else "unknown"
+            self._ws_last_error = f"FYERS_TOKEN_EXPIRED exp={_exp_s} — login required"
+            logger.critical(
+                f"WS_TOKEN_EXPIRED | exp={_exp_s} | index={self.config.index.value} "
+                f"| ticks CANNOT flow until Fyers login is completed"
+            )
+            _today = datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+            if self._token_expired_event_date != _today:
+                self._token_expired_event_date = _today
+                try:
+                    from db.models import save_operational_event
+                    asyncio.get_running_loop().create_task(save_operational_event(
+                        event_type="TOKEN_EXPIRED",
+                        index_name=self.config.index.value,
+                        message=f"Fyers token expired at {_exp_s}; WS/REST dead until login",
+                        details={"severity": "CRITICAL"},
+                    ))
+                except Exception:
+                    pass  # surfacing must never break WS startup
+
         loop = asyncio.get_running_loop()
 
         def _on_ws_message(msg: dict) -> None:
+            # Runs on the WS SDK thread; int increments are GIL-atomic — no locks here.
+            self._ws_frames_received += 1
             sym = msg.get("symbol")
             ltp = msg.get("ltp")
-            if sym and ltp is not None:
-                try:
-                    ltt = int(msg.get("last_traded_time") or 0)
-                    vol = int(msg.get("vol_traded_today") or 0)
-                    loop.call_soon_threadsafe(
-                        self._safe_enqueue,
-                        {"symbol": sym, "ltp": float(ltp), "ltt": ltt, "vol": vol},
+            if not sym or ltp is None:
+                self._ws_frames_filtered += 1
+                return
+            try:
+                ltt = int(msg.get("last_traded_time") or 0)
+                vol = int(msg.get("vol_traded_today") or 0)
+                loop.call_soon_threadsafe(
+                    self._safe_enqueue,
+                    {"symbol": sym, "ltp": float(ltp), "ltt": ltt, "vol": vol},
+                )
+            except Exception as e:
+                # Loop may be closing — but never discard silently: count every
+                # drop and warn at most once per 60s so a dead bridge is visible
+                # in logs and /market-data/health instead of reading as "no ticks".
+                import time as _time
+                self._ws_enqueue_error_count += 1
+                _now_mono = _time.monotonic()
+                if _now_mono - self._ws_enqueue_error_last_log_mono >= 60.0:
+                    self._ws_enqueue_error_last_log_mono = _now_mono
+                    logger.warning(
+                        f"WS_ENQUEUE_DROPPED | count={self._ws_enqueue_error_count} "
+                        f"| sym={sym} | err={type(e).__name__}: {e}"
                     )
-                except Exception:
-                    pass  # loop may be closing; silently discard
 
         def _on_ws_error(err) -> None:
             # Own the error/disconnect state so health does not keep showing a clean

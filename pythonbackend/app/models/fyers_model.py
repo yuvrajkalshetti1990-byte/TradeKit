@@ -47,6 +47,45 @@ def load_token():
 # Load token on startup
 load_token()
 
+
+def get_token_expiry() -> "datetime | None":
+    """
+    Decode the JWT `exp` claim from the in-memory access token. Pure local
+    decode — no network, no signature check. Returns None when the token is
+    missing or not a decodable JWT (unknown ≠ expired: callers must fail-safe).
+    """
+    import base64
+    tok = _access_token
+    if not tok:
+        return None
+    try:
+        # Tolerate the "APPID:jwt" combined form some Fyers flows use.
+        if ":" in tok and tok.count(".") < 2:
+            tok = tok.split(":", 1)[1]
+        parts = tok.split(".")
+        if len(parts) < 2:
+            return None
+        pad = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(pad))
+        exp = payload.get("exp")
+        if not exp:
+            return None
+        return datetime.fromtimestamp(int(exp), tz=MARKET_TZ)
+    except Exception:
+        return None
+
+
+def is_token_expired() -> "bool | None":
+    """
+    True = token present and past its JWT exp (Fyers tokens die 06:00 IST daily).
+    False = present and not yet expired. None = no token or undecodable (unknown).
+    """
+    exp = get_token_expiry()
+    if exp is None:
+        return None
+    return datetime.now(tz=MARKET_TZ) >= exp
+
+
 async def validate_token():
     """Verify if the current token is valid by making a lightweight profile call."""
     global _last_validated_at, _last_validation_error
@@ -167,9 +206,8 @@ def fetch_market_price(symbol: str):
             from db.audit import save_operational_event
             asyncio.create_task(save_operational_event(
                 event_type="CLOUDFLARE_BLOCK",
-                severity="CRITICAL",
                 message=f"Cloudflare block detected during quotes fetch for {symbol}",
-                metadata={"response": response}
+                details={"severity": "CRITICAL", "response": response}
             ))
             logger.error(f"CLOUDFLARE BLOCK DETECTED: {response}")
     except Exception as e:

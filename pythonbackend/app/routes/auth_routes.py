@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 import uuid as _uuid
@@ -9,6 +10,36 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import FRONTEND_URL
 from app.models import fyers_model, zerodha_model
+
+logger = logging.getLogger(__name__)
+
+
+def _restart_ws_after_token_refresh() -> None:
+    """
+    A fresh token heals REST instantly (save_token resets the client) but the
+    runner's WS would wait for the ≤15-min stale-tick watchdog to resubscribe.
+    At market open that latency eats the forced-entry window (2026-07-13 P0) —
+    restart the WS now so ticks flow within seconds of a late login.
+    Best-effort: any failure is logged and left to the watchdog.
+    """
+    try:
+        from app.runtime.registry import get_all_runners
+        runners = get_all_runners().values()
+    except Exception as e:
+        logger.warning(f"WS_RESTART_AFTER_TOKEN_REFRESH_FAILED | registry: {e}")
+        return
+    for runner in runners:
+        if not getattr(getattr(runner, "state", None), "engine_running", False):
+            continue
+        try:
+            runner._stop_ws()
+            runner._ws_last_error = None
+            runner._start_ws()
+            logger.info(
+                f"WS_RESTARTED_AFTER_TOKEN_REFRESH | index={runner.config.index.value}"
+            )
+        except Exception as e:
+            logger.warning(f"WS_RESTART_AFTER_TOKEN_REFRESH_FAILED | {e}")
 
 
 # ── Zerodha pending-callback store ──────────────────────────────────────────
@@ -71,6 +102,7 @@ async def fyers_callback(auth_code: str | None = Query(None), code: str | None =
         return JSONResponse({"status": "error", "message": "No code provided"}, status_code=400)
     res = fyers_model.handle_callback(code_to_use)
     if res["status"] == "success":
+        _restart_ws_after_token_refresh()
         return RedirectResponse(FRONTEND_URL)
     return JSONResponse(res, status_code=400)
 
@@ -178,6 +210,7 @@ async def fyers_set_token(payload: dict[str, Any] = Body(...)):
     except Exception as e:
         return JSONResponse({"status": "error", "message": f"Validation error: {e}"}, status_code=500)
     if valid:
+        _restart_ws_after_token_refresh()
         return {"status": "success", "message": "Fyers connected successfully"}
     return JSONResponse(
         {"status": "error", "message": "Token saved but Fyers rejected it — may be expired or wrong format"},
