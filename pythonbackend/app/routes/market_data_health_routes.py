@@ -113,6 +113,8 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
         "present": bool(fm._access_token),
         "expired": token_expired,          # true/false, or null when undecodable
         "expiresAt": token_expiry.isoformat() if token_expiry else None,
+        # Refresh-token self-heal capability (no secret values).
+        **fm.refresh_capability(),
     }
     if token_expired is True:
         warnings.append("FYERS_TOKEN_EXPIRED")

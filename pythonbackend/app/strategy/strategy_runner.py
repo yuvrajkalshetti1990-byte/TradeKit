@@ -834,6 +834,16 @@ class StrategyRunner:
                     ))
                 except Exception:
                     pass  # surfacing must never break WS startup
+            # Self-heal (refresh-token flow): with a stored refresh_token +
+            # FYERS_PIN this mints a new access token and restarts the WS.
+            # Best-effort and cooldown-guarded; the loud surfacing above stays
+            # the operator signal when refresh is unavailable.
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._auto_refresh_token_and_restart_ws()
+                )
+            except Exception:
+                pass
 
         loop = asyncio.get_running_loop()
 
@@ -950,6 +960,31 @@ class StrategyRunner:
                 logger.info(
                     f"READINESS_MARKET_DATA_DISARMED | index={self.config.index.value}"
                 )
+
+    async def _auto_refresh_token_and_restart_ws(self) -> None:
+        """
+        Self-heal for the expired-token P0 (2026-07-13): mint a new access
+        token via the stored refresh_token + FYERS_PIN, then restart the WS so
+        ticks flow without any operator action. Scheduled by _start_ws only
+        when the token is provably expired; refresh_access_token's cooldown
+        prevents hammering, and a failed refresh leaves the loud
+        WS_TOKEN_EXPIRED surfacing as the operator signal.
+        """
+        try:
+            from app.models import fyers_model as fm
+            if not await fm.ensure_fresh_token():
+                logger.warning(
+                    f"TOKEN_AUTO_REFRESH_UNAVAILABLE | {fm._refresh_last_error}"
+                )
+                return
+            if fm.is_token_expired() is True:
+                return  # refresh claimed success but token still stale — do not loop
+            logger.info("TOKEN_AUTO_REFRESH_WS_RESTART | restarting WS with fresh token")
+            self._stop_ws()
+            self._ws_last_error = None
+            self._start_ws()
+        except Exception as e:
+            logger.warning(f"TOKEN_AUTO_REFRESH_FAILED | {type(e).__name__}: {e}")
 
     def tick_feed_status(self, now: datetime | None = None,
                          stale_threshold_sec: int = TICK_STALE_WARN_SEC) -> dict:

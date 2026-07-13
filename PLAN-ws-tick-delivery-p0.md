@@ -51,12 +51,35 @@ Optional cron (fires a desktop notification at 08:30 IST on weekdays):
 30 8 * * 1-5 /usr/bin/python3 "/Users/mrunalinim/Downloads/tradingUi-main 2/pythonbackend/scripts/check_fyers_token.py"
 ```
 
-A true fix-forever is the Fyers refresh-token flow (refresh tokens live 15 days; renewal
-needs the stored PIN) — filed as follow-up, NOT implemented.
+**UPDATE 2026-07-13 (same day): refresh-token auto-renewal IS now implemented.**
+The manual daily login stays required ONLY until the next login captures a
+refresh token, and whenever refresh is unavailable:
+
+- `handle_callback` now stores the `refresh_token` (valid 15 days) in
+  `fyers-token.json`; `save_token` preserves it across manual-paste saves.
+- `refresh_access_token()` mints a fresh access token via
+  `POST /api/v3/validate-refresh-token` (appIdHash = sha256("client_id:secret"),
+  same recipe as the SDK) — requires **`FYERS_PIN` in `pythonbackend/.env`**
+  (the trading PIN). Cooldown-guarded (300s), fail-safe, never logs secrets.
+- Auto-triggers: backend boot (`FYERS_TOKEN_AUTO_REFRESH` startup step, before
+  reconciliation) AND `_start_ws`'s expired-token detection (self-heal task
+  refreshes then restarts the WS: `TOKEN_AUTO_REFRESHED` →
+  `TOKEN_AUTO_REFRESH_WS_RESTART`).
+- Health `tokenStatus` now also reports `refreshTokenPresent`, `pinConfigured`,
+  `lastAutoRefreshAt`, `lastAutoRefreshError`.
+- Tests: `tests/test_token_auto_refresh.py` (9).
+
+**One-time setup to arm it:** (1) add `FYERS_PIN=<your 4-digit PIN>` to
+`pythonbackend/.env` (`chmod 600`), (2) complete ONE manual Fyers login so the
+refresh token gets captured. From then on the 06:00 expiry self-heals for up
+to 15 days per login.
 
 ## Verification checklist for tomorrow (2026-07-14)
 
-- [ ] ~08:30: `check_fyers_token.py` → login → rerun → ✅
+- [ ] Tonight: add `FYERS_PIN` to `.env`; do one Fyers login; confirm
+      `fyers-token.json` now contains `refresh_token`
+- [ ] ~08:30: `check_fyers_token.py` (if ❌ and refresh armed, just start the
+      backend — watch for `TOKEN_AUTO_REFRESHED`; otherwise login manually)
 - [ ] After engine start: `curl -s localhost:8000/api/v1/market-data/health | jq '.data.tokenStatus, .data.ws.framesReceived'` → `expired: false`, frames climbing
 - [ ] 09:15: `TICK_FIRST_QUOTE_RECEIVED` per strike; `MARKET_OPEN_ENTRY_DECISION` = ENTER (or an honest blocker)
 - [ ] If login happens late while engine runs: `WS_RESTARTED_AFTER_TOKEN_REFRESH` in log, ticks within seconds

@@ -35,6 +35,10 @@ CORS_ORIGINS = [
 FYERS_CLIENT_ID = os.getenv("FYERS_CLIENT_ID", "")
 FYERS_SECRET_KEY = os.getenv("FYERS_SECRET_KEY", "")
 FYERS_REDIRECT_URI = os.getenv("FYERS_REDIRECT_URI", "http://127.0.0.1:8000/auth/fyers/callback")
+# Trading PIN for the refresh-token flow (validate-refresh-token requires it).
+# Optional: when unset, token auto-refresh is disabled and the daily manual
+# login remains the only way to renew the 06:00-IST-expiring access token.
+FYERS_PIN = os.getenv("FYERS_PIN", "")
 
 # Zerodha Configuration
 ZERODHA_API_KEY = os.getenv("ZERODHA_API_KEY", "")

@@ -146,12 +146,28 @@ def _symbol_master_freshness_step() -> None:
     _asyncio.get_running_loop().create_task(maybe_auto_refresh("STARTUP"))
 
 
+async def _token_refresh_step() -> None:
+    from app.models import fyers_model as fm
+    if fm.is_token_expired() is True:
+        refreshed = await fm.ensure_fresh_token()
+        if not refreshed:
+            logger.warning(
+                f"FYERS_TOKEN_AUTO_REFRESH | expired token could not be refreshed "
+                f"({fm._refresh_last_error}) — manual Fyers login required"
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize SQLite database on startup (NOT wrapped: a failed DB init must
     # block boot — unchanged behavior).
     await init_db()
     await ensure_manual_trades_table()
+    # Token auto-refresh FIRST: everything below (reconciliation, recovery,
+    # scheduler) talks to the broker, and both 2026-07-10/07-13 market opens
+    # died on an expired token. With a stored refresh_token + FYERS_PIN this
+    # mints a fresh access token at boot; without them it logs and moves on.
+    await _startup_step("FYERS_TOKEN_AUTO_REFRESH", _token_refresh_step)
     # Fail-open for boot, fail-closed for trading — order is load-bearing:
     # daily reset MUST precede the recovery scan and reconciliation.
     await _startup_step("LIVE_DAILY_RESET", _daily_reset_step)

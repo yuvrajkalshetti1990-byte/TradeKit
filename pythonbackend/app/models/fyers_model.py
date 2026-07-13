@@ -34,18 +34,119 @@ _history_429_exhausted_count_today: int = 0
 _ws_last_disconnect_at: "datetime | None" = None
 
 def load_token():
-    global _access_token
+    global _access_token, _refresh_token
     if TOKEN_FILE.exists():
         with open(TOKEN_FILE, "r") as f:
             try:
                 data = json.load(f)
                 _access_token = data.get("access_token")
+                _refresh_token = data.get("refresh_token") or _refresh_token
                 logger.info("Fyers token loaded from disk.")
             except Exception as e:
                 logger.error(f"Failed to load Fyers token: {e}")
 
+
+# ── Refresh-token flow (2026-07-13 P0 follow-up) ────────────────────────────
+# Fyers access tokens die at 06:00 IST daily; the refresh token lives 15 days.
+# With a stored refresh_token + FYERS_PIN, validate-refresh-token mints a new
+# access token without the manual OAuth login — the failure mode that killed
+# the 07-10 and 07-13 market opens.
+_refresh_token: "str | None" = None
+_refresh_last_attempt_mono: float = 0.0
+_refresh_last_error: "str | None" = None
+_refresh_last_success_at: "datetime | None" = None
+_REFRESH_COOLDOWN_SEC = 300  # never hammer the endpoint (bad PIN → lockout risk)
+_REFRESH_URL = "https://api-t1.fyers.in/api/v3/validate-refresh-token"
+
 # Load token on startup
 load_token()
+
+
+def refresh_capability() -> dict:
+    """Read-only view for health surfaces. Never includes secret values."""
+    from app.config import FYERS_PIN
+    return {
+        "refreshTokenPresent": bool(_refresh_token),
+        "pinConfigured": bool(FYERS_PIN),
+        "lastAutoRefreshAt": _refresh_last_success_at.isoformat() if _refresh_last_success_at else None,
+        "lastAutoRefreshError": _refresh_last_error,
+    }
+
+
+def refresh_access_token() -> bool:
+    """
+    Mint a fresh access token via POST /validate-refresh-token (blocking —
+    call through asyncio.to_thread from async code). appIdHash matches the
+    SDK's own recipe: sha256("client_id:secret_key"). Returns True only when
+    a new access token was saved. Rate-limited by _REFRESH_COOLDOWN_SEC.
+    Never logs or raises secret material.
+    """
+    global _refresh_last_attempt_mono, _refresh_last_error, _refresh_last_success_at
+    from app.config import FYERS_PIN
+
+    if not _refresh_token:
+        _refresh_last_error = "no refresh_token stored (re-login once to capture it)"
+        return False
+    if not FYERS_PIN:
+        _refresh_last_error = "FYERS_PIN not configured in .env"
+        return False
+    now_mono = time.monotonic()
+    if now_mono - _refresh_last_attempt_mono < _REFRESH_COOLDOWN_SEC:
+        # Keep the previous error; a cooled-down retry is not a new failure.
+        return False
+    _refresh_last_attempt_mono = now_mono
+
+    import hashlib
+    import requests
+    payload = {
+        "grant_type": "refresh_token",
+        "appIdHash": hashlib.sha256(
+            f"{FYERS_CLIENT_ID}:{FYERS_SECRET_KEY}".encode()).hexdigest(),
+        "refresh_token": _refresh_token,
+        "pin": FYERS_PIN,
+    }
+    try:
+        resp = requests.post(_REFRESH_URL, json=payload, timeout=15)
+        body = resp.json()
+    except Exception as e:
+        _refresh_last_error = f"{type(e).__name__}: {str(e)[:120]}"
+        logger.warning(f"TOKEN_AUTO_REFRESH_FAILED | {_refresh_last_error}")
+        return False
+
+    new_access = body.get("access_token") if isinstance(body, dict) else None
+    if body.get("s") == "ok" and new_access:
+        # Some responses rotate the refresh token too — keep whichever is newest.
+        new_refresh = body.get("refresh_token") or _refresh_token
+        save_token(new_access, refresh_token=new_refresh)
+        _refresh_last_error = None
+        _refresh_last_success_at = datetime.now(MARKET_TZ)
+        exp = get_token_expiry()
+        logger.info(
+            f"TOKEN_AUTO_REFRESHED | new access token valid to "
+            f"{exp.isoformat() if exp else 'unknown'}"
+        )
+        return True
+
+    _refresh_last_error = (
+        f"code={body.get('code')} message={str(body.get('message'))[:120]}"
+        if isinstance(body, dict) else f"http={resp.status_code}"
+    )
+    logger.warning(f"TOKEN_AUTO_REFRESH_FAILED | {_refresh_last_error}")
+    return False
+
+
+async def ensure_fresh_token() -> bool:
+    """
+    Async guard: True when the access token is usable (not provably expired),
+    refreshing it first when it is expired and refresh is available.
+    None-expiry (no token / undecodable) returns False — unknown is not usable.
+    """
+    expired = is_token_expired()
+    if expired is False:
+        return True
+    if expired is None:
+        return False
+    return await asyncio.to_thread(refresh_access_token)
 
 
 def get_token_expiry() -> "datetime | None":
@@ -141,14 +242,25 @@ def get_fyers_instance():
             return None
     return None
 
-def save_token(token):
-    global _access_token, _fyers_instance, _auth_error_count
+def save_token(token, refresh_token=None):
+    global _access_token, _fyers_instance, _auth_error_count, _refresh_token
     _access_token = token
+    if refresh_token:
+        _refresh_token = refresh_token
     _fyers_instance = None       # force re-init with new token
     _auth_error_count = 0        # reset lockout counter
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {"access_token": token}
+    if _refresh_token:
+        # Always persist the stored refresh token so a manual-paste save
+        # (set-token route passes no refresh_token) cannot destroy it.
+        payload["refresh_token"] = _refresh_token
     with open(TOKEN_FILE, "w") as f:
-        json.dump({"access_token": token}, f)
+        json.dump(payload, f)
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
     logger.info("Fyers token saved.")
 
 def get_login_url():
@@ -174,7 +286,9 @@ def handle_callback(auth_code):
     
     if response.get("s") == "ok":
         token = response.get("access_token")
-        save_token(token)
+        # Capture the refresh token (valid 15 days) so the 06:00-IST daily
+        # access-token expiry can self-heal via refresh_access_token().
+        save_token(token, refresh_token=response.get("refresh_token"))
         return {"status": "success", "message": "Fyers connected!"}
     else:
         logger.error(f"Fyers auth failed: {response}")

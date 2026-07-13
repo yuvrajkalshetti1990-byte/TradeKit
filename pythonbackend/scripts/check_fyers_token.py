@@ -68,6 +68,13 @@ def main() -> int:
     if exp <= now:
         msg = f"TOKEN EXPIRED at {exp:%Y-%m-%d %H:%M IST} — LOGIN REQUIRED before 09:10 IST"
         print(f"❌ {msg}")
+        try:
+            has_refresh = bool(json.loads(TOKEN_FILE.read_text()).get("refresh_token"))
+        except Exception:
+            has_refresh = False
+        if has_refresh:
+            print("ℹ️  refresh_token stored — the backend auto-refreshes at startup when "
+                  "FYERS_PIN is set in .env; verify tokenStatus in /market-data/health")
         notify_mac(msg)
         return 1
     if exp < close_today:
