@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useManualTrades } from '@/providers/StrategyProvider';
-import { manualTradeExit, resetMtm, saveMtmConfig } from '@/services/strategy';
+import { manualTradeExit } from '@/services/strategy';
+import { useMtmProtection } from '@/hooks/useMtmProtection';
 
 interface MtmSavedConfig {
   enabled: boolean;
@@ -83,19 +84,22 @@ const OngoingTradesTable = ({
   // are derived from its payload, not mirrored into local state.
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [bookResult, setBookResult] = useState<string | null>(null);
-  const [saveMtmError, setSaveMtmError] = useState<string | null>(null);
 
-  // MANUAL MTM protection config — editable in this section
-  const [manualCfg, setManualCfg] = useState<{
-    enabled: boolean;
-    mtmTarget: number | null;
-    trailTrigger: number | null;
-    trailJump: number | null;
-    mtmSl: number;
-  }>({ enabled: false, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 });
-  const [savingManual, setSavingManual] = useState(false);
-  const [resettingManual, setResettingManual] = useState(false);
-  const dirtyManualRef = useRef(false);
+  // MANUAL MTM protection — one shared implementation drives all three scope
+  // forms (useMtmProtection); destructured to the names this file's JSX uses.
+  const {
+    cfg: manualCfg, setCfg: setManualCfg, dirtyRef: dirtyManualRef,
+    saving: savingManual, resetting: resettingManual, error: saveMtmError,
+    save: saveManualMtm, reset: resetManualMtm,
+  } = useMtmProtection({
+    scope: 'manual',
+    getIndex: () => index,
+    saved: mtmManual?.savedConfig,
+    protectionEnabled: mtmManual?.protection.enabled,
+    hasData: !!mtmManual,
+    initial: { enabled: false, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 },
+    refresh: () => refreshMtmSummary?.(),
+  });
 
   useEffect(() => {
     setMounted(true);
@@ -104,66 +108,6 @@ const OngoingTradesTable = ({
   const manual = useManualTrades();
   const trades = (manual?.trades ?? []) as ManualTrade[];
   const closedTrades = (manual?.closed ?? []) as ManualTrade[];
-
-  // Hydrate all manual MTM config from savedConfig on poll — skip if user has unsaved changes
-  useEffect(() => {
-    if (!mtmManual) return;
-    if (dirtyManualRef.current) return;
-    const sc = mtmManual.savedConfig;
-    setManualCfg({
-      enabled: sc?.enabled ?? mtmManual.protection.enabled,
-      mtmTarget: sc?.mtmTarget ?? null,
-      trailTrigger: sc?.trailTrigger ?? null,
-      trailJump: sc?.trailJump ?? null,
-      mtmSl: sc?.mtmSl ?? 0,
-    });
-  }, [mtmManual]);
-
-  const saveManualMtm = async () => {
-    setSavingManual(true);
-    setSaveMtmError(null);
-    try {
-      const res = await saveMtmConfig({
-          index,
-          scope: 'manual',
-          enabled: manualCfg.enabled,
-          mtm_target: manualCfg.mtmTarget,
-          trail_trigger: manualCfg.trailTrigger,
-          trail_jump: manualCfg.trailJump,
-          mtm_sl: manualCfg.mtmSl,
-      });
-      let data: Record<string, unknown> | null = null;
-      try { data = await res.json(); } catch { /* non-JSON */ }
-      if (!res.ok) {
-        const msg = (data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`;
-        setSaveMtmError(msg);
-        // dirtyManualRef stays true — user must retry
-        return;
-      }
-      dirtyManualRef.current = false;
-      refreshMtmSummary?.();
-    } catch {
-      setSaveMtmError('Network error — backend unreachable');
-      // dirtyManualRef stays true
-    } finally {
-      setSavingManual(false);
-    }
-  };
-
-  const resetManualMtm = async () => {
-    setResettingManual(true);
-    try {
-      const res = await resetMtm(index, 'manual');
-      if (res.ok) {
-        dirtyManualRef.current = false;
-        setSaveMtmError(null);
-        setManualCfg(c => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
-        refreshMtmSummary?.();
-      }
-    } finally {
-      setResettingManual(false);
-    }
-  };
 
   const handleBook = useCallback(async (trade: ManualTrade) => {
     if (bookingId) return;

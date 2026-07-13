@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { useMarketHealth, useTableSnapshot } from '@/providers/MarketProvider';
+import { useMarketHealth, useSelectedIndex, useTableSnapshot } from '@/providers/MarketProvider';
 import { manualTradeEntry, manualTradeExit } from '@/services/strategy';
 
 // Manual Trade Popup Component
@@ -532,6 +532,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   // (Architecture Law #1) and this component DERIVES its view from the payload —
   // components render, providers fetch. The row mapping is unchanged.
   const snapshot = useTableSnapshot() as SnapshotEnvelope | null;
+  const { selectedIndex } = useSelectedIndex();
 
   const view = useMemo(() => {
     const empty = {
@@ -784,7 +785,7 @@ const StrikePricesTable = ({ className = "" }: { className?: string }) => {
                       onClick={(event) => {
                         event.stopPropagation();
                         setManualPopupData({
-                          label: row.label, index: 'NIFTY',
+                          label: row.label, index: selectedIndex,
                           strike: String(row.strike), ce: String(row.ce), pe: String(row.pe), spot: '--'
                         });
                         setShowManualPopup(true);
