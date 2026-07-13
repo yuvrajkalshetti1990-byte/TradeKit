@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect } from "react";
 import { usePolling } from "@/hooks/usePolling";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -84,6 +85,10 @@ export default function Home() {
   const [isResizable, setIsResizable] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'history' | 'validation'>('dashboard');
+  // Mount the mobile tree OR the desktop tree — never both. Previously both were
+  // rendered and one was hidden with CSS, so every polling component ran twice.
+  // null until mounted (no viewport on the server): render neither tree.
+  const isMobile = useIsMobile();
   const [engineRunning, setEngineRunning] = useState(false);
   const [showQTPPopup, setShowQTPPopup] = useState(false);
   const [qtpIndex, setQTPIndex] = useState('NIFTY');
@@ -758,7 +763,8 @@ export default function Home() {
             BANKNIFTY / VIX / status / TF). LEFT workspace = muted Last Data chip +
             T.MTM (ACCOUNT) panel; RIGHT = engine + action cluster. Index
             NIFTY/SENSEX/BANKNIFTY tabs sit directly above the strike table. */}
-        <div className="hidden lg:flex items-start justify-between gap-3 mb-3">
+        {isMobile === false && (
+        <div className="flex items-start justify-between gap-3 mb-3">
 
           {/* LEFT workspace */}
           <div className="flex flex-col gap-2 min-w-0 flex-1">
@@ -914,48 +920,56 @@ export default function Home() {
             </div>
           </div>
         </div>
+        )}
 
-        {/* Mobile / tablet engine control — full card (compact bar is desktop-only) */}
-        <div className="lg:hidden mb-3">
-          <StartupOrchestrator
-            selectedIndex={selectedIndex}
-            onStatusChange={(running) => setEngineRunning(running)}
-          />
-        </div>
+        {/* MOBILE TREE — mounted only when isMobile === true. Never mounted
+            alongside the desktop tree (that double-mount made every polling
+            component run twice). */}
+        {isMobile === true && (
+          <>
+            {/* Engine control — full card (the compact bar is desktop-only) */}
+            <div className="mb-3">
+              <StartupOrchestrator
+                selectedIndex={selectedIndex}
+                onStatusChange={(running) => setEngineRunning(running)}
+              />
+            </div>
 
-        {/* Mobile / Tablet Action Bar — index selector + QTP only */}
-        <div className="flex lg:hidden flex-wrap gap-2 mb-3 items-center">
-          <div className="seg-dark">
-            {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
+            {/* Action Bar — index selector + QTP only */}
+            <div className="flex flex-wrap gap-2 mb-3 items-center">
+              <div className="seg-dark">
+                {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
+                  <button
+                    key={index}
+                    onClick={() => setSelectedIndex(index)}
+                    className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
+                    style={selectedIndex === index
+                      ? { background: 'var(--accent)', color: '#fff' }
+                      : { color: 'var(--text-mid)' }}
+                  >
+                    {index}
+                  </button>
+                ))}
+              </div>
               <button
-                key={index}
-                onClick={() => setSelectedIndex(index)}
-                className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
-                style={selectedIndex === index
-                  ? { background: 'var(--accent)', color: '#fff' }
-                  : { color: 'var(--text-mid)' }}
+                onClick={() => {
+                  setQtpPosition({ x: Math.max(8, window.innerWidth / 2 - 350), y: 80 });
+                  setShowQTPPopup(true);
+                }}
+                title="Quick Trade Panel — PAPER mode only"
+                className="qtp-cta flex items-center gap-2"
               >
-                {index}
+                🎯 QTP
               </button>
-            ))}
-          </div>
-          <button
-            onClick={() => {
-              setQtpPosition({ x: Math.max(8, window.innerWidth / 2 - 350), y: 80 });
-              setShowQTPPopup(true);
-            }}
-            title="Quick Trade Panel — PAPER mode only"
-            className="qtp-cta flex items-center gap-2"
-          >
-            🎯 QTP
-          </button>
-        </div>
+            </div>
 
-        {/* Mobile Dashboard Component */}
-        <MobileTradingDashboard />
+            <MobileTradingDashboard />
+          </>
+        )}
 
-        {/* Desktop Layout */}
-        <div className="hidden lg:block">
+        {/* DESKTOP TREE — mounted only when isMobile === false. */}
+        {isMobile === false && (
+        <div>
           {activeTab === 'dashboard' ? (
             <>
               {/* Trading Tables Section */}
@@ -1033,6 +1047,7 @@ export default function Home() {
             </>
           )}
         </div>
+        )}
 
         {/* QTP Popup - Only closes on X button, Draggable */}
         {showQTPPopup && (
