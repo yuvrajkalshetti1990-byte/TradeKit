@@ -400,6 +400,10 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
         _rt.last_index = idx
 
     from app.services import live_preparation as prep
+    # Refresh broker-backed position truth once per tick, before ANY sync
+    # has_active_positions() read below (the PAPER invariant heal and the open-position
+    # orphan guard both depend on it being current, not on which branch we take).
+    await prep.refresh_broker_backed_positions(idx)
     # ENGINE LIFECYCLE (warmup) is a SEPARATE concern from execution routing and is
     # owned by auto_schedule (AutoStartEngine) — the engine warms regardless of
     # PAPER/LIVE. The orchestrator only decides routing and surfaces a warmup-health

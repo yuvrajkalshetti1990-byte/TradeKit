@@ -55,17 +55,98 @@ def _engine_running(runner: Any) -> bool:
     return bool(getattr(getattr(runner, "state", None), "engine_running", False))
 
 
-def has_active_positions(index: str) -> bool:
-    """True if the runner currently tracks any active trade. In a LIVE-selected session
-    these correspond to real open broker positions, so the orchestrator must NEVER
-    silently route their exits to PAPER (Finding 2 — open-position orphan guard)."""
+# A runtime active trade is LIVE broker exposure ONLY if it was actually routed to a
+# broker. ``live_orders`` is that truth: a row is written when — and only when — an
+# order is sent to a broker, so a PAPER trade never has one. (``trades.execution_mode``
+# is NOT usable here: broker-routed trades are still stamped PAPER in that column.)
+#
+# Before (bug): has_active_positions() returned True for ANY active trade. A PAPER trade
+# opened while the operator had selected PAPER therefore read as "unresolved LIVE
+# exposure", and the orchestrator's invariant heal forced SELECTED PAPER → LIVE on the
+# next tick — silently escalating a simulated session to real broker routing, and making
+# the operator's PAPER selection impossible to keep.
+#
+# The heal itself is correct and is preserved: a REAL open broker position must never
+# have its exit routed to the PAPER adapter (that would fake-close it). Only the
+# definition of "open position" is corrected.
+#
+# Cache: the DB is async, this guard is sync (it also backstops the sync
+# ``set_selected_mode`` path). ``refresh_broker_backed_positions()`` is awaited by both
+# callers (``unresolved_live_exposure`` and every orchestrator tick) immediately before
+# the sync read, so the set is never more than one tick old. Never computed yet → None →
+# fail CLOSED to the old "any active trade" behaviour, so a real position can never be
+# mistaken for a paper one during the startup window.
+_broker_backed_trade_ids: set[str] | None = None
+
+
+def _active_trade_ids(index: str) -> list[str]:
     runner = _get_runner(index)
     if runner is None:
-        return False
+        return []
     try:
-        return bool(getattr(runner.state, "active_trades", []))
+        return [t.trade_id for t in getattr(runner.state, "active_trades", []) if t.is_active]
     except Exception:
+        return []
+
+
+async def refresh_broker_backed_positions(index: str) -> set[str]:
+    """Recompute which runtime-active trades are backed by a REAL broker order.
+
+    TWO independent links, either of which proves broker routing — because both are
+    written best-effort AFTER the legs are acknowledged (execution_service
+    ``_stamp_trade_execution_id`` / ``_link_legs_to_trade``), so neither alone is
+    guaranteed:
+      * ``live_orders.trade_id``     == the trade's id, or
+      * ``live_orders.execution_id`` == the trade's stamped execution_id.
+
+    The ACK-to-link window is additionally covered by the PENDING_LIVE_ORDERS signal:
+    a just-acknowledged order is non-terminal, so exposure is reported regardless of
+    linkage. A LIVE entry's live_orders rows always exist BEFORE its trade row does.
+
+    Deliberately NOT session-scoped: a broker position opened in an earlier session and
+    still open is still exposure. Fail-CLOSED — if the linkage cannot be read, every
+    active trade is treated as broker-backed."""
+    global _broker_backed_trade_ids
+    ids = _active_trade_ids(index)
+    if not ids:
+        _broker_backed_trade_ids = set()
+        return set()
+    try:
+        from db.live_models import (
+            get_current_session_live_orders,
+            get_live_orders_for_trade,
+            get_trade_execution_id,
+        )
+        session_exec_ids = {
+            o["execution_id"] for o in await get_current_session_live_orders()
+            if o.get("execution_id")
+        }
+        backed: set[str] = set()
+        for tid in ids:
+            if await get_live_orders_for_trade(tid):
+                backed.add(tid)
+                continue
+            exec_id = await get_trade_execution_id(tid)
+            if exec_id and exec_id in session_exec_ids:
+                backed.add(tid)
+    except Exception:
+        logger.warning("LIVE_EXPOSURE_LINKAGE_UNREADABLE | index=%s | failing closed "
+                       "(treating %d active trade(s) as broker-backed)", index, len(ids))
+        backed = set(ids)
+    _broker_backed_trade_ids = backed
+    return backed
+
+
+def has_active_positions(index: str) -> bool:
+    """True if the runner tracks an active trade that is backed by a real broker order —
+    i.e. a genuine open LIVE position whose exit must never be routed to PAPER
+    (Finding 2 — open-position orphan guard). PAPER trades are NOT exposure."""
+    ids = _active_trade_ids(index)
+    if not ids:
         return False
+    if _broker_backed_trade_ids is None:
+        return True  # never computed → fail closed
+    return any(tid in _broker_backed_trade_ids for tid in ids)
 
 
 async def unresolved_live_exposure(index: str) -> dict[str, Any]:
@@ -95,8 +176,10 @@ async def unresolved_live_exposure(index: str) -> dict[str, Any]:
     reasons: list[str] = []
     evidence: dict[str, Any] = {}
 
-    # 1. Runtime open positions.
+    # 1. Runtime open positions — BROKER-BACKED ONLY. A PAPER trade is not LIVE exposure
+    #    and must never force PAPER → LIVE (see refresh_broker_backed_positions).
     try:
+        await refresh_broker_backed_positions(index)
         pos = has_active_positions(index)
     except Exception:
         pos = True  # fail-closed
