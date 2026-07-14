@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react';
+import { getRiskConfigRaw, saveRiskConfig } from '@/services/broker';
 
 // LIVE Risk Limits — the single persisted authority (GET/PUT /api/v1/live/risk-config).
 // These feed the LIVE-9A runtime enforcement gate and readiness. Max Lots Per Order is
@@ -15,7 +16,7 @@ const RiskLimitsSettings = () => {
 
   const load = async () => {
     try {
-      const r = await fetch('/api/v1/live/risk-config');
+      const r = await getRiskConfigRaw();
       const j = await r.json();
       const v = j?.data?.values || {};
       if (v.dailyMtmLimit != null) setDailyMtmLimit(String(v.dailyMtmLimit));
@@ -33,16 +34,12 @@ const RiskLimitsSettings = () => {
   const save = async () => {
     setStatus('Saving…');
     try {
-      const res = await fetch('/api/v1/live/risk-config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          values: {
-            dailyMtmLimit, dailyLossLimit,
-            maxOpenLiveOrders: maxOpenOrders, maxLotsPerOrder,
-          },
-          updatedBy: 'UI',
-        }),
+      const res = await saveRiskConfig({
+        values: {
+          dailyMtmLimit, dailyLossLimit,
+          maxOpenLiveOrders: maxOpenOrders, maxLotsPerOrder,
+        },
+        updatedBy: 'UI',
       });
       if (res.ok) {
         const j = await res.json();

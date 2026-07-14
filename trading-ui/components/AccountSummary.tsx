@@ -3,7 +3,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Shield } from 'lucide-react';
 import { useStrategyTrades } from '@/providers/StrategyProvider';
-import { getStrategyTrades } from '@/services/strategy';
+import {
+  deleteRiskControls, engineAction, getRiskControlsRaw,
+  getStrategyTrades, saveRiskControls,
+} from '@/services/strategy';
+import { useMtmProtection } from '@/hooks/useMtmProtection';
+import { useBookTrade } from '@/hooks/useBookTrade';
+import { getBrokerAccountsRaw } from '@/services/broker';
 
 // Public, masked broker account shape from GET /api/v1/broker/accounts.
 // Owned by Settings > Broker Routing. No secrets/tokens are ever read here.
@@ -210,11 +216,23 @@ const AccountSummary = ({
   strategyStatus?: StrategyStatusLite | null;
 }) => {
   const [mounted, setMounted] = useState(false);
-  const [strategyCfg, setStrategyCfg] = useState<ScopedMtmCfg>(defaultScopeCfg());
-  const [savingScope, setSavingScope] = useState<string | null>(null);
-  const [resettingScope, setResettingScope] = useState<string | null>(null);
-  const [saveStrategyError, setSaveStrategyError] = useState<string | null>(null);
-  const dirtyStrategyRef = useRef(false);
+  // STRATEGY MTM protection — one shared implementation drives all three scope
+  // forms (useMtmProtection); destructured to the names this file's JSX uses.
+  const {
+    cfg: strategyCfg, setCfg: setStrategyCfg, dirtyRef: dirtyStrategyRef,
+    saving: savingStrategy, resetting: resettingStrategy, error: saveStrategyError,
+    save: saveStrategyMtm, reset: resetStrategyMtm,
+  } = useMtmProtection({
+    scope: 'strategy',
+    getIndex: () => index,
+    saved: mtmSummary?.strategy.savedConfig,
+    protectionEnabled: mtmSummary?.strategy.protection.enabled,
+    hasData: !!mtmSummary,
+    initial: defaultScopeCfg(),
+    refresh: refreshMtmSummary,
+  });
+  const savingScope = savingStrategy ? 'strategy' : null;
+  const resettingScope = resettingStrategy ? 'strategy' : null;
   // Broker accounts are owned by Settings > Broker Routing. This component only
   // READS the masked/public list from /api/v1/broker/accounts — it never creates,
   // edits, or stores broker accounts (and never holds any secret/token).
@@ -292,8 +310,6 @@ const AccountSummary = ({
   }, []);
 
   const [tradeData, setTradeData] = useState<TradeRow[]>([]);
-  const [bookingId, setBookingId] = useState<string | null>(null);
-  const [bookResult, setBookResult] = useState<string | null>(null);
 
   // PNL-B: per-row (trade-keyed) PAPER SL/TARGET controls. Backend is source of
   // truth; dirty ref prevents the 5s poll from clobbering unsaved edits.
@@ -310,67 +326,6 @@ const AccountSummary = ({
   });
   const [engineRunning, setEngineRunning] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-
-  // Hydrate all strategy MTM config from savedConfig on poll — skip if user has unsaved changes
-  useEffect(() => {
-    if (!mtmSummary) return;
-    if (dirtyStrategyRef.current) return;
-    const sc = mtmSummary.strategy.savedConfig;
-    setStrategyCfg({
-      enabled: sc?.enabled ?? mtmSummary.strategy.protection.enabled,
-      mtmTarget: sc?.mtmTarget ?? null,
-      trailTrigger: sc?.trailTrigger ?? null,
-      trailJump: sc?.trailJump ?? null,
-      mtmSl: sc?.mtmSl ?? 0,
-    });
-  }, [mtmSummary]);
-
-  const saveMtmConfig = async (scope: string, cfg: ScopedMtmCfg) => {
-    setSavingScope(scope);
-    setSaveStrategyError(null);
-    try {
-      const res = await fetch('/api/v1/mtm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          index,
-          scope,
-          enabled: cfg.enabled,
-          mtm_target: cfg.mtmTarget,
-          trail_trigger: cfg.trailTrigger,
-          trail_jump: cfg.trailJump,
-          mtm_sl: cfg.mtmSl,
-        }),
-      });
-      let data: Record<string, unknown> | null = null;
-      try { data = await res.json(); } catch { /* non-JSON */ }
-      if (!res.ok) {
-        setSaveStrategyError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
-        return;
-      }
-      dirtyStrategyRef.current = false;
-      refreshMtmSummary();
-    } catch {
-      setSaveStrategyError('Network error — backend unreachable');
-    } finally {
-      setSavingScope(null);
-    }
-  };
-
-  const resetMtm = async (scope: string) => {
-    setResettingScope(scope);
-    try {
-      const res = await fetch(`/api/v1/mtm/reset?index=${index}&scope=${scope}`, { method: 'POST' });
-      if (res.ok) {
-        dirtyStrategyRef.current = false;
-        setSaveStrategyError(null);
-        setStrategyCfg((c: ScopedMtmCfg) => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
-        refreshMtmSummary();
-      }
-    } finally {
-      setResettingScope(null);
-    }
-  };
 
   // Phase 3: the trades poll moved to StrategyProvider (single 5s owner). This
   // maps whatever rows it receives — the mapping is unchanged. `fetchLiveTrades`
@@ -420,7 +375,7 @@ const AccountSummary = ({
           const results = await Promise.all(
             activeIds.map(async (id: string) => {
               try {
-                const r = await fetch(`/api/v1/strategy/trades/${id}/risk-controls`);
+                const r = await getRiskControlsRaw(id);
                 if (!r.ok) return null;
                 const j = await r.json();
                 return { id, sl: j.sl, target: j.target };
@@ -489,7 +444,7 @@ const AccountSummary = ({
   // early return below — otherwise hook order changes between renders (React #310).
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/v1/broker/accounts')
+    getBrokerAccountsRaw()
       .then((r) => r.json())
       .then((j) => {
         if (cancelled) return;
@@ -508,30 +463,11 @@ const AccountSummary = ({
     };
   }, []);
 
-  const handleBook = async (tradeId: string, label: string) => {
-    if (bookingId) return;
-    setBookingId(tradeId);
-    setBookResult(null);
-    try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/book`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index }),
-      });
-      const data = await res.json();
-      if (data.status === 'success') {
-        const d = data.data;
-        setBookResult(`✅ ${label} booked @ ₹${d.exit_price} · P&L ₹${d.realized_pnl}`);
-        await fetchLiveTrades();
-      } else {
-        setBookResult(`❌ ${data.detail || data.message || 'Book failed'}`);
-      }
-    } catch {
-      setBookResult('❌ Network error — backend unreachable');
-    } finally {
-      setBookingId(null);
-    }
-  };
+  // BOOK — one shared implementation (useBookTrade) drives this and PinePnLTable.
+  const { bookingId, bookResult, book: handleBook } = useBookTrade({
+    getIndex: () => index,
+    onBooked: fetchLiveTrades,
+  });
 
   // PNL-B handlers — backend is source of truth (no frontend-only persistence).
   const setRowRiskField = (tradeId: string, field: 'sl' | 'target', value: string) => {
@@ -576,11 +512,7 @@ const AccountSummary = ({
     setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
     setRowRiskSaving(tradeId);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sl, target }),
-      });
+      const res = await saveRiskControls(tradeId, { sl, target });
       const data = await res.json();
       if (res.ok) {
         dirtyRowRiskRef.current.delete(tradeId);
@@ -606,7 +538,7 @@ const AccountSummary = ({
     setRowRiskErr((e) => ({ ...e, [tradeId]: '' }));
     setRowRiskSaving(tradeId);
     try {
-      const res = await fetch(`/api/v1/strategy/trades/${tradeId}/risk-controls`, { method: 'DELETE' });
+      const res = await deleteRiskControls(tradeId);
       if (res.ok) {
         dirtyRowRiskRef.current.delete(tradeId);
         setRowRisk((prev) => ({ ...prev, [tradeId]: { sl: '', target: '' } }));
@@ -676,12 +608,7 @@ const AccountSummary = ({
   const toggleStrategy = async () => {
     setIsProcessing(true);
     try {
-      const endpoint = engineRunning ? '/api/v1/strategy/stop' : '/api/v1/strategy/start';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index })
-      });
+      const res = await engineAction(engineRunning ? 'stop' : 'start', { index });
       const data = await res.json();
       if (data.status === 'success') {
         setEngineRunning(!engineRunning);
@@ -974,14 +901,14 @@ const AccountSummary = ({
               </button>
               <div className="flex gap-1 ml-auto">
                 <button
-                  onClick={() => saveMtmConfig('strategy', strategyCfg)}
+                  onClick={saveStrategyMtm}
                   disabled={savingScope === 'strategy'}
                   className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 text-white rounded text-[9px] font-bold disabled:opacity-50"
                 >
                   {savingScope === 'strategy' ? '…' : 'SAVE'}
                 </button>
                 <button
-                  onClick={() => resetMtm('strategy')}
+                  onClick={resetStrategyMtm}
                   disabled={resettingScope === 'strategy'}
                   className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded text-[9px] disabled:opacity-50"
                   title="Reset STRATEGY MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."

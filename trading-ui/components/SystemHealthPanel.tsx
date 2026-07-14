@@ -12,7 +12,7 @@
  */
 
 import React from 'react';
-import { useMarketHealth } from '@/providers/MarketProvider';
+import { useMarketHealth, useMarketHealthError } from '@/providers/MarketProvider';
 import { useExecutionMode } from '@/providers/StrategyProvider';
 import { useReadiness } from '@/providers/ValidationProvider';
 import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
@@ -206,6 +206,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   // poll is subscriber-gated, so they run only while this Validation-surface panel
   // is mounted — exactly as before.
   const health = useMarketHealth() as MarketDataHealth | null;
+  const healthError = useMarketHealthError();
   const {
     brokerReadiness,
     brokerReadinessError: readinessError,
@@ -215,7 +216,6 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   const readiness = brokerReadiness as unknown as BrokerReadiness | null;
   const liveReadiness = liveRdy as unknown as LiveReadiness | null;
   const execMode = useExecutionMode() as unknown as ExecModeState | null;
-  const healthError: string | null = null;
 
   // ── Derived statuses for the 8 top-level cards ───────────────────────────
   const sessionOpen = !!health?.marketCalendar?.isSessionOpen;

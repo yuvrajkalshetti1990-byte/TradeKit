@@ -42,6 +42,15 @@ export async function getJson<T>(
   }
 }
 
+/**
+ * Raw GET — returns the Response for call sites that own bespoke ok/json handling.
+ * Services use this to keep component response-handling byte-identical while the
+ * URL + method ownership moves here.
+ */
+export function getRaw(url: string): Promise<Response> {
+  return fetch(url);
+}
+
 /** POST + parse JSON. Returns the raw Response so callers can read res.ok/status. */
 export async function postJson(
   url: string,
@@ -52,4 +61,18 @@ export async function postJson(
     headers: body === undefined ? {} : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+}
+
+/** PUT with JSON body. Returns the raw Response. */
+export function putJson(url: string, body?: unknown): Promise<Response> {
+  return fetch(url, {
+    method: "PUT",
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/** DELETE. Returns the raw Response. */
+export function del(url: string): Promise<Response> {
+  return fetch(url, { method: "DELETE" });
 }

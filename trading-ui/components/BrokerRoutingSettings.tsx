@@ -2,6 +2,12 @@
 
 import { usePolling } from '@/hooks/usePolling';
 import React, { useCallback, useEffect, useState } from 'react';
+import {
+  deleteBrokerAccount, getBrokerAccountsRaw, getBrokerRoutingRaw, getExecutionArmRaw,
+  getLiveCapabilityRaw, getLiveReadinessRaw, getRoutingReadinessRaw, getSystemInfoRaw,
+  getZerodhaLoginUrlRaw, saveBrokerAccount, saveBrokerRouting, setExecutionMode,
+  validateBrokerAccount, zerodhaExchangeToken,
+} from '@/services/broker';
 
 // ── Types ────────────────────────────────────────────────────────────────
 type Broker = 'FYERS' | 'DHAN' | 'ZERODHA';
@@ -278,13 +284,13 @@ const BrokerRoutingSettings = () => {
     setError(null);
     try {
       const [rRes, aRes, rdRes, capRes, liveRes, sysRes, armRes] = await Promise.all([
-        fetch('/api/v1/broker/routing'),
-        fetch('/api/v1/broker/accounts'),
-        fetch('/api/v1/broker/routing/readiness'),
-        fetch('/api/v1/live/capability'),
-        fetch('/api/v1/live/readiness'),
-        fetch('/api/v1/system/info'),
-        fetch('/api/v1/live/execution-arm'),
+        getBrokerRoutingRaw(),
+        getBrokerAccountsRaw(),
+        getRoutingReadinessRaw(),
+        getLiveCapabilityRaw(),
+        getLiveReadinessRaw(),
+        getSystemInfoRaw(),
+        getExecutionArmRaw(),
       ]);
       const rJson = await rRes.json();
       const aJson = await aRes.json();
@@ -328,7 +334,7 @@ const BrokerRoutingSettings = () => {
   // Refresh readiness after a routing/account change without a full reload.
   const refreshReadiness = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/broker/routing/readiness');
+      const res = await getRoutingReadinessRaw();
       if (res.ok) setReadiness((await res.json()).data || null);
     } catch { /* read-only; ignore */ }
   }, []);
@@ -337,10 +343,10 @@ const BrokerRoutingSettings = () => {
   const refreshLive = useCallback(async () => {
     try {
       const [liveRes, capRes, sysRes, armRes] = await Promise.all([
-        fetch('/api/v1/live/readiness'),
-        fetch('/api/v1/live/capability'),
-        fetch('/api/v1/system/info'),
-        fetch('/api/v1/live/execution-arm'),
+        getLiveReadinessRaw(),
+        getLiveCapabilityRaw(),
+        getSystemInfoRaw(),
+        getExecutionArmRaw(),
       ]);
       if (liveRes.ok) setLiveRdy((await liveRes.json()).data || null);
       if (capRes.ok) setCapability((await capRes.json()).data || null);
@@ -374,7 +380,7 @@ const BrokerRoutingSettings = () => {
       let accts = accounts;
       if (accts.length === 0) {
         try {
-          const res = await fetch('/api/v1/broker/accounts');
+          const res = await getBrokerAccountsRaw();
           const json = await res.json();
           accts = json.data || [];
         } catch { return; }
@@ -394,7 +400,7 @@ const BrokerRoutingSettings = () => {
     setLoginLoadingId(accountId);
     setAccountMsg(null);
     try {
-      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/login-url`);
+      const res = await getZerodhaLoginUrlRaw(accountId);
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Failed to get login URL');
       const loginUrl: string = json.data?.loginUrl;
@@ -412,11 +418,7 @@ const BrokerRoutingSettings = () => {
     setExchangingId(accountId);
     setAccountMsg('Exchanging Zerodha token…');
     try {
-      const res = await fetch(`/api/v1/broker/accounts/${accountId}/zerodha/exchange-token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ callback_id: callbackId }),
-      });
+      const res = await zerodhaExchangeToken(accountId, { callback_id: callbackId });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Token exchange failed');
       const d = json.data;
@@ -441,11 +443,7 @@ const BrokerRoutingSettings = () => {
     setSavingRouting(true);
     setRoutingMsg(null);
     try {
-      const res = await fetch('/api/v1/broker/routing', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(routing),
-      });
+      const res = await saveBrokerRouting(routing);
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Save failed');
       setRouting(json.data);
@@ -497,11 +495,7 @@ const BrokerRoutingSettings = () => {
     setLiveSwitchBusy(true);
     setRoutingMsg(null);
     try {
-      const res = await fetch('/api/v1/live/execution-mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, reason: `Operator set execution mode ${mode}`, updatedBy: operator }),
-      });
+      const res = await setExecutionMode({ mode, reason: `Operator set execution mode ${mode}`, updatedBy: operator });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Mode change failed');
       const d = json.data;
@@ -565,14 +559,7 @@ const BrokerRoutingSettings = () => {
     if (form.apiSecret) payload.apiSecret = form.apiSecret;
 
     try {
-      const url = form.id
-        ? `/api/v1/broker/accounts/${form.id}`
-        : '/api/v1/broker/accounts';
-      const res = await fetch(url, {
-        method: form.id ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const res = await saveBrokerAccount(payload, form.id || undefined);
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Save failed');
       setForm(null);
@@ -586,7 +573,7 @@ const BrokerRoutingSettings = () => {
     setAccountMsg(null);
     setValidatingId(id);
     try {
-      const res = await fetch(`/api/v1/broker/accounts/${id}/validate`, { method: 'POST' });
+      const res = await validateBrokerAccount(id);
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Validation failed');
       const v = json.data?.validation;
@@ -606,7 +593,7 @@ const BrokerRoutingSettings = () => {
   const deleteAccount = async (id: string) => {
     if (!confirm('Delete this broker account?')) return;
     try {
-      const res = await fetch(`/api/v1/broker/accounts/${id}`, { method: 'DELETE' });
+      const res = await deleteBrokerAccount(id);
       if (!res.ok) {
         const json = await res.json();
         throw new Error(json.detail || 'Delete failed');

@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -866,9 +867,8 @@ class StrategyRunner:
                 # Loop may be closing — but never discard silently: count every
                 # drop and warn at most once per 60s so a dead bridge is visible
                 # in logs and /market-data/health instead of reading as "no ticks".
-                import time as _time
                 self._ws_enqueue_error_count += 1
-                _now_mono = _time.monotonic()
+                _now_mono = time.monotonic()
                 if _now_mono - self._ws_enqueue_error_last_log_mono >= 60.0:
                     self._ws_enqueue_error_last_log_mono = _now_mono
                     logger.warning(

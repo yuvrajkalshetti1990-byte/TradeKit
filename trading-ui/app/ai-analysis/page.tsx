@@ -5,6 +5,7 @@ import TradingViewOutput from '../../components/ai-analysis/TradingViewOutput';
 import AIInterpretation from '../../components/ai-analysis/AIInterpretation';
 import RawMCPResponse from '../../components/ai-analysis/RawMCPResponse';
 import SystemStatus from '../../components/ai-analysis/SystemStatus';
+import { getAiAnalysisRaw } from '@/services/aiAnalysis';
 
 export default function AIAnalysisPage() {
   const [isLoading, setIsLoading] = useState(false);
@@ -17,7 +18,7 @@ export default function AIAnalysisPage() {
     setRawResponse(null);
 
     try {
-      const res = await fetch(`http://localhost:8000/api/v1/ai-analysis/analysis?symbol=${encodeURIComponent(symbol)}&interval=${interval}`);
+      const res = await getAiAnalysisRaw(symbol, interval);
       const data = await res.json();
       
       if (data.status === 'success') {

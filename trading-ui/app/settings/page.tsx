@@ -1,6 +1,7 @@
 
 'use client';
 import { useState, useEffect } from "react";
+import { getRiskConfigRaw, saveRiskConfig as apiSaveRiskConfig } from '@/services/broker';
 
 interface StrikeRow {
   id: number;
@@ -51,7 +52,7 @@ export default function Settings() {
 
   // Load the persisted risk authority on mount.
   useEffect(() => {
-    fetch('/api/v1/live/risk-config')
+    getRiskConfigRaw()
       .then((r) => r.json())
       .then((j) => {
         const v = j?.data?.values || {};
@@ -66,18 +67,14 @@ export default function Settings() {
   const saveRiskConfig = async () => {
     setRiskSaveStatus("Saving…");
     try {
-      const res = await fetch('/api/v1/live/risk-config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          values: {
-            dailyMtmLimit: dailyMtmLimit,
-            dailyLossLimit: dailyLossLimit,
-            maxOpenLiveOrders: maxOpenOrders,
-            maxLotsPerOrder: maxLotsPerOrder,
-          },
-          updatedBy: 'UI',
-        }),
+      const res = await apiSaveRiskConfig({
+        values: {
+          dailyMtmLimit: dailyMtmLimit,
+          dailyLossLimit: dailyLossLimit,
+          maxOpenLiveOrders: maxOpenOrders,
+          maxLotsPerOrder: maxLotsPerOrder,
+        },
+        updatedBy: 'UI',
       });
       if (res.ok) {
         const j = await res.json();

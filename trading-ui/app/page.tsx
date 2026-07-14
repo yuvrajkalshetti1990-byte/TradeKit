@@ -3,9 +3,15 @@
 import { useState, useRef, useEffect } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useAuth } from "@/providers/AuthProvider";
-import { useIndexQuotes, useSelectedIndex } from "@/providers/MarketProvider";
+import { useIndexQuotes, useMarketHealth, useSelectedIndex } from "@/providers/MarketProvider";
 import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
 import { getIndexQuotes } from "@/services/market";
+import {
+  engineAction, getManualTradesRaw, getStrategyConfigRaw, manualTradeEntry,
+  manualTradeExit, startEngine,
+} from "@/services/strategy";
+import { useMtmProtection } from "@/hooks/useMtmProtection";
+import { IndexSelector } from "@/components/ui/IndexSelector";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -120,7 +126,7 @@ export default function Home() {
 
   const fetchQtpConfigStrikes = async (idx: string) => {
     try {
-      const res = await fetch(`/api/v1/strategy/config?index=${idx}`);
+      const res = await getStrategyConfigRaw(idx);
       if (!res.ok) return;
       const data = await res.json();
       const strikes: { label: string; enabled: boolean; price: number }[] = data?.data?.strikes ?? [];
@@ -173,18 +179,6 @@ export default function Home() {
   const selectedIndexRef = useRef('NIFTY');
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
 
-  // ACCOUNT MTM protection config — editable in top bar
-  const [accountTopCfg, setAccountTopCfg] = useState<{
-    enabled: boolean;
-    mtmTarget: number | null;
-    trailTrigger: number | null;
-    trailJump: number | null;
-    mtmSl: number;
-  }>({ enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 });
-  const [savingAccount, setSavingAccount] = useState(false);
-  const [resettingAccount, setResettingAccount] = useState(false);
-  const [saveAccountError, setSaveAccountError] = useState<string | null>(null);
-  const dirtyAccountRef = useRef(false);
 
   // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md).
   // NIFTY is displayed in the top TradeKit header (Navbar); this page command bar
@@ -202,72 +196,37 @@ export default function Home() {
   //  Zerodha's request_token is handled server-side at /auth/zerodha/callback,
   //  which forwards only an opaque ?zerodha_callback= id to this page.)
 
+  // P0 chips (Phase 6): tick-feed + market-open-entry state from the single
+  // market-data/health poller (MarketProvider). Read-only display.
+  const marketHealth = useMarketHealth() as {
+    tickFeed?: { usable?: boolean };
+    marketOpenEntry?: { enabled?: boolean } | null;
+  } | null;
+  const tickUsable: boolean | null = marketHealth?.tickFeed?.usable ?? null;
+  const moeEnabled = marketHealth?.marketOpenEntry?.enabled === true;
+
   // Phase 3: MTM comes from StrategyProvider (the single /mtm/summary poller).
   // `refreshMtmSummary` stays as the out-of-band refresh after a save/reset — the
   // same contract the child panels already depend on.
   const { mtm: mtmSummaryRaw, refreshMtm: refreshMtmSummary } = useMtmSummary();
   const mtmSummary = mtmSummaryRaw as unknown as MtmSummaryData | null;
 
-  // Hydrate all account MTM config from savedConfig on poll — skip if user has unsaved changes
-  useEffect(() => {
-    if (!mtmSummary) return;
-    if (dirtyAccountRef.current) return;
-    const sc = mtmSummary.account.savedConfig;
-    setAccountTopCfg({
-      enabled: sc?.enabled ?? mtmSummary.account.protection.enabled,
-      mtmTarget: sc?.mtmTarget ?? null,
-      trailTrigger: sc?.trailTrigger ?? null,
-      trailJump: sc?.trailJump ?? null,
-      mtmSl: sc?.mtmSl ?? 0,
-    });
-  }, [mtmSummary]);
-
-  const saveAccountMtm = async () => {
-    setSavingAccount(true);
-    setSaveAccountError(null);
-    try {
-      const res = await fetch('/api/v1/mtm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          index: selectedIndexRef.current,
-          scope: 'account',
-          enabled: accountTopCfg.enabled,
-          mtm_target: accountTopCfg.mtmTarget,
-          trail_trigger: accountTopCfg.trailTrigger,
-          trail_jump: accountTopCfg.trailJump,
-          mtm_sl: accountTopCfg.mtmSl,
-        }),
-      });
-      let data: Record<string, unknown> | null = null;
-      try { data = await res.json(); } catch { /* non-JSON */ }
-      if (!res.ok) {
-        setSaveAccountError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
-        return;
-      }
-      dirtyAccountRef.current = false;
-      refreshMtmSummary();
-    } catch {
-      setSaveAccountError('Network error — backend unreachable');
-    } finally {
-      setSavingAccount(false);
-    }
-  };
-
-  const resetAccountMtm = async () => {
-    setResettingAccount(true);
-    try {
-      const res = await fetch(`/api/v1/mtm/reset?index=${selectedIndexRef.current}&scope=account`, { method: 'POST' });
-      if (res.ok) {
-        dirtyAccountRef.current = false;
-        setSaveAccountError(null);
-        setAccountTopCfg(c => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
-        refreshMtmSummary();
-      }
-    } finally {
-      setResettingAccount(false);
-    }
-  };
+  // ACCOUNT MTM protection — editable in top bar. One shared implementation
+  // (useMtmProtection) drives all three scope forms; destructured to the names
+  // this file's JSX always used.
+  const {
+    cfg: accountTopCfg, setCfg: setAccountTopCfg, dirtyRef: dirtyAccountRef,
+    saving: savingAccount, resetting: resettingAccount, error: saveAccountError,
+    save: saveAccountMtm, reset: resetAccountMtm,
+  } = useMtmProtection({
+    scope: 'account',
+    getIndex: () => selectedIndexRef.current,
+    saved: mtmSummary?.account.savedConfig,
+    protectionEnabled: mtmSummary?.account.protection.enabled,
+    hasData: !!mtmSummary,
+    initial: { enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 },
+    refresh: refreshMtmSummary,
+  });
 
   // Index summary (NIFTY / BankNifty / VIX) from the read-only market-quotes endpoint.
   // This is informational-only and intentionally independent of the strategy engine:
@@ -391,11 +350,7 @@ export default function Home() {
   const handleEngineToggle = async () => {
     const action = engineRunning ? 'stop' : 'start';
     try {
-      const res = await fetch(`/api/v1/strategy/${action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: selectedIndex })
-      });
+      const res = await engineAction(action, { index: selectedIndex });
       const result = await res.json();
       if (result.status === 'success') {
         setEngineRunning(!engineRunning);
@@ -418,13 +373,9 @@ export default function Home() {
 
     try {
       // Start with new config (backend handles stop if already running)
-      const res = await fetch('/api/v1/strategy/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          index: selectedIndex,
-          config: { timeframe_minutes: parseInt(newTf) }
-        })
+      const res = await startEngine({
+        index: selectedIndex,
+        config: { timeframe_minutes: parseInt(newTf) }
       });
       const result = await res.json();
       if (result.status === 'success') {
@@ -486,11 +437,7 @@ export default function Home() {
           leg,
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
-        const res = await fetch('/api/v1/manual-trades/entry', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await manualTradeEntry(body);
         const data = await res.json();
         if (data.status === 'success') {
           created.push(`${tag} @ ₹${data.data.entry_price}`);
@@ -532,7 +479,7 @@ export default function Home() {
     // Fetch active single-leg trades fresh so the match reflects current truth.
     let activeTrades: Array<Record<string, unknown>> = [];
     try {
-      const res = await fetch(`/api/v1/manual-trades?index=${qtpIndex}`);
+      const res = await getManualTradesRaw(qtpIndex);
       const data = await res.json();
       if (data.status === 'success') {
         activeTrades = (data.data?.trades ?? []) as Array<Record<string, unknown>>;
@@ -581,11 +528,7 @@ export default function Home() {
           price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
-        const res = await fetch('/api/v1/manual-trades/exit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await manualTradeExit(body);
         const data = await res.json();
         if (data.status === 'success') {
           const ct = data.data.closed_trades;
@@ -770,6 +713,34 @@ export default function Home() {
               >
                 ⏱ Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}
               </span>
+
+              {/* P0 promotion (Phase 6): tick-feed health, always visible — was
+                  buried in the Validation tab. Grey = unknown (no health payload
+                  yet), green = usable, red = feed not usable. Read-only. */}
+              <span
+                className={`ml-2 inline-flex items-center gap-1 text-[11px] rounded px-2 py-0.5 border ${
+                  tickUsable === null
+                    ? 'text-gray-500 bg-gray-800/40 border-gray-700/50'
+                    : tickUsable
+                      ? 'text-green-400 bg-green-900/20 border-green-700/40'
+                      : 'text-red-400 bg-red-900/20 border-red-700/40'
+                }`}
+                title="Live tick-feed health (market-data/health → tickFeed.usable). Full detail lives in the Validation tab."
+              >
+                ● TICK {tickUsable === null ? '—' : tickUsable ? 'OK' : 'STALE'}
+              </span>
+
+              {/* P0 promotion (Phase 6): market-open entry armed state — was only
+                  visible inside the Validation tab. Shown only when configured. */}
+              {moeEnabled && (
+                <button
+                  onClick={() => setActiveTab('validation')}
+                  className="ml-2 inline-flex items-center gap-1 text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-0.5"
+                  title="Market-open entry is configured. Click for the full per-strike decision state in the Validation tab."
+                >
+                  ◔ MOE ARMED
+                </button>
+              )}
             </div>
 
             {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined.
@@ -968,23 +939,7 @@ export default function Home() {
               <div>
                 {/* Index Selector — sits directly above the main strike table */}
                 <div className="flex mb-2">
-                  <div className="seg-dark">
-                    {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
-                      <button
-                        key={index}
-                        onClick={() => setSelectedIndex(index)}
-                        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
-                            ? 'text-white'
-                            : ''
-                          }`}
-                        style={selectedIndex === index
-                          ? { background: 'var(--accent)' }
-                          : { color: 'var(--text-mid)' }}
-                      >
-                        {index}
-                      </button>
-                    ))}
-                  </div>
+                  <IndexSelector value={selectedIndex} onChange={setSelectedIndex} />
                 </div>
 
                 {/* Strike Prices Table and Account Summary - Side by Side */}
@@ -1024,6 +979,12 @@ export default function Home() {
 
               {activeTab === 'history' && (
                 <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
+                  <div className="flex justify-end mb-2">
+                    <a href="/trades" className="text-xs text-blue-400 hover:text-blue-300 underline"
+                       title="Full trades view — includes the Pine Script P&L table">
+                      Full trades + Pine P&L →
+                    </a>
+                  </div>
                   <TradingHistory />
                 </div>
               )}
