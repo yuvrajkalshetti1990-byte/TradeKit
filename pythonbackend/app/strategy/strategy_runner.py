@@ -192,6 +192,9 @@ class StrategyRunner:
         self._ws_frames_filtered: int = 0
         self._ws_enqueue_error_count: int = 0
         self._ws_enqueue_error_last_log_mono: float = 0.0
+        # One TOKEN_EXPIRED operational event per session date (the CRITICAL log
+        # line still fires on every watchdog reconnect attempt).
+        self._token_expired_event_date: str | None = None
         # Stale-tick reconnect/resubscribe watchdog state
         self._ws_reconnect_count: int = 0
         self._ws_last_reconnect_at: datetime | None = None
@@ -426,9 +429,9 @@ class StrategyRunner:
                 if not is_valid:
                     await save_operational_event(
                         event_type="AUTH_FAILURE",
-                        severity="CRITICAL",
+                        index_name=self.config.index.value,
                         message="Fyers token invalid or expired during reconciliation",
-                        metadata={"index": self.config.index.value}
+                        details={"severity": "CRITICAL"}
                     )
                     raise RuntimeError("Broker authentication missing or expired. Please login to Fyers.")
 
@@ -443,9 +446,9 @@ class StrategyRunner:
                         logger.error(msg)
                         await save_operational_event(
                             event_type="AUTH_FAILURE",
-                            severity="CRITICAL",
+                            index_name=self.config.index.value,
                             message=msg,
-                            metadata={"broker_response": profile}
+                            details={"severity": "CRITICAL", "broker_response": profile}
                         )
                         raise RuntimeError(msg)
                     
@@ -804,6 +807,45 @@ class StrategyRunner:
             logger.warning("WS_START_SKIPPED | reason=no_access_token")
             return
 
+        # 2026-07-13 P0: an expired token makes the Fyers WS token-exchange fail
+        # with -99 INSIDE the SDK — our error callback never fires and last_error
+        # stays None, so both 07-10 and 07-13 market opens died silently. Detect
+        # it locally (JWT exp) and surface it loudly. Flow is unchanged: we still
+        # attempt the subscribe so the reconnect watchdog keeps its retry cadence
+        # and heals the moment a fresh token arrives.
+        from app.models.fyers_model import get_token_expiry, is_token_expired
+        if is_token_expired() is True:
+            _exp = get_token_expiry()
+            _exp_s = _exp.isoformat() if _exp else "unknown"
+            self._ws_last_error = f"FYERS_TOKEN_EXPIRED exp={_exp_s} — login required"
+            logger.critical(
+                f"WS_TOKEN_EXPIRED | exp={_exp_s} | index={self.config.index.value} "
+                f"| ticks CANNOT flow until Fyers login is completed"
+            )
+            _today = datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+            if self._token_expired_event_date != _today:
+                self._token_expired_event_date = _today
+                try:
+                    from db.models import save_operational_event
+                    asyncio.get_running_loop().create_task(save_operational_event(
+                        event_type="TOKEN_EXPIRED",
+                        index_name=self.config.index.value,
+                        message=f"Fyers token expired at {_exp_s}; WS/REST dead until login",
+                        details={"severity": "CRITICAL"},
+                    ))
+                except Exception:
+                    pass  # surfacing must never break WS startup
+            # Self-heal (refresh-token flow): with a stored refresh_token +
+            # FYERS_PIN this mints a new access token and restarts the WS.
+            # Best-effort and cooldown-guarded; the loud surfacing above stays
+            # the operator signal when refresh is unavailable.
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._auto_refresh_token_and_restart_ws()
+                )
+            except Exception:
+                pass
+
         loop = asyncio.get_running_loop()
 
         def _on_ws_message(msg: dict) -> None:
@@ -918,6 +960,31 @@ class StrategyRunner:
                 logger.info(
                     f"READINESS_MARKET_DATA_DISARMED | index={self.config.index.value}"
                 )
+
+    async def _auto_refresh_token_and_restart_ws(self) -> None:
+        """
+        Self-heal for the expired-token P0 (2026-07-13): mint a new access
+        token via the stored refresh_token + FYERS_PIN, then restart the WS so
+        ticks flow without any operator action. Scheduled by _start_ws only
+        when the token is provably expired; refresh_access_token's cooldown
+        prevents hammering, and a failed refresh leaves the loud
+        WS_TOKEN_EXPIRED surfacing as the operator signal.
+        """
+        try:
+            from app.models import fyers_model as fm
+            if not await fm.ensure_fresh_token():
+                logger.warning(
+                    f"TOKEN_AUTO_REFRESH_UNAVAILABLE | {fm._refresh_last_error}"
+                )
+                return
+            if fm.is_token_expired() is True:
+                return  # refresh claimed success but token still stale — do not loop
+            logger.info("TOKEN_AUTO_REFRESH_WS_RESTART | restarting WS with fresh token")
+            self._stop_ws()
+            self._ws_last_error = None
+            self._start_ws()
+        except Exception as e:
+            logger.warning(f"TOKEN_AUTO_REFRESH_FAILED | {type(e).__name__}: {e}")
 
     def tick_feed_status(self, now: datetime | None = None,
                          stale_threshold_sec: int = TICK_STALE_WARN_SEC) -> dict:

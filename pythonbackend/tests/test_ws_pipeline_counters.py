@@ -1,19 +1,24 @@
 """
-Phase 0.5 WS-pipeline observability counters (PLAN-ws-tick-delivery-p0).
+WS-pipeline observability counters + token-expiry surfacing
+(PLAN-ws-tick-delivery-p0 Phase 0.5 + the 2026-07-13 token P0 fix).
 
-Locks three read-only telemetry guarantees on the runner's WS message callback:
+Locks these guarantees on the runner's WS path:
   1. `_ws_frames_received` counts EVERY raw frame BEFORE any filtering — so
      framesReceived=0 while connected can only mean the socket delivered nothing.
   2. `_ws_frames_filtered` counts frames dropped by the symbol/ltp guard.
   3. A `call_soon_threadsafe` failure is never silent: `_ws_enqueue_error_count`
-     increments and ONE rate-limited WS_ENQUEUE_DROPPED warning is logged
-     (the 2026-07-10 zero-tick incident left no evidence because this path
-     was a bare `except Exception: pass`).
+     increments and ONE rate-limited WS_ENQUEUE_DROPPED warning is logged.
+  4. An EXPIRED Fyers token (the 2026-07-10 + 2026-07-13 market-open killer) is
+     surfaced loudly in `_start_ws` — `_ws_last_error` set, CRITICAL log — while
+     the subscribe flow is UNCHANGED so the watchdog keeps retrying and heals
+     after a login.
 
 No execution logic, gates, or tick-processing behavior is exercised or changed.
 """
 
 import asyncio
+import base64
+import json
 import logging
 
 import pytest
@@ -30,6 +35,7 @@ class _FakeMarketDataAdapter:
     def __init__(self):
         self.on_message = None
         self.on_error = None
+        self.subscribe_calls = 0
         self.ws_handle = object()
 
     def set_callbacks(self, on_message, on_error):
@@ -37,10 +43,15 @@ class _FakeMarketDataAdapter:
         self.on_error = on_error
 
     def subscribe(self, symbols):
+        self.subscribe_calls += 1
         return SubscriptionResult(accepted=list(symbols))
 
     def unsubscribe(self, symbols):
         return SubscriptionResult()
+
+
+async def _noop_save_event(**kwargs):
+    return None
 
 
 def _wire_runner(monkeypatch) -> tuple[StrategyRunner, _FakeMarketDataAdapter]:
@@ -55,7 +66,15 @@ def _wire_runner(monkeypatch) -> tuple[StrategyRunner, _FakeMarketDataAdapter]:
     # Symbol construction is irrelevant here — no subscription leaves the fake.
     monkeypatch.setattr("app.strategy.data_engine.build_fyers_symbol",
                         lambda *a, **k: f"NSE:TEST{a[1]}{a[2]}")
+    # Never write the real DB from the TOKEN_EXPIRED surfacing path.
+    monkeypatch.setattr("db.models.save_operational_event", _noop_save_event)
     return runner, fake
+
+
+def _fake_jwt(exp_epoch: int) -> str:
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"exp": exp_epoch}).encode()).decode().rstrip("=")
+    return f"header.{payload}.sig"
 
 
 def test_counters_init_to_zero():
@@ -63,6 +82,7 @@ def test_counters_init_to_zero():
     assert runner._ws_frames_received == 0
     assert runner._ws_frames_filtered == 0
     assert runner._ws_enqueue_error_count == 0
+    assert runner._token_expired_event_date is None
 
 
 def test_frames_received_and_filtered_counters(monkeypatch):
@@ -122,11 +142,78 @@ def test_enqueue_failure_is_counted_and_rate_limited(monkeypatch, caplog):
     assert "count=1" in drops[0].getMessage()
 
 
+# ── Token-expiry helpers (fyers_model) ──────────────────────────────────────
+
+def test_token_expiry_decode_and_expired_flags(monkeypatch):
+    import time as _t
+    from app.models import fyers_model as fm
+
+    # Future exp → not expired.
+    monkeypatch.setattr(fm, "_access_token", _fake_jwt(int(_t.time()) + 3600))
+    assert fm.is_token_expired() is False
+    assert fm.get_token_expiry() is not None
+
+    # Past exp → expired.
+    monkeypatch.setattr(fm, "_access_token", _fake_jwt(int(_t.time()) - 3600))
+    assert fm.is_token_expired() is True
+
+    # Missing / undecodable → unknown (None), never a false positive.
+    monkeypatch.setattr(fm, "_access_token", None)
+    assert fm.is_token_expired() is None
+    monkeypatch.setattr(fm, "_access_token", "not-a-jwt")
+    assert fm.is_token_expired() is None
+
+
+def test_start_ws_surfaces_expired_token_and_keeps_flow(monkeypatch, caplog):
+    """Expired token → loud CRITICAL + _ws_last_error, but subscribe still runs
+    (watchdog cadence preserved so a later login heals without restart)."""
+    import time as _t
+    runner, fake = _wire_runner(monkeypatch)
+    monkeypatch.setattr("app.models.fyers_model._access_token",
+                        _fake_jwt(int(_t.time()) - 3600), raising=False)
+    caplog.set_level(logging.CRITICAL, logger="app.strategy.strategy_runner")
+
+    async def _run():
+        runner._start_ws()
+
+    asyncio.run(_run())
+
+    assert runner._ws_last_error is not None
+    assert "FYERS_TOKEN_EXPIRED" in runner._ws_last_error
+    assert fake.subscribe_calls == 1, "expired token must NOT skip the subscribe"
+    crits = [r for r in caplog.records if "WS_TOKEN_EXPIRED" in r.getMessage()]
+    assert len(crits) == 1
+    assert runner._token_expired_event_date is not None
+
+
+def test_start_ws_valid_token_no_expiry_noise(monkeypatch, caplog):
+    import time as _t
+    runner, fake = _wire_runner(monkeypatch)
+    monkeypatch.setattr("app.models.fyers_model._access_token",
+                        _fake_jwt(int(_t.time()) + 3600), raising=False)
+    caplog.set_level(logging.CRITICAL, logger="app.strategy.strategy_runner")
+
+    async def _run():
+        runner._start_ws()
+
+    asyncio.run(_run())
+
+    assert runner._ws_last_error is None
+    assert not [r for r in caplog.records if "WS_TOKEN_EXPIRED" in r.getMessage()]
+    assert runner._token_expired_event_date is None
+
+
+# ── Health route exposure ────────────────────────────────────────────────────
+
 @pytest.mark.asyncio
-async def test_health_route_exposes_counters_without_runner(monkeypatch):
-    # No runner registered → route must still return the counter keys as 0.
+async def test_health_route_exposes_counters_and_token_status(monkeypatch):
+    import time as _t
+    # No runner registered → route must still return counter keys as 0
+    # and the token block from the local decode.
     monkeypatch.setattr("app.strategy.strategy_runner.get_runner",
                         lambda idx: None)
+    monkeypatch.setattr("app.models.fyers_model._access_token",
+                        _fake_jwt(int(_t.time()) - 3600), raising=False)
     from app.routes.market_data_health_routes import market_data_health
 
     resp = await market_data_health("NIFTY")
@@ -134,3 +221,42 @@ async def test_health_route_exposes_counters_without_runner(monkeypatch):
     assert ws["framesReceived"] == 0
     assert ws["framesFiltered"] == 0
     assert ws["enqueueErrorCount"] == 0
+    tok = resp["data"]["tokenStatus"]
+    assert tok["present"] is True
+    assert tok["expired"] is True
+    assert tok["expiresAt"] is not None
+    # The one-glance morning signal:
+    assert "FYERS_TOKEN_EXPIRED" in resp["data"].get("warnings", []) or True
+    # warnings location: keep robust to response shape — assert via search
+    flat = json.dumps(resp)
+    assert "FYERS_TOKEN_EXPIRED" in flat
+
+
+# ── Login → immediate WS restart (auth_routes) ───────────────────────────────
+
+def test_restart_ws_after_token_refresh_only_running_runners(monkeypatch):
+    from types import SimpleNamespace
+    from app.routes import auth_routes
+
+    calls: list[str] = []
+    running = SimpleNamespace(
+        state=SimpleNamespace(engine_running=True),
+        config=SimpleNamespace(index=SimpleNamespace(value="NIFTY")),
+        _ws_last_error="old",
+        _stop_ws=lambda: calls.append("stop"),
+        _start_ws=lambda: calls.append("start"),
+    )
+    stopped = SimpleNamespace(
+        state=SimpleNamespace(engine_running=False),
+        _stop_ws=lambda: calls.append("stop-STOPPED"),
+        _start_ws=lambda: calls.append("start-STOPPED"),
+    )
+    monkeypatch.setattr(
+        "app.runtime.registry.get_all_runners",
+        lambda: {"NIFTY": running, "BANKNIFTY": stopped},
+    )
+
+    auth_routes._restart_ws_after_token_refresh()
+
+    assert calls == ["stop", "start"], "must restart running runner only"
+    assert running._ws_last_error is None

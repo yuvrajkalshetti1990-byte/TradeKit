@@ -104,6 +104,21 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     ws_last_reconnect_at = getattr(runner, "_ws_last_reconnect_at", None) if runner else None
     ws_last_reconnect_reason = getattr(runner, "_ws_last_reconnect_reason", None) if runner else None
 
+    # ── Fyers token status (local JWT decode — no network) ───────────────────
+    # 2026-07-13 P0: an expired token kills WS token-exchange AND REST silently.
+    # This block makes "login required" visible in one glance, engine or not.
+    token_expiry = fm.get_token_expiry()
+    token_expired = fm.is_token_expired()
+    token_status = {
+        "present": bool(fm._access_token),
+        "expired": token_expired,          # true/false, or null when undecodable
+        "expiresAt": token_expiry.isoformat() if token_expiry else None,
+        # Refresh-token self-heal capability (no secret values).
+        **fm.refresh_capability(),
+    }
+    if token_expired is True:
+        warnings.append("FYERS_TOKEN_EXPIRED")
+
     # ── Subscriptions: expected vs subscribed ─────────────────────────────────
     cfg = None
     try:
@@ -390,6 +405,7 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
                 "framesFiltered": getattr(runner, "_ws_frames_filtered", 0) if runner else 0,
                 "enqueueErrorCount": getattr(runner, "_ws_enqueue_error_count", 0) if runner else 0,
             },
+            "tokenStatus": token_status,
             "tickFeed": {
                 "usable": tick_feed_usable,
                 "worstTickAgeSec": worst_tick_age_sec,
