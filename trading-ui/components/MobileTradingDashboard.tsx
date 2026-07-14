@@ -19,7 +19,9 @@ const MobileTradingDashboard = () => {
   }
 
   return (
-    <div className="lg:hidden">
+    // Mounted only when useIsMobile() is true (page.tsx owns the mount switch) —
+    // no `lg:hidden` guard needed; CSS-hiding is what caused the double-mount.
+    <div>
       {/* Mobile Tab Navigation */}
       <div className="flex mb-3 bg-gray-800 rounded-lg p-1">
         <button

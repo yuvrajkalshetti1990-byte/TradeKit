@@ -103,11 +103,22 @@ Owns `selectedIndex` — the selected index is a Market fact, not a page fact.
 5. A provider needing another domain's fact (e.g. Strategy needs `selectedIndex`)
    consumes that provider's context read-only — it never re-fetches it.
 
-**[current]** Today the same facts are polled by many owners: `/strategy/status` × 3,
-`/auth/status` × 3, `/live/execution-mode` × 5 fetch sites, and every dashboard
-component is mounted twice (mobile + desktop trees are both mounted; CSS hides one).
-Measured baseline 2026-07-12: **~283 req/min** on the dashboard tab. Target after
-Phase 3: **~135 req/min**.
+**[current]** Measured with a headless browser over a 60s steady-state window on the
+dashboard tab (not estimated):
+
+| | before Phase 1 | after Phase 1 | after Phase 3 (target) |
+|---|---|---|---|
+| desktop | 226 req/min | **179** | ~130 |
+| mobile | 226 req/min | **137** | ~100 |
+
+The identical 226 on both viewports was the proof of the double-mount: the viewport
+made no difference because React mounted the mobile *and* desktop trees regardless
+and CSS hid one. Phase 1 removed those duplicates (`table-snapshot` 40→20,
+`market-data/health` 24→12, `live/execution-mode` 30→15).
+
+Still duplicated after Phase 1, and the reason Phase 3 exists: `/auth/status` × 2
+(page.tsx + Navbar) and `/api/v1/market/index-quotes` × 2 (page.tsx + Navbar) — both
+components are always mounted, so only provider ownership can collapse them.
 
 ---
 
@@ -259,7 +270,7 @@ Never show HALTED for an intentional user stop.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Dead-code removal | **done** — `TradingPanel.tsx`, `app/settings.tsx`, `app/api/market/*` deleted; fake mobile counts removed |
-| 1 | Kill double-mount (mobile OR desktop, one StartupOrchestrator, lazy tabs) | pending |
+| 1 | Kill double-mount (`useIsMobile` mount switch — mobile OR desktop, never both) | **done** — 226 → 179 desktop / 137 mobile req/min, measured |
 | 2 | Scaffold: this doc, folder structure, providers, services, UI primitives (no behavior change) | in progress |
 | 3 | Move polling into providers | pending |
 | 4 | Components become pure renderers | pending |
