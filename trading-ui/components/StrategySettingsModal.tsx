@@ -1,6 +1,9 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import {
+  autoStrikesPreviewRaw, getBrokerExpiriesRaw, getStrategyConfigRaw, saveStrategyConfig,
+} from '@/services/strategy';
 
 interface StrategySettingsModalProps {
   isOpen: boolean;
@@ -204,7 +207,7 @@ export default function StrategySettingsModal({
     (async () => {
       setExpiriesError(null);
       try {
-        const res = await fetch(`/api/v1/broker/expiries?index=${indexSelection}`);
+        const res = await getBrokerExpiriesRaw(indexSelection);
         const json: ExpiriesResponse = await res.json();
         if (cancelled) return;
         if (json.status === 'success') {
@@ -246,7 +249,7 @@ export default function StrategySettingsModal({
       if (referenceMode === 'MANUAL' && manualReferencePrice.trim() !== '') {
         params.set('manualReferencePrice', manualReferencePrice.trim());
       }
-      const res = await fetch(`/api/v1/strategy/auto-strikes/preview?${params.toString()}`);
+      const res = await autoStrikesPreviewRaw(params.toString());
       const json: AutoStrikePreviewResponse = await res.json();
       if (json.status === 'success') {
         setPreviewData(json.data);
@@ -308,7 +311,7 @@ export default function StrategySettingsModal({
 
   const fetchConfig = async () => {
     try {
-      const response = await fetch(`/api/v1/strategy/config?index=${indexSelection}`);
+      const response = await getStrategyConfigRaw(indexSelection);
       const result = await response.json();
       if (result.status === 'success' && result.data) {
         const config = result.data;
@@ -587,11 +590,7 @@ export default function StrategySettingsModal({
     };
 
     try {
-      const response = await fetch('/api/v1/strategy/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config })
-      });
+      const response = await saveStrategyConfig({ config });
       
       // Backend returns HTTP 200 with `status:"error"` for B1 active-trade blocks
       // and for B2 hot-reload failures. Treat those as failures and surface the message.

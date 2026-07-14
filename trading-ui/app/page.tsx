@@ -6,6 +6,10 @@ import { useAuth } from "@/providers/AuthProvider";
 import { useIndexQuotes, useSelectedIndex } from "@/providers/MarketProvider";
 import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
 import { getIndexQuotes } from "@/services/market";
+import {
+  engineAction, getManualTradesRaw, getStrategyConfigRaw, manualTradeEntry,
+  manualTradeExit, resetMtm, saveMtmConfig, startEngine,
+} from "@/services/strategy";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -120,7 +124,7 @@ export default function Home() {
 
   const fetchQtpConfigStrikes = async (idx: string) => {
     try {
-      const res = await fetch(`/api/v1/strategy/config?index=${idx}`);
+      const res = await getStrategyConfigRaw(idx);
       if (!res.ok) return;
       const data = await res.json();
       const strikes: { label: string; enabled: boolean; price: number }[] = data?.data?.strikes ?? [];
@@ -226,10 +230,7 @@ export default function Home() {
     setSavingAccount(true);
     setSaveAccountError(null);
     try {
-      const res = await fetch('/api/v1/mtm/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await saveMtmConfig({
           index: selectedIndexRef.current,
           scope: 'account',
           enabled: accountTopCfg.enabled,
@@ -237,7 +238,6 @@ export default function Home() {
           trail_trigger: accountTopCfg.trailTrigger,
           trail_jump: accountTopCfg.trailJump,
           mtm_sl: accountTopCfg.mtmSl,
-        }),
       });
       let data: Record<string, unknown> | null = null;
       try { data = await res.json(); } catch { /* non-JSON */ }
@@ -257,7 +257,7 @@ export default function Home() {
   const resetAccountMtm = async () => {
     setResettingAccount(true);
     try {
-      const res = await fetch(`/api/v1/mtm/reset?index=${selectedIndexRef.current}&scope=account`, { method: 'POST' });
+      const res = await resetMtm(selectedIndexRef.current, 'account');
       if (res.ok) {
         dirtyAccountRef.current = false;
         setSaveAccountError(null);
@@ -391,11 +391,7 @@ export default function Home() {
   const handleEngineToggle = async () => {
     const action = engineRunning ? 'stop' : 'start';
     try {
-      const res = await fetch(`/api/v1/strategy/${action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: selectedIndex })
-      });
+      const res = await engineAction(action, { index: selectedIndex });
       const result = await res.json();
       if (result.status === 'success') {
         setEngineRunning(!engineRunning);
@@ -418,13 +414,9 @@ export default function Home() {
 
     try {
       // Start with new config (backend handles stop if already running)
-      const res = await fetch('/api/v1/strategy/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          index: selectedIndex,
-          config: { timeframe_minutes: parseInt(newTf) }
-        })
+      const res = await startEngine({
+        index: selectedIndex,
+        config: { timeframe_minutes: parseInt(newTf) }
       });
       const result = await res.json();
       if (result.status === 'success') {
@@ -486,11 +478,7 @@ export default function Home() {
           leg,
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
-        const res = await fetch('/api/v1/manual-trades/entry', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await manualTradeEntry(body);
         const data = await res.json();
         if (data.status === 'success') {
           created.push(`${tag} @ ₹${data.data.entry_price}`);
@@ -532,7 +520,7 @@ export default function Home() {
     // Fetch active single-leg trades fresh so the match reflects current truth.
     let activeTrades: Array<Record<string, unknown>> = [];
     try {
-      const res = await fetch(`/api/v1/manual-trades?index=${qtpIndex}`);
+      const res = await getManualTradesRaw(qtpIndex);
       const data = await res.json();
       if (data.status === 'success') {
         activeTrades = (data.data?.trades ?? []) as Array<Record<string, unknown>>;
@@ -581,11 +569,7 @@ export default function Home() {
           price_mode: qtpMarketPrice ? 'MARKET' : 'LIMIT',
         };
         if (!qtpMarketPrice && qtpPrice) body.price = parseFloat(qtpPrice);
-        const res = await fetch('/api/v1/manual-trades/exit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await manualTradeExit(body);
         const data = await res.json();
         if (data.status === 'success') {
           const ct = data.data.closed_trades;

@@ -2,6 +2,7 @@
 
 import { usePolling } from '@/hooks/usePolling';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { getChartDataRaw } from '@/services/history';
 
 interface ChartCandle {
   timestamp: string;
@@ -195,9 +196,7 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(
-        `/api/v1/strategy/chart-data?index=${activeIndex}&label=${activeLabel}&bars=125`
-      );
+      const res = await getChartDataRaw(activeIndex, activeLabel, 125);
       if (res.status === 404) {
         setError('Engine not running');
         setChartData(null);

@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import MainLayout from '@/components/layout/MainLayout';
+import { backtestReplay, backtestWeeklyReplay } from '@/services/history';
 
 // ---------------------------------------------------------------------------
 // Replay / Backtest Lab.
@@ -185,17 +186,13 @@ const BacktestLabPage = () => {
     (runMode === 'oneday' ? Boolean(date) : Boolean(startDate) && Boolean(endDate));
 
   const runOneDay = async () => {
-    const res = await fetch('/api/v1/backtest/replay', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        index,
-        date,
-        warmupDays: parseInt(warmupDays, 10) || 0,
-        fillModel,
-        simulateTrades: true,
-        allowDegraded,
-      }),
+    const res = await backtestReplay({
+      index,
+      date,
+      warmupDays: parseInt(warmupDays, 10) || 0,
+      fillModel,
+      simulateTrades: true,
+      allowDegraded,
     });
     const json = (await res.json()) as BacktestResult & { detail?: string };
     if (!res.ok) {
@@ -206,19 +203,15 @@ const BacktestLabPage = () => {
   };
 
   const runWeekly = async () => {
-    const res = await fetch('/api/v1/backtest/weekly-replay', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        index,
-        startDate,
-        endDate,
-        warmupDays: parseInt(warmupDays, 10) || 0,
-        expiryMode,
-        allowDegraded,
-        fillModel,
-        strategyMode,
-      }),
+    const res = await backtestWeeklyReplay({
+      index,
+      startDate,
+      endDate,
+      warmupDays: parseInt(warmupDays, 10) || 0,
+      expiryMode,
+      allowDegraded,
+      fillModel,
+      strategyMode,
     });
     const json = (await res.json()) as WeeklyResult & { detail?: string };
     if (!res.ok) {

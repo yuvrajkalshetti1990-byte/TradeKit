@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { usePolling } from '@/hooks/usePolling';
 import MainLayout from '@/components/layout/MainLayout';
 import PinePnLTable from '@/components/PinePnLTable';
+import { getStrategyTradesRaw } from '@/services/strategy';
 
 interface Trade {
   id: string;
@@ -37,7 +38,7 @@ const TradesPage = () => {
     try {
       setLoading(true);
       // Fetch all trades (active + closed) from the engine
-      const res = await fetch('/api/v1/strategy/trades?index=NIFTY');
+      const res = await getStrategyTradesRaw('NIFTY');
       const result = await res.json();
       if (result.status === 'success') {
         setAllTrades(result.data.trades || []);

@@ -3,6 +3,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
 import {
+  getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw,
+  setEmergencyStop as apiSetEmergencyStop, setExecutionMode, setFyersToken,
+} from '@/services/broker';
+import {
+  getStrategyStatusRaw, startEngine as apiStartEngine, stopEngine as apiStopEngine,
+} from '@/services/strategy';
+import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
   Key, ExternalLink, ShieldCheck, ChevronDown, ChevronUp,
   OctagonX, ShieldAlert,
@@ -73,7 +80,7 @@ const StartupOrchestrator = ({
   // ── Fetch execution mode from backend (read-only) ───────────────────────
   const fetchExecMode = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/live/execution-mode');
+      const res = await getExecutionModeRaw();
       if (!res.ok) return;
       const json = await res.json();
       if (json?.status === 'success' && json?.data) {
@@ -89,8 +96,8 @@ const StartupOrchestrator = ({
     const init = async () => {
       try {
         const [sRes, aRes] = await Promise.all([
-          fetch(`/api/v1/strategy/status?index=${selectedIndex}`),
-          fetch('/auth/fyers/token-status'),
+          getStrategyStatusRaw(selectedIndex),
+          getFyersTokenStatusRaw(),
         ]);
         if (sRes.ok) {
           const r = await sRes.json();
@@ -135,7 +142,7 @@ const StartupOrchestrator = ({
   const openFyersLogin = async () => {
     setAuthMsg(null);
     try {
-      const res  = await fetch('/auth/fyers/auth-url');
+      const res  = await getFyersAuthUrlRaw();
       const data = await res.json();
       if (data.status !== 'success' || !data.url) {
         setAuthMsg({ type: 'error', text: data.message || 'Could not generate login URL.' });
@@ -149,7 +156,7 @@ const StartupOrchestrator = ({
       stopPoll();
       pollRef.current = setInterval(async () => {
         try {
-          const r = await fetch('/auth/fyers/token-status');
+          const r = await getFyersTokenStatusRaw();
           const t = await r.json();
           if (t.valid) {
             stopPoll();
@@ -171,11 +178,7 @@ const StartupOrchestrator = ({
     setManualSaving(true);
     setAuthMsg(null);
     try {
-      const res  = await fetch('/auth/fyers/set-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ access_token: t }),
-      });
+      const res  = await setFyersToken({ access_token: t });
       const data = await res.json();
       if (data.status === 'success') {
         setAuthMsg({ type: 'success', text: '✓ Token verified! Starting engine…' });
@@ -201,7 +204,7 @@ const StartupOrchestrator = ({
     // The start endpoint returns "success" even with an expired token —
     // it just silently fails to backfill candles. We gate it here.
     try {
-      const authRes  = await fetch('/auth/fyers/token-status');
+      const authRes  = await getFyersTokenStatusRaw();
       const authData = await authRes.json();
       if (!authData.valid) {
         setStatus({
@@ -218,11 +221,7 @@ const StartupOrchestrator = ({
 
     setStatus({ state: 'STARTING', message: 'Starting Engine...' });
     try {
-      const res = await fetch('/api/v1/strategy/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: selectedIndex }),
-      });
+      const res = await apiStartEngine({ index: selectedIndex });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
         throw new Error(`Unexpected response: ${(await res.text()).substring(0, 80)}`);
@@ -250,11 +249,7 @@ const StartupOrchestrator = ({
     setIsProcessing(true);
     stopPoll();
     try {
-      await fetch('/api/v1/strategy/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: selectedIndex }),
-      });
+      await apiStopEngine({ index: selectedIndex });
       setStatus({ state: 'IDLE', message: 'Stopped' });
       if (onStatusChange) onStatusChange(false);
     } catch (_) {} finally {
@@ -268,11 +263,7 @@ const StartupOrchestrator = ({
     setModeChanging(true);
     setModeError(null);
     try {
-      const res = await fetch('/api/v1/live/execution-mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, updatedBy: 'OPERATOR' }),
-      });
+      const res = await setExecutionMode({ mode, updatedBy: 'OPERATOR' });
       const json = await res.json();
       if (json?.status === 'success' && json?.data) {
         setExecMode(json.data as ExecutionModeState);
@@ -296,11 +287,7 @@ const StartupOrchestrator = ({
     if (emergencyChanging) return;
     setEmergencyChanging(true);
     try {
-      const res = await fetch('/api/v1/live/emergency-stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ engaged, updatedBy: 'OPERATOR' }),
-      });
+      const res = await apiSetEmergencyStop({ engaged, updatedBy: 'OPERATOR' });
       const json = await res.json();
       if (json?.status === 'success' && json?.data) {
         setExecMode(json.data as ExecutionModeState);

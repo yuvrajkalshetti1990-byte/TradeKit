@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useMarketHealth, useTableSnapshot } from '@/providers/MarketProvider';
+import { manualTradeEntry, manualTradeExit } from '@/services/strategy';
 
 // Manual Trade Popup Component
 interface ManualTradePopupProps {
@@ -72,11 +73,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
         lots: lotsVal,
       };
       if (!marketPrice && price) body.price = parseFloat(price);
-      const res = await fetch('/api/v1/manual-trades/entry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const res = await manualTradeEntry(body);
       const data = await res.json();
       if (data.status === 'success') {
         setLastResult(`✅ PAPER ${direction} created for ${label} @ ₹${data.data.entry_price}`);
@@ -106,11 +103,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
         market_protection: marketProtection,
       };
       if (!marketPrice && price) body.price = parseFloat(price);
-      const res = await fetch('/api/v1/manual-trades/exit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const res = await manualTradeExit(body);
       const data = await res.json();
       if (data.status === 'success') {
         const ct = data.data.closed_trades;
