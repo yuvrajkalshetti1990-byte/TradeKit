@@ -323,3 +323,58 @@ def test_stale_data_halt_is_market_hours_scoped():
                       if "ref_time and" in l)
     assert "_is_market_hours" in stale_line, (
         "the stale-data halt must be gated on market hours")
+
+
+# ── RC-2 at the source: a rejected entry must not leave a phantom in the DB ───
+
+def test_rejected_entry_persists_cleared_state(monkeypatch):
+    """The phantom's SOURCE. When the adapter rejects an entry, the rolled-back strike
+    state must be PERSISTED — otherwise a snapshot taken while the entry was in flight
+    keeps lSig=-1 in strike_state, and the next CRASH_RECOVERY rehydrates a short that
+    never existed (exactly what fired the 14:30 BUY orders on 2026-07-14)."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from app.strategy.config import StrategyConfig
+    from app.strategy.entry_coordinator import EntryCoordinator
+    from app.strategy.strategy_runner import StrategyRunner
+    from app.strategy.types import IndexType, StrikeLabel, TradeSource
+
+    runner = StrategyRunner(StrategyConfig(index=IndexType.NIFTY))
+    strike = runner.strikes[StrikeLabel.S3]
+    strike.strike_price = 24050.0
+    strike.ce_close, strike.pe_close, strike.close = 100.0, 100.0, 200.0
+
+    class _RejectingExecution:
+        async def execute_entry(self, **kwargs):
+            return SimpleNamespace(accepted=False, error_code="LIVE_SEND_BLOCKED",
+                                   message="SUBMIT_GATE:RECONCILIATION_STATE_BLOCKING")
+
+    monkeypatch.setattr(runner, "execution_service", _RejectingExecution(),
+                        raising=False)
+
+    saved: dict = {}
+
+    async def _save(strike_price, state_dict, date_str=""):
+        saved["price"] = strike_price
+        saved["state"] = state_dict
+
+    monkeypatch.setattr("db.models.save_strike_state", _save)
+
+    signal = SimpleNamespace(buy=False, sell=True, trig="SELL-V")
+    bar = SimpleNamespace(close=200.0, ema=0.0, vwma=0.0, vwap=0.0)
+    # in-session timestamp (the hard execution guard drops entries outside 09:15-15:30)
+    from app.strategy.utils import MARKET_TZ
+    in_session = datetime(2026, 7, 14, 9, 15, 40, tzinfo=MARKET_TZ)
+
+    asyncio.run(EntryCoordinator(runner)._execute_entry(
+        label=StrikeLabel.S3, signal=signal, source=TradeSource.LIVE,
+        current_time=in_session, bar=bar, is_forced_entry=True))
+
+    # In-memory rollback
+    assert strike.lSig == 0 and strike.ep is None
+    # ...and it reached the DB, so no restart can rehydrate the phantom.
+    assert saved, "rolled-back strike state was never persisted"
+    assert saved["price"] == 24050.0
+    assert saved["state"]["lSig"] == 0
+    assert saved["state"]["ep"] is None
