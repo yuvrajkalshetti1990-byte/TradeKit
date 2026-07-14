@@ -166,6 +166,27 @@ class EntryCoordinator:
                 strike.ep = None
                 strike.is_long = False
                 strike.cnt_short -= 1
+            # 2026-07-14 P0 — PERSIST the rollback immediately. The in-memory reset
+            # above is not enough: strike_state is also written by the candle loop,
+            # so a snapshot taken while the (now-rejected) entry was in flight can
+            # carry lSig=-1. A later CRASH_RECOVERY then rehydrates a position that
+            # never existed — which is exactly how the 14:30 phantom time-exit fired
+            # real BUY orders on 2026-07-14. Writing the cleared state here closes
+            # that window. Best-effort: a persistence failure must not break the
+            # rejection path (the execution-boundary guard is the backstop).
+            try:
+                from datetime import datetime as _dt
+                from db.models import save_strike_state
+                from app.strategy.utils import MARKET_TZ as _TZ
+                await save_strike_state(
+                    strike.strike_price, strike.to_dict(),
+                    _dt.now(_TZ).strftime("%Y-%m-%d"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"ENTRY_ROLLBACK_PERSIST_FAILED | strike={label.value} | "
+                    f"{type(exc).__name__}: {exc}"
+                )
             return
 
         # ── LIVE-5E shadow dry-run (NO-SEND; disabled by default) ──────────────

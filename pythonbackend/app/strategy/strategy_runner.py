@@ -656,8 +656,16 @@ class StrategyRunner:
                 # (which is the bar's open-time timestamp, always ~tf_min behind wall clock).
                 # Without this distinction stale_data_halt_sec=300 fires every bar on NIFTY
                 # because age = now - bar_open_time = ~603s > 300s after every 5-min bar.
+                # 2026-07-14 P0 — market-hours scoped. Outside the session the feed
+                # legitimately stops, so an unscoped staleness check self-halted the
+                # engine every cycle after 15:30; the orchestrator auto-restarted it and
+                # it halted again (59 halts / 61 autostarts on 2026-07-14). Each unclean
+                # end classified the NEXT boot as CRASH_RECOVERY, which is what pinned
+                # the reconciliation state into RECONCILIATION_REQUIRED and rehydrated the
+                # phantom short behind the 14:30 exit. Stale data DURING the session is
+                # still a real risk condition and still halts.
                 ref_time = self.state.last_data_received_at or self.state.current_time
-                if ref_time:
+                if ref_time and self._is_market_hours(now):
                     age = (now - ref_time).total_seconds()
                     if age > self.config.risk.stale_data_halt_sec:
                         msg = f"RISK HALT: Data is stale ({age:.0f}s). Last received: {ref_time.isoformat()}"

@@ -28,6 +28,7 @@ from app.routes.mtm_routes import router as mtm_router
 from app.routes.market_data_health_routes import router as market_data_health_router
 from app.routes.broker_readiness_routes import router as broker_readiness_router
 from app.routes.live_readiness_routes import router as live_readiness_router
+from app.routes.live_reconciliation_routes import router as live_reconciliation_router
 from app.routes.live_risk_routes import router as live_risk_router
 from app.routes.live_capability_routes import router as live_capability_router
 from app.routes.system_info_routes import router as system_info_router
@@ -50,6 +51,44 @@ from fastapi.responses import JSONResponse
 from fastapi import Request
 import inspect
 from typing import Any, Callable
+
+import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+# ── Logging (2026-07-14 P0 — production was debug-blind) ─────────────────────
+# Before this, no logging config existed: the root logger defaulted to WARNING and
+# emitted bare messages with NO timestamp. Every INFO diagnostic the engine relies on
+# was silently discarded in production — including MARKET_OPEN_ENTRY_DECISION, the ONE
+# line LIVE-25 built to answer "why didn't the market-open entry fire", plus WS_STARTED
+# and TICK_FIRST_QUOTE_RECEIVED. The 2026-07-14 incident had to be reconstructed from
+# the database because of this. Level is env-tunable; default INFO with IST timestamps.
+class _ISTFormatter(logging.Formatter):
+    """Timestamps in IST — the only clock that matters for an NSE session."""
+
+    converter = staticmethod(
+        lambda ts: _dt.datetime.fromtimestamp(
+            ts, _ZoneInfo("Asia/Kolkata")).timetuple()
+    )
+
+
+def _configure_logging() -> None:
+    import sys as _sys
+
+    level = _os.getenv("LOG_LEVEL", "INFO").upper()
+    handler = logging.StreamHandler(_sys.stdout)
+    handler.setFormatter(_ISTFormatter(
+        "%(asctime)s IST | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(getattr(logging, level, logging.INFO))
+    # Uvicorn's access log is pure noise at 1 req/s polling — keep it at WARNING so it
+    # never buries the engine diagnostics this config exists to preserve.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+
+
+_configure_logging()
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +266,7 @@ ROUTERS: list[tuple[Any, dict[str, Any]]] = [
     (market_data_health_router, {}),
     (broker_readiness_router, {}),
     (live_readiness_router, {}),
+    (live_reconciliation_router, {}),
     (live_risk_router, {}),
     (live_capability_router, {}),
     (system_info_router, {}),

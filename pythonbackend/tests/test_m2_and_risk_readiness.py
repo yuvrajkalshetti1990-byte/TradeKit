@@ -179,6 +179,10 @@ async def test_live_exit_all_green_reaches_opposite_order_place(db_ready, monkey
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
     monkeypatch.setattr("app.services.live_capability.is_capability_enabled", lambda: True)
     _wire_resolver(monkeypatch)
+    # 2026-07-14 P0 — seed the short entry this exit closes (phantom-exit guard).
+    from tests.live_entry_seed import seed_live_entry
+    await seed_live_entry("NIFTY2662324000CE", exit_side="BUY")
+    await seed_live_entry("NIFTY2662324000PE", exit_side="BUY")
     live = _LiveSend()
     svc = ExecutionService(_runner(), live_send_adapter=live)
     r = await svc.execute_exit(**_EXIT_KW)

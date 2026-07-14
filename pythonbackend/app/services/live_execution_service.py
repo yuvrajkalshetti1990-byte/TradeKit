@@ -115,6 +115,29 @@ async def submit_live_order(
         if gate["blocked"]:
             return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
 
+    # 4a) PHANTOM-EXIT GUARD (2026-07-14 P0). An EXIT skips gates 4/4b so a real
+    # position can ALWAYS be flattened — but nothing verified the position existed.
+    # On 2026-07-14 every entry was blocked by gate 4, yet rehydrated runtime state
+    # fired a 14:30 time-exit: real BUY CE+PE hit Zerodha for a position that was
+    # never opened (trade_id empty, zero trade rows). Require proof that this system
+    # opened the position this session. Permissive on fill/ack lag (see the helper):
+    # it refuses only the unambiguous phantom — no entry was ever sent.
+    # `force_flatten` is the audited operator escape hatch (emergency squareoff of a
+    # broker-truth orphan) and is never set by the strategy runner.
+    if intent == "EXIT" and not bool(order.get("force_flatten")):
+        from app.services.live_lifecycle_runtime import exit_position_proof
+        proof = await exit_position_proof(
+            broker_symbol=order.get("broker_symbol", ""),
+            side=order.get("side", ""),
+            broker=broker, execution_account_id=execution_account_id)
+        if not proof["ok"]:
+            logger.warning(
+                "EXIT_REJECTED_NO_LIVE_POSITION | action=%s | reason=%s | detail=%s "
+                "| correlation=%s — refusing to send an exit for a position this "
+                "system never opened",
+                action, proof["reason"], proof["detail"], correlation_id)
+            return _blocked(action, f"EXIT_NO_LIVE_POSITION:{proof['reason']}")
+
     # 4b) Runtime risk enforcement (LIVE-9A) — fail-closed; before any broker send.
     # Enforced for risk-INCREASING orders (ENTRY) only; an EXIT reduces exposure and
     # must NEVER be risk-blocked.

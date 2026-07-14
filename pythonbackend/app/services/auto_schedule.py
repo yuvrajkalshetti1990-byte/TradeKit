@@ -181,6 +181,20 @@ async def _apply_and_start(index: str, selection: dict[str, Any], today: str) ->
         logger.warning(f"AUTO_EXPIRY_MISSING | index={index} | selection had no expiry | config expiry unchanged")
     config.save_to_disk()
 
+    # 2026-07-14 P0 — pre-open reconciliation. The LIVE submit gate needs a CLEAN
+    # verdict recorded in the CURRENT IST session; a backend that has been up since a
+    # previous session has none, so every entry (incl. the 09:15:40 market-open entry)
+    # would be rejected with SUBMIT_GATE:RECONCILIATION_STATE_BLOCKING. Establish it
+    # here — before the engine starts trading. Read-only, fail-closed, never blocks the
+    # PAPER path: a failure only means LIVE entries stay blocked (and says so loudly).
+    try:
+        from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
+        session_recon = await ensure_session_reconciliation_clean(reason="PRE_OPEN_0908")
+        logger.info(f"AUTO_PRE_OPEN_RECONCILIATION | index={index} | "
+                    f"clean={session_recon.get('clean')} | reason={session_recon.get('reason')}")
+    except Exception as exc:  # noqa: BLE001 — never break the auto-start path
+        logger.warning(f"AUTO_PRE_OPEN_RECONCILIATION_ERROR | {type(exc).__name__}: {exc}")
+
     if runner is not None and getattr(runner.state, "engine_running", False):
         logger.info(f"AUTO_PAPER_ENGINE_HOT_RELOAD | index={index} | strikesApplied={applied}")
         logger.info(f"AUTO_WARMUP_STARTED | index={index}")
