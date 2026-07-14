@@ -382,6 +382,13 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
                 "reconnectCount": ws_reconnect_count,
                 "lastReconnectAt": _iso(ws_last_reconnect_at),
                 "lastReconnectReason": ws_last_reconnect_reason,
+                # WS-pipeline counters (cumulative per process): framesReceived is
+                # incremented before any filtering, so framesReceived=0 while
+                # connected means the socket delivers nothing (vs frames arriving
+                # but being filtered/dropped before the tick cache).
+                "framesReceived": getattr(runner, "_ws_frames_received", 0) if runner else 0,
+                "framesFiltered": getattr(runner, "_ws_frames_filtered", 0) if runner else 0,
+                "enqueueErrorCount": getattr(runner, "_ws_enqueue_error_count", 0) if runner else 0,
             },
             "tickFeed": {
                 "usable": tick_feed_usable,
