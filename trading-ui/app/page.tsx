@@ -8,8 +8,10 @@ import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
 import { getIndexQuotes } from "@/services/market";
 import {
   engineAction, getManualTradesRaw, getStrategyConfigRaw, manualTradeEntry,
-  manualTradeExit, resetMtm, saveMtmConfig, startEngine,
+  manualTradeExit, startEngine,
 } from "@/services/strategy";
+import { useMtmProtection } from "@/hooks/useMtmProtection";
+import { IndexSelector } from "@/components/ui/IndexSelector";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -177,18 +179,6 @@ export default function Home() {
   const selectedIndexRef = useRef('NIFTY');
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
 
-  // ACCOUNT MTM protection config — editable in top bar
-  const [accountTopCfg, setAccountTopCfg] = useState<{
-    enabled: boolean;
-    mtmTarget: number | null;
-    trailTrigger: number | null;
-    trailJump: number | null;
-    mtmSl: number;
-  }>({ enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 });
-  const [savingAccount, setSavingAccount] = useState(false);
-  const [resettingAccount, setResettingAccount] = useState(false);
-  const [saveAccountError, setSaveAccountError] = useState<string | null>(null);
-  const dirtyAccountRef = useRef(false);
 
   // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md).
   // NIFTY is displayed in the top TradeKit header (Navbar); this page command bar
@@ -212,62 +202,22 @@ export default function Home() {
   const { mtm: mtmSummaryRaw, refreshMtm: refreshMtmSummary } = useMtmSummary();
   const mtmSummary = mtmSummaryRaw as unknown as MtmSummaryData | null;
 
-  // Hydrate all account MTM config from savedConfig on poll — skip if user has unsaved changes
-  useEffect(() => {
-    if (!mtmSummary) return;
-    if (dirtyAccountRef.current) return;
-    const sc = mtmSummary.account.savedConfig;
-    setAccountTopCfg({
-      enabled: sc?.enabled ?? mtmSummary.account.protection.enabled,
-      mtmTarget: sc?.mtmTarget ?? null,
-      trailTrigger: sc?.trailTrigger ?? null,
-      trailJump: sc?.trailJump ?? null,
-      mtmSl: sc?.mtmSl ?? 0,
-    });
-  }, [mtmSummary]);
-
-  const saveAccountMtm = async () => {
-    setSavingAccount(true);
-    setSaveAccountError(null);
-    try {
-      const res = await saveMtmConfig({
-          index: selectedIndexRef.current,
-          scope: 'account',
-          enabled: accountTopCfg.enabled,
-          mtm_target: accountTopCfg.mtmTarget,
-          trail_trigger: accountTopCfg.trailTrigger,
-          trail_jump: accountTopCfg.trailJump,
-          mtm_sl: accountTopCfg.mtmSl,
-      });
-      let data: Record<string, unknown> | null = null;
-      try { data = await res.json(); } catch { /* non-JSON */ }
-      if (!res.ok) {
-        setSaveAccountError((data?.detail as string) || (data?.message as string) || `Save failed (${res.status})`);
-        return;
-      }
-      dirtyAccountRef.current = false;
-      refreshMtmSummary();
-    } catch {
-      setSaveAccountError('Network error — backend unreachable');
-    } finally {
-      setSavingAccount(false);
-    }
-  };
-
-  const resetAccountMtm = async () => {
-    setResettingAccount(true);
-    try {
-      const res = await resetMtm(selectedIndexRef.current, 'account');
-      if (res.ok) {
-        dirtyAccountRef.current = false;
-        setSaveAccountError(null);
-        setAccountTopCfg(c => ({ ...c, mtmTarget: null, trailTrigger: null, trailJump: null, mtmSl: 0 }));
-        refreshMtmSummary();
-      }
-    } finally {
-      setResettingAccount(false);
-    }
-  };
+  // ACCOUNT MTM protection — editable in top bar. One shared implementation
+  // (useMtmProtection) drives all three scope forms; destructured to the names
+  // this file's JSX always used.
+  const {
+    cfg: accountTopCfg, setCfg: setAccountTopCfg, dirtyRef: dirtyAccountRef,
+    saving: savingAccount, resetting: resettingAccount, error: saveAccountError,
+    save: saveAccountMtm, reset: resetAccountMtm,
+  } = useMtmProtection({
+    scope: 'account',
+    getIndex: () => selectedIndexRef.current,
+    saved: mtmSummary?.account.savedConfig,
+    protectionEnabled: mtmSummary?.account.protection.enabled,
+    hasData: !!mtmSummary,
+    initial: { enabled: false, mtmTarget: 50000, trailTrigger: 50000, trailJump: 10000, mtmSl: 20000 },
+    refresh: refreshMtmSummary,
+  });
 
   // Index summary (NIFTY / BankNifty / VIX) from the read-only market-quotes endpoint.
   // This is informational-only and intentionally independent of the strategy engine:
@@ -952,23 +902,7 @@ export default function Home() {
               <div>
                 {/* Index Selector — sits directly above the main strike table */}
                 <div className="flex mb-2">
-                  <div className="seg-dark">
-                    {['NIFTY', 'SENSEX', 'BANKNIFTY'].map((index) => (
-                      <button
-                        key={index}
-                        onClick={() => setSelectedIndex(index)}
-                        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${selectedIndex === index
-                            ? 'text-white'
-                            : ''
-                          }`}
-                        style={selectedIndex === index
-                          ? { background: 'var(--accent)' }
-                          : { color: 'var(--text-mid)' }}
-                      >
-                        {index}
-                      </button>
-                    ))}
-                  </div>
+                  <IndexSelector value={selectedIndex} onChange={setSelectedIndex} />
                 </div>
 
                 {/* Strike Prices Table and Account Summary - Side by Side */}

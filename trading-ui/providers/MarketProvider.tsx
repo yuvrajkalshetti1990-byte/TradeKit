@@ -40,15 +40,6 @@ const SNAPSHOT_POLL_MS = 3000;
 const HEALTH_POLL_MS = 5000;
 const QUOTES_POLL_MS = 5000;
 
-/**
- * The strike table is still pinned to NIFTY — the index selector switches status
- * and P&L but NOT the strike table (audit finding F4). That defect is preserved
- * here deliberately: Phase 3 moves polling, it does not change behavior. Phase 5
- * owns the fix (wire selectedIndex, or label the table honestly if the backend
- * only serves NIFTY). Do not "fix" it by swapping in selectedIndex here.
- */
-const SNAPSHOT_INDEX = "NIFTY";
-
 export function MarketProvider({ children }: { children: React.ReactNode }) {
   const [selectedIndex, setSelectedIndex] = useState("NIFTY");
   const [snapshot, setSnapshot] = useState<TableSnapshotResponse | null>(null);
@@ -61,13 +52,16 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
 
   usePolling(
     async (isCancelled) => {
-      const json = await getTableSnapshot(SNAPSHOT_INDEX);
+      // F4 fix (Phase 5): the snapshot follows the selected index. Selecting an
+      // index with no running engine now honestly shows engine_down instead of
+      // silently rendering NIFTY data under a SENSEX header.
+      const json = await getTableSnapshot(selectedIndex);
       // null = transient failure: keep the last known snapshot rather than
       // blanking the table (the stale-data banner is what surfaces age).
       if (!isCancelled() && json) setSnapshot(json);
     },
     SNAPSHOT_POLL_MS,
-    { enabled: snapSubs > 0, deps: [snapSubs] },
+    { enabled: snapSubs > 0, deps: [snapSubs, selectedIndex] },
   );
 
   usePolling(

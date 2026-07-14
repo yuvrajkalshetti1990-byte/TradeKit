@@ -1,8 +1,11 @@
 'use client'
 
 import { usePolling } from '@/hooks/usePolling';
-import { bookTrade, getStrategyConfigRaw, getStrategyStatusRaw } from '@/services/strategy';
-import React, { useState, useEffect, useCallback } from 'react';
+import { getStrategyConfigRaw, getStrategyStatusRaw } from '@/services/strategy';
+import { useBookTrade } from '@/hooks/useBookTrade';
+import React, { useState, useCallback, useSyncExternalStore } from 'react';
+
+const subscribeNoop = () => () => {};
 
 interface StrikeState {
   label: string;
@@ -55,14 +58,9 @@ const STRIKE_ORDER = ["S1", "S2", "S3", "S4", "S5"];
 export const PinePnLTable = ({ className = "" }: { className?: string }) => {
   const [statusData, setStatusData] = useState<StrategyStatusData | null>(null);
   const [configData, setConfigData] = useState<any>(null);
-  const [mounted, setMounted] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [bookingId, setBookingId] = useState<string | null>(null);
-  const [bookResult, setBookResult] = useState<string | null>(null);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  // Hydration guard without a setState-in-effect: server snapshot false, client true.
+  const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
 
   const fetchState = useCallback(async () => {
     try {
@@ -89,26 +87,12 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
   // Phase 10: shared polling hook — identical semantics (immediate + 3s while mounted).
   usePolling(fetchState, 3000, { enabled: mounted, deps: [fetchState] });
 
-  const handleBook = useCallback(async (tradeId: string, label: string) => {
-    if (bookingId) return;
-    setBookingId(tradeId);
-    setBookResult(null);
-    try {
-      const res = await bookTrade(tradeId, 'NIFTY');
-      const data = await res.json();
-      if (data.status === 'success') {
-        const d = data.data;
-        setBookResult(`✅ ${label} booked @ ₹${d.exit_price} · P&L ₹${d.realized_pnl} · ${d.points > 0 ? '+' : ''}${d.points} pts`);
-        await fetchState();
-      } else {
-        setBookResult(`❌ ${data.detail || data.message || 'Book failed'}`);
-      }
-    } catch {
-      setBookResult('❌ Network error — backend unreachable');
-    } finally {
-      setBookingId(null);
-    }
-  }, [bookingId, fetchState]);
+  // BOOK — one shared implementation (useBookTrade) drives this and AccountSummary.
+  const { bookingId, bookResult, book: handleBook } = useBookTrade({
+    getIndex: () => 'NIFTY',
+    onBooked: fetchState,
+    successSuffix: (d) => ` · ${(d.points ?? 0) > 0 ? '+' : ''}${d.points} pts`,
+  });
 
   if (!mounted) return <div className={`h-40 bg-gray-900 animate-pulse rounded-md ${className}`} />;
 
@@ -143,8 +127,22 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
     return `${sign}${val.toFixed(2)}`;
   };
 
+  // Totals are computed in a pre-pass (identical guards to the row map below)
+  // instead of accumulator mutation during render — the React compiler may skip
+  // a memoized map, which would leave render-time sums stale.
   let tableTotalPnL = 0;
   let floatingSum = 0;
+  for (const label of STRIKE_ORDER) {
+    const strike = strikes[label];
+    if (!strike) continue;
+    if (!strike.entryTime && strike.cntShort === 0 && strike.cntLong === 0 && strike.banked === 0) continue;
+    const isShortActive = strike.lSig === -1;
+    const isLongActive = strike.lSigLong === 2;
+    const currentLots = (isLongActive || strike.isLong) ? lotsLong : lotsShort;
+    const pnlVal = strike.pnlPoints * userLotSize * currentLots;
+    tableTotalPnL += pnlVal;
+    if (isShortActive || isLongActive) floatingSum += pnlVal;
+  }
 
   return (
     <div className={`bg-black font-mono border border-gray-800 rounded-md overflow-hidden ${className}`}>
@@ -191,11 +189,6 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
 
               const currentLots = (isLongActive || strike.isLong) ? lotsLong : lotsShort;
               const pnlVal = strike.pnlPoints * userLotSize * currentLots;
-
-              tableTotalPnL += pnlVal;
-              if (isShortActive || isLongActive) {
-                floatingSum += pnlVal;
-              }
 
               const pnlColorClass = strike.pnlPoints >= 0 ? "text-green-500" : "text-red-500";
               const entryPrice = strike.isLong ? strike.epLong : strike.ep;
