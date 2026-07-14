@@ -1,8 +1,11 @@
 'use client'
 
 import { useState, useRef, useEffect } from "react";
-import { usePolling } from "@/hooks/usePolling";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useAuth } from "@/providers/AuthProvider";
+import { useIndexQuotes, useSelectedIndex } from "@/providers/MarketProvider";
+import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
+import { getIndexQuotes } from "@/services/market";
 import MainLayout from "@/components/layout/MainLayout";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
@@ -71,6 +74,22 @@ interface MtmSummaryData {
   warnings: string[];
 }
 
+interface StrategyStatusShape {
+  engineRunning?: boolean; isWarmingUp?: boolean; marketOpen?: boolean;
+  invariant_breach?: boolean; activeTrades?: number;
+  lastDataReceivedAt?: string | null;
+  // Backend-authoritative execution mode (default PAPER). LIVE is gate-blocked;
+  // the badge reads this — the UI never infers or selects LIVE locally.
+  executionMode?: string;
+  // Capital/day-P&L slice consumed by AccountSummary (SPEC-5 Change B).
+  account?: {
+    initialCapital?: number; totalPnl?: number; currentCapital?: number;
+    historicalPnl?: string[];
+  };
+  daily?: { realizedPnl?: number; floatingPnl?: number };
+  config?: { timeframe_minutes?: number };
+}
+
 function formatLastData(isoString: string | null | undefined): string {
   if (!isoString) return 'Waiting...';
   const d = new Date(isoString);
@@ -92,22 +111,7 @@ export default function Home() {
   const [engineRunning, setEngineRunning] = useState(false);
   const [showQTPPopup, setShowQTPPopup] = useState(false);
   const [qtpIndex, setQTPIndex] = useState('NIFTY');
-  const [strategyStatus, setStrategyStatus] = useState<{
-    engineRunning?: boolean; isWarmingUp?: boolean; marketOpen?: boolean;
-    invariant_breach?: boolean; activeTrades?: number;
-    lastDataReceivedAt?: string | null;
-    // Backend-authoritative execution mode (default PAPER). LIVE is gate-blocked;
-    // the badge reads this — the UI never infers or selects LIVE locally.
-    executionMode?: string;
-    // Capital/day-P&L slice consumed by AccountSummary (SPEC-5 Change B) — the
-    // backend status response already includes these; declared here so the prop
-    // pass is type-checked.
-    account?: {
-      initialCapital?: number; totalPnl?: number; currentCapital?: number;
-      historicalPnl?: string[];
-    };
-    daily?: { realizedPnl?: number; floatingPnl?: number };
-  } | null>(null);
+  const [strategyStatus, setStrategyStatus] = useState<StrategyStatusShape | null>(null);
   const [timeframe, setTimeframe] = useState('3');
 
   // Strike prices per index (10 strikes each, in S1-S5 groups)
@@ -161,13 +165,13 @@ export default function Home() {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
-  const [selectedIndex, setSelectedIndex] = useState('NIFTY');
-  // Ref so refreshMtmSummary always uses the current index without recreating the interval
+  // Phase 3: the selected index is a Market fact, owned by MarketProvider — not by
+  // this page (Law 3). The providers key their polls off the same value, so status,
+  // MTM and trades all follow the selector from one place.
+  const { selectedIndex, setSelectedIndex } = useSelectedIndex();
+  // Ref kept for the mutation handlers below, which read the index at call time.
   const selectedIndexRef = useRef('NIFTY');
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
-
-  // Single MTM summary owner — passed down to AccountSummary and OngoingTradesTable
-  const [mtmSummary, setMtmSummary] = useState<MtmSummaryData | null>(null);
 
   // ACCOUNT MTM protection config — editable in top bar
   const [accountTopCfg, setAccountTopCfg] = useState<{
@@ -190,35 +194,19 @@ export default function Home() {
   const [vixPrice, setVixPrice] = useState<number | null>(null);
   const [vixChangePercent, setVixChangePercent] = useState<number | null>(null);
   const [isRefreshingMarketData, setIsRefreshingMarketData] = useState(false);
-  const [connected, setConnected] = useState(false);
+
+  // Phase 3: connection comes from AuthProvider (the single /auth/status poller).
+  const { connected } = useAuth();
 
   // (HDFC Sky OAuth callback handler removed 2026-06-11 — broker retired.
   //  Zerodha's request_token is handled server-side at /auth/zerodha/callback,
   //  which forwards only an opaque ?zerodha_callback= id to this page.)
 
-  // Check broker auth connection — single source of truth, 5s poll matches Navbar
-  usePolling(async () => {
-    try {
-      const res = await fetch('/auth/status');
-      const result = await res.json();
-      setConnected(result.connected ?? false);
-    } catch (error) {
-      console.error('Error checking auth status:', error);
-      setConnected(false);
-    }
-  }, 5000);
-
-  // Single MTM summary fetch — shared by top bar, AccountSummary, OngoingTradesTable
-  const refreshMtmSummary = async () => {
-    try {
-      const res = await fetch(`/api/v1/mtm/summary?index=${selectedIndexRef.current}`);
-      const data = await res.json();
-      if (data.status === 'success') setMtmSummary(data.data);
-    } catch { /* non-fatal */ }
-  };
-
-  // Phase 10: shared polling hook — identical semantics (immediate + 5s interval).
-  usePolling(refreshMtmSummary, 5000);
+  // Phase 3: MTM comes from StrategyProvider (the single /mtm/summary poller).
+  // `refreshMtmSummary` stays as the out-of-band refresh after a save/reset — the
+  // same contract the child panels already depend on.
+  const { mtm: mtmSummaryRaw, refreshMtm: refreshMtmSummary } = useMtmSummary();
+  const mtmSummary = mtmSummaryRaw as unknown as MtmSummaryData | null;
 
   // Hydrate all account MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {
@@ -289,21 +277,18 @@ export default function Home() {
   // still blocked by the backend until 09:15 — this display changes no trading behavior.
   // Read-only loader shared by the 5s poll and the manual Refresh Market Data
   // button. Updates header summary fields only; never touches engine/trade state.
-  const loadIndexQuotes = async () => {
-    const res = await fetch('/api/v1/market/index-quotes');
-    const out = await res.json();
-    if (out.status === 'success') {
-      const q = out.data?.quotes ?? {};
-      setBankNiftyPrice(q.bankNifty?.ltp ?? null);
-      setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
-      setVixPrice(q.vix?.ltp ?? null);
-      setVixChangePercent(q.vix?.changePercent ?? null);
-    }
-  };
-
-  usePolling(() => {
-    loadIndexQuotes().catch((error) => console.error('Error fetching index quotes:', error));
-  }, 5000);
+  // Phase 3: MarketProvider owns the single /market/index-quotes poll. This page
+  // renders BankNifty + VIX from it (Navbar renders NIFTY from the same payload —
+  // one call now serves both, where each used to poll separately).
+  const quotes = useIndexQuotes();
+  useEffect(() => {
+    if (!quotes) return;
+    const q = quotes as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined>;
+    setBankNiftyPrice(q.bankNifty?.ltp ?? null);
+    setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
+    setVixPrice(q.vix?.ltp ?? null);
+    setVixChangePercent(q.vix?.changePercent ?? null);
+  }, [quotes]);
 
   // Manual Refresh Market Data — read-only quote refresh. Enabled regardless of
   // market state / engineRunning / warmup / active trades. Disabled only while
@@ -312,7 +297,14 @@ export default function Home() {
   const handleRefreshMarketData = async () => {
     setIsRefreshingMarketData(true);
     try {
-      await loadIndexQuotes();
+      // Read-only out-of-band quote refresh (the provider keeps polling on its own
+      // 5s cadence regardless). Never touches engine or trade state.
+      const out = await getIndexQuotes();
+      const q = (out?.data?.quotes ?? {}) as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined>;
+      setBankNiftyPrice(q.bankNifty?.ltp ?? null);
+      setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
+      setVixPrice(q.vix?.ltp ?? null);
+      setVixChangePercent(q.vix?.changePercent ?? null);
     } catch (error) {
       console.error('Refresh Market Data failed:', error);
     } finally {
@@ -320,22 +312,22 @@ export default function Home() {
     }
   };
 
-  // Fetch Strategy Status
-  usePolling(async () => {
+  // Phase 3: StrategyProvider owns the single /strategy/status poll (2s).
+  const strategyStatusRaw = useStrategyStatus();
+  useEffect(() => {
     try {
-      const res = await fetch(`/api/v1/strategy/status?index=${selectedIndex}`);
-      const result = await res.json();
-      if (result.status === 'success') {
+      const result = { status: strategyStatusRaw ? 'success' : 'none', data: strategyStatusRaw as StrategyStatusShape | null };
+      if (result.status === 'success' && result.data) {
         setStrategyStatus(result.data);
-        setEngineRunning(result.data.engineRunning);
+        setEngineRunning(!!result.data.engineRunning);
         if (result.data.config?.timeframe_minutes) {
           setTimeframe(result.data.config.timeframe_minutes.toString());
         }
       }
     } catch (error) {
-      console.error('Error fetching strategy status:', error);
+      console.error('Error applying strategy status:', error);
     }
-  }, 2000, { deps: [selectedIndex] });
+  }, [strategyStatusRaw]);
 
   // QTP Draggable handlers
   const handleQtpMouseDown = (e: React.MouseEvent) => {

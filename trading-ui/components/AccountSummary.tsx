@@ -1,8 +1,9 @@
 'use client'
 
-import React, { useState, useEffect, useRef } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Shield } from 'lucide-react';
+import { useStrategyTrades } from '@/providers/StrategyProvider';
+import { getStrategyTrades } from '@/services/strategy';
 
 // Public, masked broker account shape from GET /api/v1/broker/accounts.
 // Owned by Settings > Broker Routing. No secrets/tokens are ever read here.
@@ -371,13 +372,13 @@ const AccountSummary = ({
     }
   };
 
-  const fetchLiveTrades = async () => {
+  // Phase 3: the trades poll moved to StrategyProvider (single 5s owner). This
+  // maps whatever rows it receives — the mapping is unchanged. `fetchLiveTrades`
+  // below survives only as the immediate post-mutation refresh (BOOK / save),
+  // and it now goes through the strategy service rather than a raw fetch.
+  const applyTrades = useCallback(async (rawTrades: RawTrade[]) => {
     try {
-      // 1. Fetch trades
-      const tradesRes = await fetch(`/api/v1/strategy/trades?index=${index}`);
-      const tradesData = await tradesRes.json();
-      if (tradesData.status === 'success') {
-        const mapped = (tradesData.data.trades || []).map((t: RawTrade) => {
+        const mapped = (rawTrades || []).map((t: RawTrade) => {
           const pnl = t.active ? (t.floatingPnl || 0) : (t.realizedPnl || 0);
           const ptsVal = t.active
             ? (t.direction === 'SHORT'
@@ -445,13 +446,25 @@ const AccountSummary = ({
             return next;
           });
         }
-      }
     } catch (err) {
-      console.error('Error fetching trade data:', err);
+      console.error('Error mapping trade data:', err);
+    }
+  }, []);
+
+  // Provider owns the poll; this component renders what arrives.
+  const providerTrades = useStrategyTrades();
+  useEffect(() => {
+    if (!providerTrades) return;
+    void applyTrades(providerTrades as RawTrade[]);
+  }, [providerTrades, applyTrades]);
+
+  /** Immediate refresh after a mutation (BOOK / save) — not a poll. */
+  const fetchLiveTrades = async () => {
+    const json = await getStrategyTrades(index);
+    if (json?.status === 'success') {
+      await applyTrades((json.data?.trades ?? []) as RawTrade[]);
     }
   };
-
-  usePolling(fetchLiveTrades, 5000);
 
   // SPEC-5 Change B: capital/day-P&L stats + engineRunning are derived from the
   // strategyStatus prop (page.tsx already polls /api/v1/strategy/status) instead

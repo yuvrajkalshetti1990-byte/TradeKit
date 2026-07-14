@@ -11,8 +11,10 @@
  * separate truth-of-feed signal and is rendered as its own card/row.
  */
 
-import React, { useState } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import React from 'react';
+import { useMarketHealth } from '@/providers/MarketProvider';
+import { useExecutionMode } from '@/providers/StrategyProvider';
+import { useReadiness } from '@/providers/ValidationProvider';
 import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
 import SystemDiagnostics from '@/components/SystemDiagnostics';
 
@@ -193,52 +195,27 @@ const fmtIso = (iso?: string | null): string => {
 const fmtAge = (sec?: number | null): string =>
   sec == null ? '—' : (sec > 3600 ? `${Math.round(sec / 60)}m` : `${Math.round(sec)}s`);
 
-interface Props { indexName?: string; pollMs?: number; }
+// pollMs is gone: the providers own every interval now (UI_ARCHITECTURE §3).
+interface Props { indexName?: string; }
 
-const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000 }) => {
-  const [health, setHealth] = useState<MarketDataHealth | null>(null);
-  const [readiness, setReadiness] = useState<BrokerReadiness | null>(null);
-  const [liveReadiness, setLiveReadiness] = useState<LiveReadiness | null>(null);
-  const [execMode, setExecMode] = useState<ExecModeState | null>(null);
-  const [healthError, setHealthError] = useState<string | null>(null);
-  const [readinessError, setReadinessError] = useState<string | null>(null);
-  const [lastFetch, setLastFetch] = useState<Date | null>(null);
-
-  usePolling(async (isCancelled) => {
-      try {
-        const res = await fetch(`/api/v1/market-data/health?index=${indexName}`);
-        const json = await res.json();
-        if (!isCancelled()) {
-          if (res.ok && json?.data) { setHealth(json.data); setHealthError(null); }
-          else { setHealthError(json?.detail || `HTTP ${res.status}`); }
-        }
-      } catch (e) {
-        if (!isCancelled()) setHealthError(e instanceof Error ? e.message : 'fetch failed');
-      }
-      try {
-        const res = await fetch(`/api/v1/broker/readiness?index=${indexName}`);
-        const json = await res.json();
-        if (!isCancelled()) {
-          if (res.ok && json?.data) { setReadiness(json.data); setReadinessError(null); }
-          else { setReadinessError(json?.detail || `HTTP ${res.status}`); }
-        }
-      } catch (e) {
-        if (!isCancelled()) setReadinessError(e instanceof Error ? e.message : 'fetch failed');
-      }
-      // LIVE readiness (read-only; default NO-GO). Never mutates anything.
-      try {
-        const res = await fetch('/api/v1/live/readiness');
-        const json = await res.json();
-        if (!isCancelled() && res.ok && json?.data) setLiveReadiness(json.data);
-      } catch { /* read-only; ignore */ }
-      // Execution orchestrator state (read-only GET — routing/selected mode authority).
-      try {
-        const res = await fetch('/api/v1/live/execution-mode');
-        const json = await res.json();
-        if (!isCancelled() && res.ok && json?.data) setExecMode(json.data);
-      } catch { /* read-only; ignore */ }
-      if (!isCancelled()) setLastFetch(new Date());
-  }, pollMs, { deps: [indexName, pollMs] });
+const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
+  // Phase 3/4: this panel polled four endpoints itself — market-data/health,
+  // broker/readiness, live/readiness and live/execution-mode — three of which were
+  // already owned elsewhere. It now DERIVES all four from the providers (no local
+  // mirror state). Read-only throughout; never affects trading behavior. Every
+  // poll is subscriber-gated, so they run only while this Validation-surface panel
+  // is mounted — exactly as before.
+  const health = useMarketHealth() as MarketDataHealth | null;
+  const {
+    brokerReadiness,
+    brokerReadinessError: readinessError,
+    liveReadiness: liveRdy,
+    lastFetch,
+  } = useReadiness();
+  const readiness = brokerReadiness as unknown as BrokerReadiness | null;
+  const liveReadiness = liveRdy as unknown as LiveReadiness | null;
+  const execMode = useExecutionMode() as unknown as ExecModeState | null;
+  const healthError: string | null = null;
 
   // ── Derived statuses for the 8 top-level cards ───────────────────────────
   const sessionOpen = !!health?.marketCalendar?.isSessionOpen;
@@ -416,7 +393,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
           <h2 className="text-lg font-bold">System Health</h2>
           <p className="text-xs text-gray-400">
             Read-only observability for engine, WS feed, broker readiness, and open-anchor state.
-            Polled every {Math.round(pollMs / 1000)}s. Independent of trading actions.
+            Polled every 5s by the Validation + Market providers. Independent of trading actions.
           </p>
         </div>
         <div className="text-[11px] text-gray-500">
@@ -427,7 +404,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY', pollMs = 5000
       </div>
 
       {/* System Diagnostics — consolidated read-only status board (presentation only) */}
-      <SystemDiagnostics indexName={indexName} pollMs={pollMs} />
+      <SystemDiagnostics indexName={indexName} />
 
       {/* Top-level status cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

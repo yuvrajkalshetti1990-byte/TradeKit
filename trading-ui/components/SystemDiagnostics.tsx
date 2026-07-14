@@ -11,8 +11,7 @@
  * Rows come straight from the endpoint's `components[]`.
  */
 
-import { usePolling } from '@/hooks/usePolling';
-import { useEffect, useState } from 'react';
+import { useDiagnostics } from '@/providers/ValidationProvider';
 
 type Tone = 'ok' | 'bad' | 'warn' | 'info' | 'neutral';
 
@@ -107,39 +106,17 @@ function fmtTs(ts: string | null): string {
   return isNaN(d.getTime()) ? ts : d.toLocaleTimeString('en-GB');
 }
 
-export default function SystemDiagnostics({
-  indexName,
-  pollMs = 5000,
-}: {
-  indexName: string;
-  pollMs?: number;
-}) {
-  const [items, setItems] = useState<DiagItem[]>([]);
-  const [genAt, setGenAt] = useState<string>('');
-  const [respIndex, setRespIndex] = useState<string>('');
-  const [err, setErr] = useState<string>('');
-
-  // Phase 10: reset-on-resubscribe kept as its own effect (declared first, same
-  // deps) so the reset-then-load order matches the original single effect.
-  useEffect(() => {
-    // Clear stale rows so an index switch never briefly shows the prior index's data.
-    setItems([]);
-  }, [indexName, pollMs]);
-
-  usePolling(async (isCancelled) => {
-    try {
-      const r = await fetch(`/api/v1/system/diagnostics?index=${encodeURIComponent(indexName)}`);
-      const j = await r.json();
-      if (isCancelled()) return;
-      const data = j?.data ?? {};
-      setItems(Array.isArray(data.components) ? data.components : []);
-      setGenAt(data.generatedAt || '');
-      setRespIndex(data.index || '');
-      setErr('');
-    } catch {
-      if (!isCancelled()) setErr('unreachable');
-    }
-  }, pollMs, { deps: [indexName] });
+// pollMs is gone: ValidationProvider owns the interval (UI_ARCHITECTURE §3).
+export default function SystemDiagnostics({ indexName }: { indexName: string }) {
+  // Phase 3/4: ValidationProvider owns the single /system/diagnostics poll (5s);
+  // this component derives its view from the payload. Rows for a different index
+  // are never shown (an index switch renders empty until the new payload lands).
+  const { diagnostics, diagnosticsError } = useDiagnostics();
+  const matchesIndex = !!diagnostics && (!diagnostics.index || diagnostics.index === indexName);
+  const items: DiagItem[] = matchesIndex ? (diagnostics!.components as DiagItem[]) : [];
+  const genAt: string = matchesIndex ? diagnostics!.generatedAt : '';
+  const respIndex: string = matchesIndex ? diagnostics!.index : '';
+  const err: string = diagnosticsError ?? '';
 
   return (
     <section className="bg-gray-800 border border-gray-700 rounded-md p-4">

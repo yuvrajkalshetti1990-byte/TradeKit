@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import { useManualTrades } from '@/providers/StrategyProvider';
 
 interface MtmSavedConfig {
   enabled: boolean;
@@ -78,8 +78,8 @@ const OngoingTradesTable = ({
   refreshMtmSummary?: () => void;
 }) => {
   const [mounted, setMounted] = useState(false);
-  const [trades, setTrades] = useState<ManualTrade[]>([]);
-  const [closedTrades, setClosedTrades] = useState<ManualTrade[]>([]);
+  // Phase 3/4: StrategyProvider owns the single /manual-trades poll (2s); the rows
+  // are derived from its payload, not mirrored into local state.
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [bookResult, setBookResult] = useState<string | null>(null);
   const [saveMtmError, setSaveMtmError] = useState<string | null>(null);
@@ -100,18 +100,9 @@ const OngoingTradesTable = ({
     setMounted(true);
   }, []);
 
-  usePolling(async () => {
-    try {
-      const res = await fetch(`/api/v1/manual-trades?index=${index}`);
-      const data = await res.json();
-      if (data.status === 'success') {
-        setTrades(data.data.trades ?? []);
-        setClosedTrades(data.data.closed_trades ?? []);
-      }
-    } catch {
-      // preserve last known state on transient errors
-    }
-  }, 2000, { deps: [index] });
+  const manual = useManualTrades();
+  const trades = (manual?.trades ?? []) as ManualTrade[];
+  const closedTrades = (manual?.closed ?? []) as ManualTrade[];
 
   // Hydrate all manual MTM config from savedConfig on poll — skip if user has unsaved changes
   useEffect(() => {

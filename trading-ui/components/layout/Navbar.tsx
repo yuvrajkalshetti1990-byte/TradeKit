@@ -1,9 +1,11 @@
 'use client'
 
 import React, { useState } from "react";
-import { usePolling } from "@/hooks/usePolling";
 import { Menu, Settings, X, User, MoreVertical } from "lucide-react";
 import AITradingChat from '../AITradingChat';
+import { useAuth } from "@/providers/AuthProvider";
+import { useIndexQuotes } from "@/providers/MarketProvider";
+import { useExecutionMode } from "@/providers/StrategyProvider";
 
 interface User {
   id: number;
@@ -43,64 +45,31 @@ const Navbar: React.FC<NavbarProps> = ({
 }) => {
   const [showUserDropdown, setShowUserDropdown] = useState(false);
   const [showAIChat, setShowAIChat] = useState(false);
-  const [niftyPrice, setNiftyPrice] = useState<number | null>(null);
-  const [niftyChange, setNiftyChange] = useState<number | null>(null);
-  const [niftyLocked, setNiftyLocked] = useState(false);
-  const [lastSpotDate, setLastSpotDate] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [broker, setBroker] = useState<string | null>(null);
-  const [tradingMode, setTradingMode] = useState<'paper' | 'live'>('paper');
 
-  usePolling(async () => {
-      try {
-        // Auth status — single source of truth for connection + broker
-        const statusRes = await fetch('/auth/status');
-        const status = await statusRes.json();
-        setConnected(status.connected ?? false);
-        setBroker(status.broker);
+  // Phase 3: this component polled /auth/status, /market/index-quotes and
+  // /live/execution-mode itself — the same three facts page.tsx and others were
+  // polling in parallel. It now consumes the domain providers, which own the
+  // single poll for each. Rendering is unchanged; only the data source moved.
+  const { connected, broker } = useAuth();
+  const quotes = useIndexQuotes();
+  const execMode = useExecutionMode();
 
-        // NIFTY from the read-only market-quotes endpoint. Independent of the engine
-        // and the 09:15 boundary, so the header updates from pre-open (09:00) onward.
-        // `fresh` (last-traded age <= 900s) decides the live vs locked/closed display;
-        // a stale quote is shown with its quote date rather than as live.
-        const qRes = await fetch('/api/v1/market/index-quotes?indexes=NIFTY');
-        const out = await qRes.json();
-        const nifty = out?.data?.quotes?.nifty ?? null;
-        if (nifty?.ltp != null) {
-          setNiftyPrice(nifty.ltp);
-          if (nifty.fresh === true) {
-            setNiftyLocked(false);
-            setLastSpotDate(null);
-            setNiftyChange(nifty.changePercent ?? null);
-          } else {
-            // Stale or closed: show the value with its quote date, not as live.
-            setNiftyLocked(true);
-            setLastSpotDate(nifty.quoteTime ? nifty.quoteTime.slice(0, 10) : null);
-          }
-        } else {
-          setNiftyPrice(null);
-          setNiftyChange(null);
-        }
+  // NIFTY from the read-only market-quotes endpoint. Independent of the engine and
+  // the 09:15 boundary, so the header updates from pre-open (09:00) onward.
+  // `fresh` (last-traded age <= 900s) decides live vs locked/closed display; a stale
+  // quote is shown with its quote date rather than as live.
+  const nifty = (quotes?.nifty ?? null) as {
+    ltp?: number | null; fresh?: boolean; changePercent?: number | null; quoteTime?: string | null;
+  } | null;
+  const niftyPrice = nifty?.ltp ?? null;
+  const niftyLocked = niftyPrice != null && nifty?.fresh !== true;
+  const niftyChange = niftyPrice != null && nifty?.fresh === true ? (nifty.changePercent ?? null) : null;
+  const lastSpotDate = niftyLocked && nifty?.quoteTime ? nifty.quoteTime.slice(0, 10) : null;
 
-        // Execution mode — authoritative from this environment's backend only.
-        // Each deployment (local: 127.0.0.1:8000, production: 72.60.202.180:8000)
-        // has its own persisted selectedMode. Never read from localStorage — that
-        // would let one environment's UI preference bleed into the other.
-        try {
-          const modeRes = await fetch('/api/v1/live/execution-mode');
-          if (modeRes.ok) {
-            const modeJson = await modeRes.json();
-            const selected = modeJson?.data?.selectedMode;
-            setTradingMode(selected === 'LIVE' ? 'live' : 'paper');
-          }
-        } catch {
-          // non-fatal — keep showing last known state
-        }
-      } catch (error) {
-        console.error('Error fetching nav data:', error);
-        setConnected(false);
-      }
-  }, 5000);
+  // Execution mode — authoritative from this environment's backend only. Never read
+  // from localStorage: that would let one environment's UI preference bleed into another.
+  const tradingMode: 'paper' | 'live' =
+    execMode?.selectedMode === 'LIVE' ? 'live' : 'paper';
 
   return (
     <header className="fixed top-0 left-0 right-0 h-14 z-50 topbar-dark">

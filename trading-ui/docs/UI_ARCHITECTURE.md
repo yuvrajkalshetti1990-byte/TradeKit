@@ -103,22 +103,23 @@ Owns `selectedIndex` — the selected index is a Market fact, not a page fact.
 5. A provider needing another domain's fact (e.g. Strategy needs `selectedIndex`)
    consumes that provider's context read-only — it never re-fetches it.
 
-**[current]** Measured with a headless browser over a 60s steady-state window on the
-dashboard tab (not estimated):
+**Measured** with a headless browser (`scripts/count-polls.js`), 60s steady-state
+window on the dashboard tab, backend DOWN so the count equals the pure poller count
+(a failed fetch costs one request and doesn't change the interval; backend-up counts
+are latency-modulated and NOT comparable across runs):
 
-| | before Phase 1 | after Phase 1 | after Phase 3 (target) |
+| | before Phase 1 | after Phase 1 | after Phase 3 |
 |---|---|---|---|
-| desktop | 226 req/min | **179** | ~130 |
-| mobile | 226 req/min | **137** | ~100 |
+| desktop | 226 req/min | 179 | **155** (−31%) |
+| mobile | 226 req/min | 137 | **113** (−50%) |
 
 The identical 226 on both viewports was the proof of the double-mount: the viewport
 made no difference because React mounted the mobile *and* desktop trees regardless
 and CSS hid one. Phase 1 removed those duplicates (`table-snapshot` 40→20,
-`market-data/health` 24→12, `live/execution-mode` 30→15).
-
-Still duplicated after Phase 1, and the reason Phase 3 exists: `/auth/status` × 2
-(page.tsx + Navbar) and `/api/v1/market/index-quotes` × 2 (page.tsx + Navbar) — both
-components are always mounted, so only provider ownership can collapse them.
+`market-data/health` 24→12, `live/execution-mode` 30→15). Phase 3 collapsed the
+remaining multi-owner facts (`/auth/status` 3 owners → 1, `/market/index-quotes`
+2 → 1, `/live/execution-mode` 4 fetch sites → 1). After Phase 3 every endpoint's
+count is exactly `poll-rate × 1` — one fact, one poller, verified.
 
 ---
 
@@ -271,8 +272,8 @@ Never show HALTED for an intentional user stop.
 |---|---|---|
 | 0 | Dead-code removal | **done** — `TradingPanel.tsx`, `app/settings.tsx`, `app/api/market/*` deleted; fake mobile counts removed |
 | 1 | Kill double-mount (`useIsMobile` mount switch — mobile OR desktop, never both) | **done** — 226 → 179 desktop / 137 mobile req/min, measured |
-| 2 | Scaffold: this doc, folder structure, providers, services, UI primitives (no behavior change) | in progress |
-| 3 | Move polling into providers | pending |
+| 2 | Scaffold: this doc, providers/, services/ | **done** — folded into the Phase 3 branch |
+| 3 | Move polling into providers | **done** — 179/137 → 155/113 req/min; every endpoint at rate × 1 |
 | 4 | Components become pure renderers | pending |
 | 5 | Dedupe (MtmProtectionPanel, IndexSelector, useBookTrade) + index correctness | pending |
 | 6 | Information-hierarchy polish (P0 promotion, nav reconciliation) | pending |

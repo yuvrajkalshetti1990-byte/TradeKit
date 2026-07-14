@@ -12,8 +12,7 @@
  * are unavailable — it renders exactly the authority's verdict.
  */
 
-import { usePolling } from '@/hooks/usePolling';
-import { useEffect, useState } from 'react';
+import { useAuth } from '@/providers/AuthProvider';
 
 type Capability = {
   status: 'OK' | 'FAILED' | string;
@@ -60,23 +59,12 @@ function Row({ label, cap }: { label: string; cap?: Capability }) {
   );
 }
 
-export default function BrokerAuthCapabilities({ pollMs = 5000 }: { pollMs?: number }) {
-  const [caps, setCaps] = useState<BrokerCapabilities | null>(null);
-  const [loaded, setLoaded] = useState(false);
-
-  // Phase 10: shared polling hook; isCancelled() replaces the ad-hoc `alive` flag.
-  usePolling(async (isCancelled) => {
-    try {
-      const res = await fetch('/auth/status');
-      const json = await res.json();
-      if (!isCancelled()) {
-        setCaps(json.brokerCapabilities ?? null);
-        setLoaded(true);
-      }
-    } catch {
-      if (!isCancelled()) setLoaded(true);
-    }
-  }, pollMs);
+export default function BrokerAuthCapabilities() {
+  // Phase 3: this was the third independent poller of /auth/status (with page.tsx
+  // and Navbar). AuthProvider owns the single poll; capabilities ride along on the
+  // same payload. `pollMs` is gone — the provider owns the interval.
+  const { capabilities, loaded } = useAuth();
+  const caps = capabilities as BrokerCapabilities | null;
 
   const blocked = !caps?.liveReady;
 

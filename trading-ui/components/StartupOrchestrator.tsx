@@ -1,7 +1,7 @@
 'use client';
 
-import { usePolling } from '@/hooks/usePolling';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
 import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
   Key, ExternalLink, ShieldCheck, ChevronDown, ChevronUp,
@@ -121,10 +121,15 @@ const StartupOrchestrator = ({
     return stopPoll;
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Poll execution mode every 4 seconds ────────────────────────────────
-  // Phase 10: shared hook; immediate:false — initial fetch is owned by the
-  // mount effect above (interval-only semantics preserved).
-  usePolling(fetchExecMode, 4000, { immediate: false, deps: [fetchExecMode] });
+  // ── Execution mode — Phase 3: StrategyProvider owns the single 4s poll ──
+  // (this component used to poll it itself, and with the old double-mount there
+  // were two of these running). `fetchExecMode` above is kept only for the
+  // immediate refresh after a mode-change mutation; Phase 4 routes that through
+  // the service layer.
+  const providerExecMode = useExecutionMode();
+  useEffect(() => {
+    if (providerExecMode) setExecMode(providerExecMode as unknown as ExecutionModeState);
+  }, [providerExecMode]);
 
   // ── OAuth: open Fyers in new tab + poll for callback ─────────────────
   const openFyersLogin = async () => {
@@ -309,31 +314,43 @@ const StartupOrchestrator = ({
     }
   };
 
-  // ── Poll engine while running ────────────────────────────────────────
-  // Phase 10: shared hook; immediate:false + enabled mirror the original
-  // guard-and-interval-only semantics exactly.
-  usePolling(async () => {
-      try {
-        const res = await fetch(`/api/v1/strategy/status?index=${selectedIndex}`);
-        if (!res.ok) return;
-        const r = await res.json();
-        if (r.status !== 'success' || !r.data) return;
-        const d = r.data;
-        if (!d.engineRunning) {
-          setStatus({ state: 'IDLE', message: 'Engine Stopped' });
-          if (onStatusChange) onStatusChange(false);
-          return;
-        }
-        if (onStatusChange) onStatusChange(true);
-        setStatus(d.isWarmingUp
-          ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}`, executionMode: d.executionMode }
-          : { state: 'READY', message: 'Ready for Market', details: `${d.index} Active | ${d.regime || 'WAIT'}`, executionMode: d.executionMode });
-      } catch (_) {}
-  }, 2000, {
-    immediate: false,
-    enabled: ['WARMING_UP', 'STARTING', 'READY'].includes(status.state),
-    deps: [status.state, selectedIndex, onStatusChange],
-  });
+  // ── Engine state while running ───────────────────────────────────────
+  // Phase 3: StrategyProvider owns the single /strategy/status poll (2s). The
+  // original gate is preserved exactly — this only reacts while the engine is in
+  // WARMING_UP / STARTING / READY, and is inert otherwise.
+  const engineStatus = useStrategyStatus() as {
+    engineRunning?: boolean; isWarmingUp?: boolean; barIndex?: number;
+    index?: string; regime?: string; executionMode?: string;
+  } | null;
+
+  useEffect(() => {
+    if (!['WARMING_UP', 'STARTING', 'READY'].includes(status.state)) return;
+    const d = engineStatus;
+    if (!d) return;
+
+    if (!d.engineRunning) {
+      setStatus((prev) => (prev.state === 'IDLE' ? prev : { state: 'IDLE', message: 'Engine Stopped' }));
+      if (onStatusChange) onStatusChange(false);
+      return;
+    }
+    if (onStatusChange) onStatusChange(true);
+
+    const next: StartupStatus = d.isWarmingUp
+      ? { state: 'WARMING_UP', message: 'Warming Up Indicators...', details: `Bar ${d.barIndex || 0}`, executionMode: d.executionMode }
+      : { state: 'READY', message: 'Ready for Market', details: `${d.index} Active | ${d.regime || 'WAIT'}`, executionMode: d.executionMode };
+
+    // Return the previous object when nothing changed: setStatus is in this
+    // effect's own dependency chain (via status.state), so handing back a new
+    // object every tick would re-trigger the effect forever.
+    setStatus((prev) =>
+      prev.state === next.state &&
+      prev.message === next.message &&
+      prev.details === next.details &&
+      prev.executionMode === next.executionMode
+        ? prev
+        : next,
+    );
+  }, [engineStatus, status.state, onStatusChange]);
 
   // ── Derived ──────────────────────────────────────────────────────────
   const isLoading  = status.state === 'LOADING';

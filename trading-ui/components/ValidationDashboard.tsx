@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import React, { useMemo } from 'react';
+import { useValidationSummary } from '@/providers/ValidationProvider';
 import {
   Activity,
   ShieldCheck, 
@@ -48,61 +48,49 @@ interface ValidationData {
   };
 }
 
+// Hoisted out of ValidationDashboard's render: re-creating a component on every
+// render remounts its subtree and defeats memoization. Pure prop-driven, no closure
+// over component state.
+const Badge = ({ active, label, icon: Icon }: {
+  active: boolean; label: string; icon: React.ComponentType<{ size?: number }>;
+}) => (
+  <div className={`flex items-center space-x-2 px-3 py-1.5 rounded-full border ${
+    active ? 'bg-green-500/10 border-green-500/50 text-green-400' : 'bg-red-500/10 border-red-500/50 text-red-400'
+  }`}>
+    <Icon size={14} />
+    <span className="text-xs font-bold uppercase tracking-wider">{label}</span>
+  </div>
+);
+
 const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
-  const [data, setData] = useState<ValidationData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // Phase 3/4: ValidationProvider owns the single /validation-summary poll (30s,
+  // 10s timeout preserved). The STRICT CONTRACT AUDIT stays HERE — the provider
+  // transports the payload, this component judges it — but the result is derived,
+  // not mirrored into local state.
+  const { summary, error: fetchError, loading, refresh } = useValidationSummary();
 
-  const fetchMetrics = async () => {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
+  const { data, error } = useMemo<{ data: ValidationData | null; error: string | null }>(() => {
+    if (fetchError) return { data: null, error: fetchError };
+    if (!summary) return { data: null, error: null };
 
-      const res = await fetch(`/api/v1/strategy/validation-summary?index=${indexName}`, {
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-      
-      const result = await res.json();
-      if (result.status === 'success') {
-        const payload = result.data;
-        
-        // STRICT CONTRACT AUDIT
-        const requiredFields = ['summary', 'integrity', 'regime', 'badges'];
-        const missing = requiredFields.filter(f => !payload[f]);
-        
-        if (missing.length > 0) {
-          console.error(`STRICT CONTRACT BREACH: Missing root sections: ${missing.join(', ')}`);
-          setError(`Telemetry Contract Breach: ${missing.join(', ')}`);
-          return;
-        }
+    const payload = summary as unknown as ValidationData & Record<string, unknown>;
 
-        const requiredSummary = ['net_pnl', 'win_rate', 'profit_factor', 'signal_trades_today'];
-        const missingSummary = requiredSummary.filter(f => payload.summary[f] === undefined);
-        if (missingSummary.length > 0) {
-          console.error(`STRICT CONTRACT BREACH: Missing summary fields: ${missingSummary.join(', ')}`);
-          setError(`Telemetry Data Incomplete: ${missingSummary.join(', ')}`);
-          return;
-        }
-
-        setData(payload);
-        setError(null);
-      } else {
-        setError(result.message || 'Failed to load telemetry');
-      }
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        setError('Request timed out');
-      } else {
-        console.error('Failed to fetch validation metrics:', err);
-        setError('Connection failed');
-      }
-    } finally {
-      setLoading(false);
+    // STRICT CONTRACT AUDIT
+    const requiredFields = ['summary', 'integrity', 'regime', 'badges'];
+    const missing = requiredFields.filter(f => !payload[f]);
+    if (missing.length > 0) {
+      return { data: null, error: `Telemetry Contract Breach: ${missing.join(', ')}` };
     }
-  };
 
-  usePolling(fetchMetrics, 30000, { deps: [indexName] }); // Polling every 30s
+    const requiredSummary = ['net_pnl', 'win_rate', 'profit_factor', 'signal_trades_today'];
+    const summarySection = payload.summary as unknown as Record<string, unknown>;
+    const missingSummary = requiredSummary.filter(f => summarySection[f] === undefined);
+    if (missingSummary.length > 0) {
+      return { data: null, error: `Telemetry Data Incomplete: ${missingSummary.join(', ')}` };
+    }
+
+    return { data: payload, error: null };
+  }, [summary, fetchError])
 
   if (loading && !data) {
     return (
@@ -119,7 +107,7 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
         <AlertCircle className="text-red-500/50 mb-2" size={32} />
         <span className="text-sm font-medium">{error}</span>
         <button 
-          onClick={() => { setLoading(true); fetchMetrics(); }}
+          onClick={() => { void refresh(); }}
           className="mt-4 text-xs text-blue-400 hover:text-blue-300 underline"
         >
           Try Again
@@ -128,14 +116,6 @@ const ValidationDashboard = ({ indexName = 'NIFTY' }) => {
     );
   }
 
-  const Badge = ({ active, label, icon: Icon }: { active: boolean, label: string, icon: any }) => (
-    <div className={`flex items-center space-x-2 px-3 py-1.5 rounded-full border ${
-      active ? 'bg-green-500/10 border-green-500/50 text-green-400' : 'bg-red-500/10 border-red-500/50 text-red-400'
-    }`}>
-      <Icon size={14} />
-      <span className="text-xs font-bold uppercase tracking-wider">{label}</span>
-    </div>
-  );
 
   return (
     <div className="space-y-6 animate-in fade-in duration-500">

@@ -1,7 +1,7 @@
 'use client'
 
-import React, { useState, useEffect, useRef } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useMarketHealth, useTableSnapshot } from '@/providers/MarketProvider';
 
 // Manual Trade Popup Component
 interface ManualTradePopupProps {
@@ -460,153 +460,152 @@ interface MarketDataHealth {
   ws?: { usable?: boolean; reconnectCount?: number; lastReconnectAt?: string | null; lastReconnectReason?: string | null };
 }
 
+interface DebugInfo {
+  snapshotTs: string | null; lastBarTs: string | null; dataFreshSec: number | null;
+  barIndex: number | null; renderTs: string | null;
+}
+
+interface SnapshotEnvelope {
+  status?: string;
+  last_session_date?: string | null;
+  data?: {
+    strikes?: RawSnapshotStrike[];
+    isWarmingUp?: boolean; marketClosed?: boolean;
+    snapshotTs?: string | null; lastBarTs?: string | null;
+    dataFreshSec?: number | null; barIndex?: number | null;
+  };
+}
+
+interface RawSnapshotStrike {
+  label?: string; strike?: number; open?: number | null; openReliable?: boolean;
+  dayOpenSource?: string | null; dayOpenConfirmed?: boolean; dayOpenMismatch?: boolean;
+  ltp?: number; ce?: number; pe?: number; ceOp?: number | null; peOp?: number | null;
+  change?: number | null; lead?: string; regime?: string; indReg?: string;
+  tMode?: string; tType?: string; isATM?: boolean; tickStale?: boolean;
+  indicators?: Record<string, number | null>;
+}
+
+/** Backend rows → table rows. Unchanged from the pre-Phase-3 inline mapping. */
+function mapStrikes(raw: RawSnapshotStrike[] | undefined): StrikeRow[] {
+  if (!raw || raw.length === 0) return [];
+  return raw.map((s) => ({
+    label: s.label ?? '',
+    strike: s.strike,
+    open: s.open,
+    openReliable: s.openReliable,
+    dayOpenSource: s.dayOpenSource,
+    dayOpenConfirmed: s.dayOpenConfirmed,
+    dayOpenMismatch: s.dayOpenMismatch,
+    ltp: s.ltp,
+    ce: s.ce,
+    pe: s.pe,
+    ceOp: s.ceOp ?? null,
+    peOp: s.peOp ?? null,
+    change: s.change,
+    lead: s.lead,
+    regime: s.regime,
+    indReg: s.indReg,
+    tMode: s.tMode,
+    tType: s.tType,
+    isATM: s.isATM,
+    tickStale: s.tickStale ?? false,
+    indicators: {
+      rsi: s.indicators?.rsi ?? null,
+      roc: s.indicators?.roc ?? null,
+      adx: s.indicators?.adx ?? null,
+      plusDI: s.indicators?.plusDI ?? null,
+      minusDI: s.indicators?.minusDI ?? null,
+      chop: s.indicators?.chop ?? null,
+      ema: s.indicators?.ema ?? null,
+      vwap: s.indicators?.vwap ?? null,
+      vwma: s.indicators?.vwma ?? null,
+    },
+  })) as StrikeRow[];
+}
+
 const StrikePricesTable = ({ className = "" }: { className?: string }) => {
   const [mounted, setMounted] = useState(false);
   const [showManualPopup, setShowManualPopup] = useState(false);
   const [manualPopupData, setManualPopupData] = useState<{ label: string; index: string; strike: string; ce: string; pe: string; spot: string } | null>(null);
 
-  const [engineRunning, setEngineRunning] = useState<boolean | null>(null);
-  const [isWarmingUp, setIsWarmingUp] = useState<boolean>(false);
-  const [isLastSession, setIsLastSession] = useState<boolean>(false);
-  const [lastSessionDate, setLastSessionDate] = useState<string | null>(null);
-  const [engineStrikes, setEngineStrikes] = useState<StrikeRow[]>([]);
   const [selectedStrike, setSelectedStrike] = useState<number | null>(null);
-  const [debugInfo, setDebugInfo] = useState<{ snapshotTs: string | null; lastBarTs: string | null; dataFreshSec: number | null; barIndex: number | null; renderTs: string | null }>({
-    snapshotTs: null, lastBarTs: null, dataFreshSec: null, barIndex: null, renderTs: null,
-  });
-  const [marketClosed, setMarketClosed] = useState<boolean>(false);
-  const [tickHealth, setTickHealth] = useState<MarketDataHealth | null>(null);
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
-  usePolling(async () => {
-      try {
-        const res = await fetch('/api/v1/strategy/table-snapshot?index=NIFTY');
-        const data = await res.json();
+  // Phase 3/4: the table no longer polls and no longer mirrors provider data into
+  // local state. MarketProvider is the single consumer of /table-snapshot
+  // (Architecture Law #1) and this component DERIVES its view from the payload —
+  // components render, providers fetch. The row mapping is unchanged.
+  const snapshot = useTableSnapshot() as SnapshotEnvelope | null;
 
-        if (!data || data.status === 'engine_down') {
-          setEngineRunning(false);
-          setIsLastSession(false);
-          setLastSessionDate(null);
-          setEngineStrikes([]);
-          return;
-        }
+  const view = useMemo(() => {
+    const empty = {
+      engineRunning: null as boolean | null,
+      isWarmingUp: false,
+      isLastSession: false,
+      lastSessionDate: null as string | null,
+      marketClosed: false,
+      strikes: [] as StrikeRow[],
+      debug: { snapshotTs: null, lastBarTs: null, dataFreshSec: null, barIndex: null, renderTs: null } as DebugInfo,
+    };
 
-        if (data.status === 'last_session' && data.data) {
-          setEngineRunning(false);
-          setIsLastSession(true);
-          setLastSessionDate(data.last_session_date ?? null);
-          if (data.data.strikes?.length > 0) {
-            const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
-              label: s.label ?? '',
-              strike: s.strike,
-              open: s.open,
-              openReliable: s.openReliable,
-              dayOpenSource: s.dayOpenSource,
-              dayOpenConfirmed: s.dayOpenConfirmed,
-              dayOpenMismatch: s.dayOpenMismatch,
-              ltp: s.ltp,
-              ce: s.ce,
-              pe: s.pe,
-              ceOp: s.ceOp ?? null,
-              peOp: s.peOp ?? null,
-              change: s.change,
-              lead: s.lead,
-              regime: s.regime,
-              indReg: s.indReg,
-              tMode: s.tMode,
-              tType: s.tType,
-              isATM: s.isATM,
-              tickStale: s.tickStale ?? false,
-              indicators: {
-                rsi: s.indicators?.rsi ?? null,
-                roc: s.indicators?.roc ?? null,
-                adx: s.indicators?.adx ?? null,
-                plusDI: s.indicators?.plusDI ?? null,
-                minusDI: s.indicators?.minusDI ?? null,
-                chop: s.indicators?.chop ?? null,
-                ema: s.indicators?.ema ?? null,
-                vwap: s.indicators?.vwap ?? null,
-                vwma: s.indicators?.vwma ?? null,
-              },
-            }));
-            setEngineStrikes(mapped);
-          }
-          return;
-        }
+    // No response yet — render the empty state (the provider holds the last good
+    // payload across transient failures, so this is not a data-loss path).
+    if (!snapshot) return empty;
 
-        if (data.status === 'success' && data.data) {
-          setDebugInfo({
-            snapshotTs: data.data.snapshotTs ?? null,
-            lastBarTs: data.data.lastBarTs ?? null,
-            dataFreshSec: data.data.dataFreshSec ?? null,
-            barIndex: data.data.barIndex ?? null,
-            renderTs: new Date().toISOString(),
-          });
-          setEngineRunning(true);
-          setIsLastSession(false);
-          setIsWarmingUp(data.data.isWarmingUp ?? false);
-          setMarketClosed(data.data.marketClosed ?? false);
-          if (data.data.strikes?.length > 0) {
-            const mapped: StrikeRow[] = data.data.strikes.map((s: any) => ({
-              label: s.label ?? '',
-              strike: s.strike,
-              open: s.open,
-              openReliable: s.openReliable,
-              dayOpenSource: s.dayOpenSource,
-              dayOpenConfirmed: s.dayOpenConfirmed,
-              dayOpenMismatch: s.dayOpenMismatch,
-              ltp: s.ltp,
-              ce: s.ce,
-              pe: s.pe,
-              ceOp: s.ceOp ?? null,
-              peOp: s.peOp ?? null,
-              change: s.change,
-              lead: s.lead,
-              regime: s.regime,
-              indReg: s.indReg,
-              tMode: s.tMode,
-              tType: s.tType,
-              isATM: s.isATM,
-              tickStale: s.tickStale ?? false,
-              indicators: {
-                rsi: s.indicators?.rsi ?? null,
-                roc: s.indicators?.roc ?? null,
-                adx: s.indicators?.adx ?? null,
-                plusDI: s.indicators?.plusDI ?? null,
-                minusDI: s.indicators?.minusDI ?? null,
-                chop: s.indicators?.chop ?? null,
-                ema: s.indicators?.ema ?? null,
-                vwap: s.indicators?.vwap ?? null,
-                vwma: s.indicators?.vwma ?? null,
-              },
-            }));
-            setEngineStrikes(mapped);
-          } else {
-            setEngineStrikes([]);
-          }
-        }
-      } catch (err) {
-        // Preserve last known state on transient errors; stale banner catches data age
-      }
-  }, 3000);
-
-  // Narrow read-only poll of backend market-data health for tick-feed status only.
-  // Separate from candle freshness; never blocks table rendering and tolerates the
-  // pre-honest-fields backend shape (tickFeed simply absent → no tick-feed banner).
-  usePolling(async (isCancelled) => {
-    try {
-      const res = await fetch('/api/v1/market-data/health?index=NIFTY');
-      const data = await res.json();
-      if (!isCancelled() && data && data.data) {
-        setTickHealth({ tickFeed: data.data.tickFeed, ws: data.data.ws });
-      }
-    } catch {
-      // ignore — keep last known tick-feed state; table rendering is unaffected
+    if (snapshot.status === 'engine_down') {
+      return { ...empty, engineRunning: false };
     }
-  }, 5000);
+
+    const d = snapshot.data;
+
+    if (snapshot.status === 'last_session' && d) {
+      return {
+        ...empty,
+        engineRunning: false,
+        isLastSession: true,
+        lastSessionDate: snapshot.last_session_date ?? null,
+        strikes: mapStrikes(d.strikes),
+      };
+    }
+
+    if (snapshot.status === 'success' && d) {
+      return {
+        engineRunning: true,
+        isWarmingUp: d.isWarmingUp ?? false,
+        isLastSession: false,
+        lastSessionDate: null,
+        marketClosed: d.marketClosed ?? false,
+        strikes: mapStrikes(d.strikes),
+        debug: {
+          snapshotTs: d.snapshotTs ?? null,
+          lastBarTs: d.lastBarTs ?? null,
+          dataFreshSec: d.dataFreshSec ?? null,
+          barIndex: d.barIndex ?? null,
+          renderTs: new Date().toISOString(),
+        },
+      };
+    }
+
+    return empty;
+  }, [snapshot]);
+
+  const { engineRunning, isWarmingUp, isLastSession, lastSessionDate, marketClosed } = view;
+  const engineStrikes = view.strikes;
+  const debugInfo = view.debug;
+
+  // Tick-feed status — read-only, for the tick banner only. Separate from candle
+  // freshness; tolerates the pre-honest-fields backend shape (tickFeed simply
+  // absent → no tick-feed banner). Sourced from MarketProvider's single poll.
+  const marketHealth = useMarketHealth();
+  const tickHealth: MarketDataHealth | null = useMemo(
+    () => (marketHealth
+      ? { tickFeed: marketHealth.tickFeed as MarketDataHealth['tickFeed'], ws: marketHealth.ws as MarketDataHealth['ws'] }
+      : null),
+    [marketHealth],
+  );
 
   if (!mounted) {
 
