@@ -33,6 +33,73 @@ _ACTIVE_STATES = frozenset({
     "CANCEL_REQUESTED", "MODIFY_REQUESTED", "UNKNOWN", "RECONCILIATION_REQUIRED",
 })
 
+# An entry order in one of these states proves NOTHING — it never reached the market.
+# Any other state (incl. in-flight/UNKNOWN) means a position may exist, so an exit
+# must be allowed through: never trap a real position behind this guard.
+_ENTRY_PROVES_NOTHING_STATES = frozenset({"REJECTED", "CANCELLED", "FAILED", "BLOCKED"})
+
+
+async def exit_position_proof(
+    *, broker_symbol: str, side: str, broker: str = "ZERODHA",
+    execution_account_id: str | None = None,
+) -> dict[str, Any]:
+    """PHANTOM-EXIT GUARD (2026-07-14 P0). Answer: did THIS system open a position in
+    ``broker_symbol`` this session that ``side`` would actually close?
+
+    DB-only, no broker call, no state mutation. Truth sources are the two existing
+    session-scoped authorities: current-session ``live_orders`` and ``broker_fills``.
+
+    An EXIT is the mirror of its entry: a BUY exit covers a SELL (short) entry; a SELL
+    exit closes a BUY (long) entry. So the proof is an opposite-side entry in this
+    session.
+
+      no opposite-side entry order AND no opposite-side fill → NO_ENTRY_THIS_SESSION (refuse)
+      entry filled but already fully closed                   → ALREADY_FLAT       (refuse)
+      otherwise (incl. entry in-flight / fills not yet synced) → ok                (allow)
+
+    Deliberately permissive on lag: an entry order in ANY non-dead state allows the exit,
+    because a position may exist even before its fill is ingested. It refuses only the
+    unambiguous case — we never sent an entry, therefore we cannot hold a position.
+    On 2026-07-14 every entry was rejected by the submit gate, so no entry order existed,
+    yet the runner's rehydrated phantom state fired a 14:30 time-exit that sent real BUY
+    orders to Zerodha. This is the gate that stops that."""
+    from db.live_models import (
+        get_current_session_broker_fills, get_current_session_live_orders,
+    )
+
+    side = (side or "").upper()
+    entry_side = "SELL" if side == "BUY" else "BUY"
+
+    def _same(row: dict[str, Any]) -> bool:
+        if row.get("broker_symbol") != broker_symbol:
+            return False
+        row_broker = (row.get("broker") or row.get("execution_broker") or "ZERODHA")
+        return str(row_broker).upper() == str(broker).upper()
+
+    orders = [o for o in await get_current_session_live_orders() if _same(o)]
+    fills = [f for f in await get_current_session_broker_fills() if _same(f)]
+
+    entry_orders = [
+        o for o in orders
+        if str(o.get("order_side") or "").upper() == entry_side
+        and str(o.get("status") or "").upper() not in _ENTRY_PROVES_NOTHING_STATES
+    ]
+    entry_filled = sum(int(f.get("fill_qty") or 0) for f in fills
+                       if str(f.get("side") or "").upper() == entry_side)
+    exit_filled = sum(int(f.get("fill_qty") or 0) for f in fills
+                      if str(f.get("side") or "").upper() == side)
+    open_qty = entry_filled - exit_filled
+
+    detail = {"symbol": broker_symbol, "exitSide": side, "entrySide": entry_side,
+              "entryOrders": len(entry_orders), "entryFilledQty": entry_filled,
+              "exitFilledQty": exit_filled, "openQty": open_qty}
+
+    if not entry_orders and entry_filled == 0:
+        return {"ok": False, "reason": "NO_ENTRY_THIS_SESSION", "detail": detail}
+    if entry_filled > 0 and open_qty <= 0:
+        return {"ok": False, "reason": "ALREADY_FLAT", "detail": detail}
+    return {"ok": True, "reason": None, "detail": detail}
+
 
 def is_runtime_reconciliation_enabled() -> bool:
     """Real read-only broker reconciliation at startup runs only when this is
@@ -255,7 +322,15 @@ async def startup_recovery_scan() -> dict[str, Any]:
 
     if summary["active_count"] == 0:
         logger.info("LIVE_RECOVERY_SCAN_CLEAN | no in-flight live orders")
-        return {"active_count": 0, "reconciled": False}
+        # 2026-07-14 P0 — a clean DB is NOT a CLEAN verdict. The submit gate needs a
+        # verdict recorded in the CURRENT IST session or it blocks every LIVE entry.
+        # Establish one against broker truth (read-only, fail-closed).
+        session = await ensure_session_reconciliation_clean(reason="STARTUP_CLEAN_DB")
+        # `reconciled` keeps its original meaning — "in-flight orders were reconciled
+        # against the broker" — and stays False here (there were none). The session
+        # verdict is ADDITIVE so the existing return contract is unchanged.
+        return {"active_count": 0, "reconciled": False,
+                "session_reconciliation": session}
 
     for o in summary["active"]:
         logger.warning(
@@ -274,6 +349,72 @@ async def startup_recovery_scan() -> dict[str, Any]:
                     RUNTIME_ENABLED_VAR)
     return {"active_count": summary["active_count"], "reconciled": reconciled,
             "unknown_count": summary["unknown_count"], "recon_count": summary["recon_count"]}
+
+
+async def ensure_session_reconciliation_clean(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    reason: str = "STARTUP",
+) -> dict[str, Any]:
+    """Establish a CLEAN reconciliation verdict for the CURRENT IST session (2026-07-14 P0).
+
+    ``is_live_entry_blocked_by_reconciliation`` is fail-closed: it BLOCKS every LIVE
+    entry unless a CLEAN verdict was recorded **in the current IST session**. Before
+    this function existed, nothing in production ever recorded one —
+    ``startup_recovery_scan`` returned early on a clean DB without persisting a verdict,
+    and ``run_position_reconciliation`` was dormant ("nothing calls this automatically").
+    Net effect: a StrategyRunner LIVE entry could NEVER be submitted. That is why the
+    2026-07-14 09:15:40 forced entry was rejected with
+    ``SUBMIT_GATE:RECONCILIATION_STATE_BLOCKING`` despite a valid token and live ticks.
+
+    Fail-closed and honest:
+      * already CLEAN this session      → no-op.
+      * runtime reconciliation disabled → NOT clean; logs loudly that every LIVE entry
+                                          will be rejected (never fakes a verdict).
+      * otherwise                       → runs the read-only broker reconciliation
+                                          (GET only) which persists CLEAN **only** when
+                                          broker truth and DB truth agree. A mismatch,
+                                          an orphan or a fetch failure leaves the block
+                                          in place, with reasons.
+
+    Places NO order and mutates NO broker state."""
+    from app.adapters.live_reconciliation import (
+        RECON_CLEAN, _recon_is_same_ist_session, get_reconciliation_state,
+    )
+
+    state = await get_reconciliation_state(broker, execution_account_id)
+    if (state is not None and state.get("status") == RECON_CLEAN
+            and _recon_is_same_ist_session(state.get("checked_at"))):
+        logger.info("LIVE_SESSION_RECON_ALREADY_CLEAN | reason=%s", reason)
+        return {"clean": True, "ran": False, "reason": "ALREADY_CLEAN_THIS_SESSION"}
+
+    if not is_runtime_reconciliation_enabled():
+        logger.warning(
+            "LIVE_ENTRY_BLOCKED_NO_RECONCILIATION | %s!=true — no reconciliation can "
+            "run, so no CLEAN verdict can be recorded and EVERY LIVE entry will be "
+            "rejected by the submit gate (reason=%s)", RUNTIME_ENABLED_VAR, reason)
+        return {"clean": False, "ran": False,
+                "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
+
+    try:
+        result = await run_position_reconciliation(
+            broker=broker, execution_account_id=execution_account_id, persist=True)
+    except Exception as exc:  # noqa: BLE001 — fail-closed: never fabricate CLEAN
+        logger.warning("LIVE_SESSION_RECON_ERROR | %s — block held (reason=%s)",
+                       type(exc).__name__, reason)
+        return {"clean": False, "ran": True, "reason": f"ERROR:{type(exc).__name__}"}
+
+    clean = bool(result.get("ok")) and not result.get("blocked")
+    if clean:
+        logger.warning(
+            "LIVE_SESSION_RECON_CLEAN | reason=%s — broker and DB agree; LIVE entries "
+            "are unblocked for this session", reason)
+    else:
+        logger.warning(
+            "LIVE_SESSION_RECON_BLOCKED | reason=%s | overall=%s | blocking=%s — LIVE "
+            "entries stay blocked until this is resolved",
+            reason, result.get("overallStatus"), result.get("blockingReasons"))
+    return {"clean": clean, "ran": True, "reason": result.get("overallStatus"),
+            "blockingReasons": result.get("blockingReasons")}
 
 
 async def reconciliation_tick() -> dict[str, Any]:

@@ -173,6 +173,9 @@ async def test_submit_exit_is_never_risk_blocked(db_ready, monkeypatch):
     for k in SAFE:
         monkeypatch.delenv(k, raising=False)  # NO risk config at all
     a = _Adapter()
+    # 2026-07-14 P0 — seed the short entry this exit closes (phantom-exit guard).
+    from tests.live_entry_seed import seed_live_entry
+    await seed_live_entry(_ENTRY["broker_symbol"], exit_side="BUY")
     exit_order = {**_ENTRY, "intent": "EXIT", "side": "BUY", "correlation_id": "c3"}
     r = await les.submit_live_order(order=exit_order, correlation_id="c3", send_adapter=a,
                                     risk_state_provider=_state(realized_loss=999999))

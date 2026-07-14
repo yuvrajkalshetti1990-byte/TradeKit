@@ -158,6 +158,11 @@ async def test_exit_not_blocked_by_in_flight_order(db_ready, monkeypatch):
     order is on a DIFFERENT instrument so this isolates the concurrency gate from the
     same-instrument duplicate guard (covered separately)."""
     _open_send_gates(monkeypatch)
+    # 2026-07-14 P0 — an EXIT now requires proof this system opened the position
+    # (phantom-exit guard). Seed the real short entry the exit is closing; the
+    # gate-exemption contract under test is unchanged.
+    await _seed(oid="ENT-SHORT", status="FILLED", symbol="NIFTY2660923300CE",
+                side="SELL", boid="BENT1")
     await _seed(oid="IF1", status="ACKNOWLEDGED", symbol="NIFTY2660923500PE")
     a = _RecAdapter()
     r = await ex.submit_live_order(order=_EXIT, correlation_id="exit-c1", send_adapter=a)
@@ -180,6 +185,11 @@ async def test_duplicate_exit_suppressed(db_ready, monkeypatch):
     """The duplicate guard still applies to EXIT — a re-sent identical exit is
     suppressed (we must not double-exit a position)."""
     _open_send_gates(monkeypatch)
+    # 2026-07-14 P0 — an EXIT now requires proof this system opened the position
+    # (phantom-exit guard). Seed the real short entry the exit is closing; the
+    # gate-exemption contract under test is unchanged.
+    await _seed(oid="ENT-SHORT", status="FILLED", symbol="NIFTY2660923300CE",
+                side="SELL", boid="BENT1")
     await _seed(oid="EXD1", status="FILLED", corr="exit-dup", symbol="OTHER")
     a = _RecAdapter()
     r = await ex.submit_live_order(order=_EXIT, correlation_id="exit-dup", send_adapter=a)
