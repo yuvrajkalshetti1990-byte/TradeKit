@@ -6,10 +6,11 @@ GET /api/v1/broker/readiness?index=NIFTY
 Does NOT call validate_token() — that is a live network call owned by auth flows.
 Token validity is inferred from _last_validated_at (set by validate_token() in auth).
 
-LIVE execution eligibility is permanently BLOCKED here.
-LIVE requires: broker adapter, place_order(), get_order_status(), fill confirmation,
-partial-fill handling, restart reconciliation, and CE/PE actual fill storage.
-None of these exist. Do NOT set liveAllowed=true before they do.
+executionMode reflects the operator's SELECTED mode (execution_orchestrator routing
+authority), not config.execution_mode. LIVE execution is wired; the execution-eligibility
+section reports capability only and defers the full per-signal go/no-go to the dedicated
+LIVE Readiness endpoint (GET /api/v1/live/readiness) — this panel never re-derives that
+gate (no dual pipeline).
 
 Status values:
   OK      — token present + validated (PAPER readiness)
@@ -50,6 +51,16 @@ def _elapsed_hours(dt: datetime | None) -> float | None:
     return round((now - dt).total_seconds() / 3600, 2)
 
 
+def _next_token_expiry_iso() -> str:
+    """Next 06:00 IST — the fixed daily Fyers access-token expiry boundary. If it is
+    already past 06:00 today, the token expires at 06:00 tomorrow; otherwise today."""
+    now = datetime.now(IST)
+    expiry = now.replace(hour=6, minute=0, second=0, microsecond=0)
+    if now >= expiry:
+        expiry = expiry + timedelta(days=1)
+    return expiry.isoformat()
+
+
 @router.get("/readiness")
 async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
     try:
@@ -65,21 +76,31 @@ async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
     warnings: list[str] = []
 
     # ── Execution mode ────────────────────────────────────────────────────────
+    # execution_mode is the operator's SELECTED mode (execution_orchestrator routing
+    # authority) — NOT config.execution_mode, which is a demoted, non-authoritative
+    # compat field that always reads PAPER and made this panel report PAPER during a
+    # LIVE session. cfg is still loaded for the config snapshot below. Fail-safe to PAPER.
     if runner is not None:
-        execution_mode = runner.config.execution_mode
         cfg = runner.config
     else:
         try:
             cfg = StrategyConfig.load_from_disk(idx)
-            execution_mode = cfg.execution_mode
         except Exception:
             cfg = None
-            execution_mode = "PAPER"
+    try:
+        from app.services.execution_orchestrator import get_selected_mode
+        execution_mode = "LIVE" if str(get_selected_mode()).upper() == "LIVE" else "PAPER"
+    except Exception:
+        execution_mode = "PAPER"
 
     # ── Auth section ──────────────────────────────────────────────────────────
     token_present = fm._access_token is not None
     last_validated_at = fm._last_validated_at
     last_validation_error = fm._last_validation_error
+    try:
+        _refresh_cap = fm.refresh_capability()
+    except Exception:
+        _refresh_cap = {}
 
     # token_file path (read-only exposure)
     try:
@@ -120,22 +141,30 @@ async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
     warnings.append("MARKET_DATA_PERMISSION_UNKNOWN")
 
     # ── Execution eligibility ─────────────────────────────────────────────────
-    # LIVE is permanently BLOCKED — no live execution adapter, no order/fill/reconciliation
-    warnings.append("LIVE_EXECUTION_NOT_WIRED")
+    # LIVE execution IS wired (place_order/status/fills/reconciliation exist). This
+    # section reports capability truthfully; the full per-signal go/no-go (arm, kill
+    # switch, day-open, risk, static IP, reconciliation) lives in the dedicated LIVE
+    # Readiness panel (GET /api/v1/live/readiness) — this panel defers to it rather
+    # than re-deriving the gate (no dual pipeline).
+    from app.adapters.zerodha_live_adapter import is_live_execution_available
+    capability_wired = is_live_execution_available()
+    if not capability_wired:
+        warnings.append("LIVE_EXECUTION_CAPABILITY_UNAVAILABLE")
 
     if execution_mode == "PAPER":
         exec_status = "OK" if token_present else "BLOCKED"
-        exec_reason = "PAPER mode — no broker order placed"
+        exec_reason = "PAPER mode — simulated execution, no broker order placed"
+    elif capability_wired:
+        # LIVE selected and the pipeline is present. Whether the NEXT signal actually
+        # sends depends on the full readiness gate — deferred to the LIVE Readiness panel.
+        exec_status = "OK"
+        exec_reason = "LIVE selected — see LIVE Readiness for the full execution gate"
     else:
-        # execution_mode == "LIVE"
         exec_status = "BLOCKED"
-        exec_reason = (
-            "LIVE broker execution not wired — requires: place_order(), "
-            "get_order_status(), fill confirmation, partial-fill handling, "
-            "restart reconciliation, CE/PE actual fill storage"
-        )
+        exec_reason = "LIVE selected but the execution pipeline is unavailable"
 
-    live_allowed = False   # always false until live execution is fully wired
+    # Capability is wired; the authoritative send-gate is /api/v1/live/readiness.
+    live_allowed = capability_wired
 
     # ── Symbol master ─────────────────────────────────────────────────────────
     from app.models.symbol_master import find_master_file
@@ -186,7 +215,13 @@ async def broker_readiness(index: str = "NIFTY") -> dict[str, Any]:
                 "tokenValid": token_valid_status,
                 "tokenFile": token_file_path,
                 "tokenSavedAt": "UNKNOWN",      # fyers_model does not persist save timestamp
-                "tokenExpiry": "UNKNOWN",        # Fyers tokens expire at 06:00 IST daily; not stored in file
+                # Fyers access tokens expire at 06:00 IST daily (fixed, documented). The
+                # token file carries no expiry, but the boundary is deterministic — report
+                # the next 06:00 IST rather than a misleading "UNKNOWN".
+                "tokenExpiry": _next_token_expiry_iso() if token_present else None,
+                "refreshTokenPresent": _refresh_cap.get("refreshTokenPresent", False),
+                "pinConfigured": _refresh_cap.get("pinConfigured", False),
+                "lastAutoRefreshAt": _refresh_cap.get("lastAutoRefreshAt"),
                 "lastValidatedAt": _iso(last_validated_at),
                 "lastValidationError": last_validation_error,
             },

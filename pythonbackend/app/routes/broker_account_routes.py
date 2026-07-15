@@ -21,6 +21,7 @@ by broker_readiness_routes.py. This module uses /routing/readiness to avoid clas
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Body
@@ -28,6 +29,8 @@ from fastapi.exceptions import HTTPException
 
 from app.routes.auth_routes import resolve_pending_callback
 from app.services import broker_registry as reg
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/broker", tags=["broker-registry"])
 
@@ -161,10 +164,29 @@ async def zerodha_exchange_token(
         )
 
     try:
-        return _ok(reg.exchange_zerodha_token(account_id, request_token))
+        result = _ok(reg.exchange_zerodha_token(account_id, request_token))
     except reg.RegistryError as exc:
         status = 404 if "not found" in str(exc).lower() else 400
         raise HTTPException(status_code=status, detail=str(exc))
+
+    # The Zerodha token is now valid → run session reconciliation immediately so a LIVE
+    # session unblocks the moment the broker is authenticated. This is the event-driven
+    # answer to "reconciliation should happen once both broker tokens are valid": rather
+    # than only running at startup (which, pre-login, fails 403 and pins a
+    # MANUAL_INTERVENTION_REQUIRED block — the 2026-07-15 late-login incident) and again
+    # at 09:08, a fresh login re-runs it and clears any pre-login block automatically.
+    # Best-effort + read-only (GET-only broker calls); never fails the token exchange.
+    try:
+        from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
+        recon = await ensure_session_reconciliation_clean(reason="ZERODHA_TOKEN_SET")
+        logger.info(
+            "ZERODHA_TOKEN_SET_RECONCILIATION | account=%s | clean=%s | reason=%s",
+            account_id, recon.get("clean"), recon.get("reason"))
+    except Exception as exc:  # noqa: BLE001 — never break the token exchange
+        logger.warning("ZERODHA_TOKEN_SET_RECONCILIATION_ERROR | account=%s | %s",
+                       account_id, type(exc).__name__)
+
+    return result
 
 
 # ── Zerodha instrument resolution (LIVE-2, read-only) ───────────────────────

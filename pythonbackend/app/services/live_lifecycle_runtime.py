@@ -395,6 +395,25 @@ async def ensure_session_reconciliation_clean(
         return {"clean": False, "ran": False,
                 "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
 
+    # Broker-token gate: if no Zerodha execution creds are present yet (operator has not
+    # logged in this session), DEFER — do not run, and do not pin a block. Running now
+    # would fail the read-only fetch and persist MANUAL_INTERVENTION_REQUIRED, surfacing
+    # as "manual intervention needed" during the pre-login window (2026-07-15). Entries
+    # stay blocked (fail-closed: no CLEAN verdict yet), but without the alarming pinned
+    # state; the exchange-token handler re-runs this the instant a fresh token lands.
+    try:
+        from app.adapters.zerodha_readonly import get_readonly_zerodha_creds
+        _creds_present = get_readonly_zerodha_creds() is not None
+    except Exception:
+        _creds_present = True  # unknown → fall through and let the real run decide
+    if not _creds_present:
+        logger.info(
+            "LIVE_SESSION_RECON_DEFERRED_NO_BROKER_TOKEN | reason=%s — Zerodha execution "
+            "creds not present yet; deferring reconciliation until login (no block pinned)",
+            reason)
+        return {"clean": False, "ran": False, "deferred": True,
+                "reason": "BROKER_TOKEN_NOT_PRESENT"}
+
     try:
         result = await run_position_reconciliation(
             broker=broker, execution_account_id=execution_account_id, persist=True)
