@@ -754,6 +754,24 @@ def _find_execution_account_id(data: dict[str, Any], broker: str, role_flag: str
     return None
 
 
+def _selected_execution_mode() -> str:
+    """Operator's Selected Mode (PAPER|LIVE) read straight from the execution_orchestrator
+    persisted store, WITHOUT importing that high-level module — broker_registry is a
+    low-level module (db.models imports it), so a direct import would close a dependency
+    cycle. Reads the same JSON the orchestrator writes atomically; mirrors its coercion
+    (LIVE only when exactly "LIVE") and its fail-safe (anything unreadable → PAPER).
+    A read fault must never stamp LIVE on a trade."""
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        from app.config import DATA_DIR as _DD  # type: ignore
+        base = _Path(_DD) if _DD else _Path(__file__).resolve().parents[2] / "data"
+        raw = _json.loads((base / "execution_orchestrator.json").read_text(encoding="utf-8"))
+        return "LIVE" if str(raw.get("selectedMode")).upper() == "LIVE" else "PAPER"
+    except Exception:
+        return "PAPER"
+
+
 def ownership_for_role(role: str) -> dict[str, Any]:
     """Resolve the broker/data ownership metadata to stamp on a PAPER trade.
 
@@ -781,12 +799,22 @@ def ownership_for_role(role: str) -> dict[str, Any]:
         data, broker, _ROLE_TO_ACCOUNT_FLAG.get(role, "")
     )
 
+    # execution_mode reflects the ACTUAL routing authority — the operator's Selected
+    # Mode — NOT a hardcode. The old `"PAPER"` coercion dated from BA-3 when LIVE was
+    # blocked system-wide; LIVE execution is now wired and a LIVE-selected strategy trade
+    # legitimately places a real broker order, so stamping PAPER made the trades row (and
+    # every panel that reads it) lie. Read via _selected_execution_mode(), which reads the
+    # persisted orchestrator store directly rather than importing execution_orchestrator —
+    # broker_registry is a low-level module (db.models imports it) and importing the
+    # high-level orchestrator would close a dependency cycle. Fail-safe to PAPER.
+    execution_mode = _selected_execution_mode()
+
     return {
         "market_data_provider": routing.get("marketDataProvider", "FYERS"),
         "historical_data_provider": routing.get("historicalDataProvider", "FYERS"),
         "execution_broker": broker,
         "execution_account_id": account_id,
-        "execution_mode": "PAPER",   # coerced — LIVE blocked
+        "execution_mode": execution_mode,
         "execution_role": role or "STRATEGY",
     }
 

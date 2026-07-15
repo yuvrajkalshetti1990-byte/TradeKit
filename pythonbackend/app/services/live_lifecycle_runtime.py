@@ -27,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 RUNTIME_ENABLED_VAR = "LIVE_LIFECYCLE_RUNTIME_ENABLED"
 
+# Serializes ensure_session_reconciliation_clean(): two rapid triggers (e.g. a repeated
+# Zerodha token-save, or a token-set racing the 09:08 pre-open pass) must not launch
+# overlapping reconciliation runs. Python 3.10+ asyncio.Lock binds to the running loop
+# on first use, so a module-level instance is safe across the app + tests.
+_recon_run_lock = asyncio.Lock()
+
 # Non-terminal states that mean "the broker may know more than the DB does".
 _ACTIVE_STATES = frozenset({
     "CREATED", "SUBMITTING", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED",
@@ -355,6 +361,25 @@ async def ensure_session_reconciliation_clean(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     reason: str = "STARTUP",
 ) -> dict[str, Any]:
+    """Serialized public entry — see _ensure_session_reconciliation_clean_impl for the
+    full contract. The lock guarantees that concurrent callers (e.g. two rapid Zerodha
+    token-save events, or a token-set racing the 09:08 pre-open pass) do NOT run
+    overlapping reconciliations: the first records its verdict, then each waiter re-reads
+    state and — if the first recorded CLEAN this session — no-ops via the early return.
+
+    It also cannot overwrite a genuine block with CLEAN: the underlying
+    run_position_reconciliation persists the REAL verdict (CLEAN only when broker truth
+    and DB truth agree); an orphan/mismatch/fetch-failure persists the block, not CLEAN.
+    Serializing merely removes the redundant concurrent run and any persist race."""
+    async with _recon_run_lock:
+        return await _ensure_session_reconciliation_clean_impl(
+            broker=broker, execution_account_id=execution_account_id, reason=reason)
+
+
+async def _ensure_session_reconciliation_clean_impl(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    reason: str = "STARTUP",
+) -> dict[str, Any]:
     """Establish a CLEAN reconciliation verdict for the CURRENT IST session (2026-07-14 P0).
 
     ``is_live_entry_blocked_by_reconciliation`` is fail-closed: it BLOCKS every LIVE
@@ -394,6 +419,25 @@ async def ensure_session_reconciliation_clean(
             "rejected by the submit gate (reason=%s)", RUNTIME_ENABLED_VAR, reason)
         return {"clean": False, "ran": False,
                 "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
+
+    # Broker-token gate: if no Zerodha execution creds are present yet (operator has not
+    # logged in this session), DEFER — do not run, and do not pin a block. Running now
+    # would fail the read-only fetch and persist MANUAL_INTERVENTION_REQUIRED, surfacing
+    # as "manual intervention needed" during the pre-login window (2026-07-15). Entries
+    # stay blocked (fail-closed: no CLEAN verdict yet), but without the alarming pinned
+    # state; the exchange-token handler re-runs this the instant a fresh token lands.
+    try:
+        from app.adapters.zerodha_readonly import get_readonly_zerodha_creds
+        _creds_present = get_readonly_zerodha_creds() is not None
+    except Exception:
+        _creds_present = True  # unknown → fall through and let the real run decide
+    if not _creds_present:
+        logger.info(
+            "LIVE_SESSION_RECON_DEFERRED_NO_BROKER_TOKEN | reason=%s — Zerodha execution "
+            "creds not present yet; deferring reconciliation until login (no block pinned)",
+            reason)
+        return {"clean": False, "ran": False, "deferred": True,
+                "reason": "BROKER_TOKEN_NOT_PRESENT"}
 
     try:
         result = await run_position_reconciliation(

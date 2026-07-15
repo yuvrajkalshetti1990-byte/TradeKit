@@ -59,8 +59,15 @@ async def live_readiness() -> dict[str, Any]:
     cap = load_capability()
     verdict["operatorCapabilityEnabled"] = cap["enabled"]
     verdict["operatorCapability"] = cap
-    # Execution mode is owned per-runner (/strategy/status); LIVE is gate-blocked.
-    verdict["executionMode"] = "PAPER"
+    # Execution mode = the operator's Selected Mode (execution_orchestrator routing
+    # authority), not a hardcode. LIVE readiness is still gated by the blockers already
+    # in `verdict`; this field reports what mode is SELECTED, so a LIVE-selected session
+    # no longer displays PAPER here. Read-only; fail-safe to PAPER on any read fault.
+    try:
+        from app.services.execution_orchestrator import get_selected_mode
+        verdict["executionMode"] = "LIVE" if str(get_selected_mode()).upper() == "LIVE" else "PAPER"
+    except Exception:
+        verdict["executionMode"] = "PAPER"
     return {"status": "success", "data": verdict}
 
 
