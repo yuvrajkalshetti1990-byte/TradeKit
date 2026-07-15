@@ -143,6 +143,53 @@ async def test_reconciliation_defers_when_no_broker_token(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_token_events_do_not_overlap_or_double_run(monkeypatch):
+    """Two rapid Zerodha token events must NOT launch overlapping reconciliation runs.
+    The lock serializes them; once the first records CLEAN this session, the second
+    no-ops. (User-flagged idempotency requirement for the token-set auto-run.)"""
+    import asyncio
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import app.services.live_lifecycle_runtime as llr
+
+    monkeypatch.setattr(llr, "is_runtime_reconciliation_enabled", lambda: True)
+    monkeypatch.setattr(
+        "app.adapters.zerodha_readonly.get_readonly_zerodha_creds",
+        lambda: ("api_key", "access_token"))
+
+    recorded_clean = {"v": False}
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+
+    async def _state(*a, **k):
+        # Reflect what a completed run persisted: CLEAN this session once recorded.
+        return {"status": "CLEAN", "checked_at": now_ist} if recorded_clean["v"] else None
+    monkeypatch.setattr(
+        "app.adapters.live_reconciliation.get_reconciliation_state", _state)
+
+    track = {"cur": 0, "max": 0, "runs": 0}
+
+    async def _run(*a, **k):
+        track["cur"] += 1
+        track["runs"] += 1
+        track["max"] = max(track["max"], track["cur"])
+        await asyncio.sleep(0.05)  # hold, so any overlap would register
+        track["cur"] -= 1
+        recorded_clean["v"] = True  # first run records CLEAN this session
+        return {"ok": True, "blocked": False, "overallStatus": "OK", "blockingReasons": []}
+    monkeypatch.setattr(llr, "run_position_reconciliation", _run)
+
+    await asyncio.gather(
+        llr.ensure_session_reconciliation_clean(reason="TOKEN_EVENT_A"),
+        llr.ensure_session_reconciliation_clean(reason="TOKEN_EVENT_B"),
+    )
+
+    assert track["max"] == 1, "reconciliation runs overlapped — the lock failed"
+    assert track["runs"] == 1, (
+        "the second token event re-ran reconciliation instead of no-opping on the "
+        "CLEAN verdict the first recorded")
+
+
+@pytest.mark.asyncio
 async def test_reconciliation_runs_when_broker_token_present(monkeypatch):
     """With creds present it must proceed to run (not defer)."""
     import app.services.live_lifecycle_runtime as llr

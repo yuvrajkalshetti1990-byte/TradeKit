@@ -36,23 +36,16 @@ def _today_ist() -> str:
     return datetime.now(IST).strftime("%Y-%m-%d")
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--apply", action="store_true",
-                    help="Apply the repair (archive + update). Default is dry-run.")
-    ap.add_argument("--all-dates", action="store_true",
-                    help="Repair every date, not just today's IST session.")
-    ap.add_argument("--db", default=str(DB_PATH), help="Path to strategy_data.db")
-    args = ap.parse_args()
-
-    conn = sqlite3.connect(args.db)
-    conn.row_factory = sqlite3.Row
+def find_repairable(conn: sqlite3.Connection, *, all_dates: bool,
+                    today: str | None = None) -> list[sqlite3.Row]:
+    """Return ONLY trades PROVEN live by a matching FILLED live_orders row and not
+    already stamped LIVE. Broker truth is the sole criterion: the INNER JOIN on
+    live_orders(status='FILLED') means a trade with no real broker fill is never
+    selected. Selected Mode is deliberately NOT consulted — this must never bulk-convert
+    trades merely because the session currently routes LIVE."""
     cur = conn.cursor()
-
-    # A strategy trade is REALLY live if a FILLED live_orders row exists for its
-    # trade_id. Candidates: such trades currently stamped PAPER (or NULL / not LIVE).
-    date_filter = "" if args.all_dates else "AND date(t.entry_time) = ?"
-    params: tuple = () if args.all_dates else (_today_ist(),)
+    date_filter = "" if all_dates else "AND date(t.entry_time) = ?"
+    params: tuple = () if all_dates else (today or _today_ist(),)
     cur.execute(
         f"""
         SELECT t.trade_id, t.strike_label, t.direction, t.entry_time,
@@ -67,7 +60,23 @@ def main() -> None:
         """,
         params,
     )
-    rows = cur.fetchall()
+    return cur.fetchall()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apply", action="store_true",
+                    help="Apply the repair (archive + update). Default is dry-run.")
+    ap.add_argument("--all-dates", action="store_true",
+                    help="Repair every date, not just today's IST session.")
+    ap.add_argument("--db", default=str(DB_PATH), help="Path to strategy_data.db")
+    args = ap.parse_args()
+
+    conn = sqlite3.connect(args.db)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+
+    rows = find_repairable(conn, all_dates=args.all_dates)
 
     if not rows:
         print("No mislabeled LIVE trades found — nothing to repair.")

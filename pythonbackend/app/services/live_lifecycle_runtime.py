@@ -27,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 RUNTIME_ENABLED_VAR = "LIVE_LIFECYCLE_RUNTIME_ENABLED"
 
+# Serializes ensure_session_reconciliation_clean(): two rapid triggers (e.g. a repeated
+# Zerodha token-save, or a token-set racing the 09:08 pre-open pass) must not launch
+# overlapping reconciliation runs. Python 3.10+ asyncio.Lock binds to the running loop
+# on first use, so a module-level instance is safe across the app + tests.
+_recon_run_lock = asyncio.Lock()
+
 # Non-terminal states that mean "the broker may know more than the DB does".
 _ACTIVE_STATES = frozenset({
     "CREATED", "SUBMITTING", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED",
@@ -352,6 +358,25 @@ async def startup_recovery_scan() -> dict[str, Any]:
 
 
 async def ensure_session_reconciliation_clean(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    reason: str = "STARTUP",
+) -> dict[str, Any]:
+    """Serialized public entry — see _ensure_session_reconciliation_clean_impl for the
+    full contract. The lock guarantees that concurrent callers (e.g. two rapid Zerodha
+    token-save events, or a token-set racing the 09:08 pre-open pass) do NOT run
+    overlapping reconciliations: the first records its verdict, then each waiter re-reads
+    state and — if the first recorded CLEAN this session — no-ops via the early return.
+
+    It also cannot overwrite a genuine block with CLEAN: the underlying
+    run_position_reconciliation persists the REAL verdict (CLEAN only when broker truth
+    and DB truth agree); an orphan/mismatch/fetch-failure persists the block, not CLEAN.
+    Serializing merely removes the redundant concurrent run and any persist race."""
+    async with _recon_run_lock:
+        return await _ensure_session_reconciliation_clean_impl(
+            broker=broker, execution_account_id=execution_account_id, reason=reason)
+
+
+async def _ensure_session_reconciliation_clean_impl(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     reason: str = "STARTUP",
 ) -> dict[str, Any]:
