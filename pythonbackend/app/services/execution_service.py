@@ -277,7 +277,8 @@ class ExecutionService:
         return instrument_lot
 
     def _build_live_legs(self, *, label, is_long: bool, intent: str,
-                         time_tag: Any, execution_id: str | None = None) -> list[dict[str, Any]]:
+                         time_tag: Any, execution_id: str | None = None,
+                         exit_qty_by_leg: dict[str, int] | None = None) -> list[dict[str, Any]]:
         """Two-leg (CE, PE) order list. ENTRY side = BUY(long)/SELL(short); EXIT
         side = opposite. Per-leg LIMIT price = that leg's live LTP (ce_close /
         pe_close) — NEVER the synthetic straddle close. Raises on resolver failure."""
@@ -299,14 +300,29 @@ class ExecutionService:
         # unique (group_id + leg) so the duplicate guard remains per-leg.
         direction = "LONG" if is_long else "SHORT"
         group_id = f"SR_{direction}_{intent}_{getattr(label,'value',label)}_{time_tag}"
+        is_exit = str(intent).upper() == "EXIT"
         legs = []
         for leg, price in (("CE", getattr(strike, "ce_close", None)),
                            ("PE", getattr(strike, "pe_close", None))):
             ref = self._resolve_instrument(leg, strike_price)
-            # Order qty auto-sized from the resolved Zerodha instrument's lot_size (which
-            # tracks the current exchange contract), fail-safe to the strategy constant.
-            # Both legs of a straddle share the underlying/expiry, so they size equally.
-            qty = lots * self._effective_lot_size(ref)
+            if is_exit and exit_qty_by_leg and int(exit_qty_by_leg.get(leg, 0)) > 0:
+                # EXIT closes EXACTLY the opened quantity (broker-fill truth of what this
+                # position holds) — never a recompute. This is the invariant that keeps
+                # an exit correct even if the instrument lot_size changed between entry
+                # and exit (e.g. a mid-session master refresh) or the trade record's
+                # lot_size diverges from the master-sized entry order.
+                qty = int(exit_qty_by_leg[leg])
+            else:
+                # ENTRY (and the exit fallback when the opened qty is unavailable):
+                # auto-size from the resolved Zerodha instrument's lot_size (tracks the
+                # current exchange contract), fail-safe to the strategy constant. Both
+                # straddle legs share underlying/expiry, so they size equally.
+                qty = lots * self._effective_lot_size(ref)
+                if is_exit:
+                    logger.warning(
+                        "EXIT_QTY_FALLBACK_RECOMPUTE | leg=%s label=%s — opened quantity "
+                        "unavailable; sizing exit from resolved lot_size (%d)",
+                        leg, getattr(label, "value", label), qty)
             legs.append({
                 "broker_symbol": ref.tradingsymbol,
                 "side": side, "qty": qty, "product": "MIS", "order_type": "LIMIT",
@@ -378,7 +394,8 @@ class ExecutionService:
                              "cancel": cancel_res, "blockFurtherSubmits": True})
 
     async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any,
-                            is_forced_entry: bool = False, execution_id: str | None = None) -> Any:
+                            is_forced_entry: bool = False, execution_id: str | None = None,
+                            exit_qty_by_leg: dict[str, int] | None = None) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
         partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
@@ -410,7 +427,8 @@ class ExecutionService:
         from app.adapters.zerodha_resolver import ZerodhaResolutionError
         try:
             legs = self._build_live_legs(label=label, is_long=is_long, intent=intent,
-                                         time_tag=time_tag, execution_id=execution_id)
+                                         time_tag=time_tag, execution_id=execution_id,
+                                         exit_qty_by_leg=exit_qty_by_leg)
         except ZerodhaResolutionError as exc:
             logger.error("LIVE_%s_SYMBOL_UNRESOLVED | reason=%s — fail closed, no order built",
                          intent, exc)
@@ -583,6 +601,41 @@ class ExecutionService:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _opened_qty_by_leg(self, trade_id: str | None, *,
+                                 opening_side: str) -> dict[str, int]:
+        """Actual opened quantity per leg (CE/PE) from this trade's ENTRY broker orders —
+        broker-fill truth of what the position holds. The exit closes exactly this, so it
+        can never be mis-sized by a lot-size change between entry and exit, nor by a
+        trade-record vs order-qty divergence.
+
+        Only the OPENING side is counted (BUY for a long, SELL for a short), so a retried
+        exit whose opposite legs are already linked cannot inflate the count. Prefers
+        filled_qty (real fill) and falls back to requested_qty. Returns {} when it cannot
+        be determined — the caller then falls back to a resolved-lot_size recompute (and
+        logs it), because trapping an open position is worse than an intraday recompute."""
+        if not trade_id:
+            return {}
+        try:
+            from db.live_models import get_live_orders_for_trade
+            rows = await get_live_orders_for_trade(trade_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("EXIT_OPENED_QTY_LOOKUP_FAILED | trade=%s | %s",
+                           trade_id, type(exc).__name__)
+            return {}
+        out: dict[str, int] = {}
+        for r in rows:
+            side = (r.get("transaction_type") or r.get("order_side") or "").upper()
+            if side != opening_side:
+                continue  # skip exit/opposite legs — count only what OPENED the position
+            sym = (r.get("broker_symbol") or "").upper()
+            leg = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else None)
+            if leg is None:
+                continue
+            qty = int(r.get("filled_qty") or 0) or int(r.get("requested_qty") or 0)
+            if qty > 0:
+                out[leg] = out.get(leg, 0) + qty
+        return out
+
     async def _live_exit(self, **kwargs: Any) -> Any:
         """LIVE exit: two-leg opposite-side close (NOT a cancel). Place exit legs, link
         them to the trade, stash the exit reason. The position is NOT marked exited
@@ -600,9 +653,14 @@ class ExecutionService:
                         "execution timeline", trade_id)
         await self._emit(execution_id, "EXIT_REQUESTED", {"trade_id": trade_id})
         entry_is_long = bool(getattr(self._runner.strikes.get(label), "is_long", False))
+        # Close EXACTLY the opened quantity per leg (broker-fill truth), never a recompute
+        # (see _build_live_legs). opening side = BUY for a long, SELL for a short.
+        opening_side = "BUY" if entry_is_long else "SELL"
+        exit_qty_by_leg = await self._opened_qty_by_leg(trade_id, opening_side=opening_side)
         leg_result = await self._live_two_leg(label=label, is_long=entry_is_long,
                                               intent="EXIT", time_tag=kwargs.get("exit_time"),
-                                              execution_id=execution_id)
+                                              execution_id=execution_id,
+                                              exit_qty_by_leg=exit_qty_by_leg)
         if not getattr(leg_result, "accepted", False):
             return leg_result
         await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)
