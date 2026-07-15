@@ -232,24 +232,49 @@ class ExecutionService:
             option_type=option_type.upper(),
         )
 
-    def _resolve_tradingsymbol(self, option_type: str, strike_price: float) -> str:
-        """Resolver-only Zerodha tradingsymbol — the SAME resolve_zerodha_instrument
-        used by manual orders. Raises ZerodhaResolutionError (MASTER_MISSING /
-        NOT_FOUND / AMBIGUOUS) — caller fails closed. Never guesses."""
-        from app.adapters.zerodha_resolver import resolve_zerodha_instrument
+    def _resolve_instrument(self, option_type: str, strike_price: float) -> Any:
+        """Resolve the Zerodha instrument ref (tradingsymbol + lot_size + …) — the SAME
+        resolve_zerodha_instrument used by manual orders. Raises ZerodhaResolutionError
+        (MASTER_MISSING / NOT_FOUND / AMBIGUOUS) — caller fails closed. Never guesses.
+        Returns the full ref so the caller sizes the order from the instrument's real
+        lot_size (see _effective_lot_size) rather than a hardcoded constant."""
+        from app.adapters.zerodha_resolver import (
+            resolve_zerodha_instrument, ZerodhaResolutionError,
+        )
         ref = resolve_zerodha_instrument(self._canonical(option_type, strike_price))
-        ts = getattr(ref, "tradingsymbol", None)
-        if not ts:
-            from app.adapters.zerodha_resolver import ZerodhaResolutionError
+        if not getattr(ref, "tradingsymbol", None):
             raise ZerodhaResolutionError("RESOLVER_RETURNED_NO_TRADINGSYMBOL")
-        return ts
+        return ref
 
-    def _leg_qty(self, is_long: bool) -> int:
-        """qty = lots × lot_size, using EXISTING strategy config only (no duplicate calc)."""
-        cfg = self._runner.config
-        lots = int(cfg.long.lots if is_long else cfg.short.lots)
-        lot_size = int(cfg.index_config.lot_size)
-        return lots * lot_size
+    def _effective_lot_size(self, ref: Any) -> int:
+        """Lot size for the ORDER quantity, auto-sourced from the resolved Zerodha
+        instrument. Its lot_size comes from the local Zerodha instruments master, which
+        tracks the CURRENT NSE/BSE contract, so an exchange lot-size change is picked up
+        automatically (no code edit) for NIFTY, BANKNIFTY and SENSEX alike.
+
+        Fail-safe: falls back to the strategy-config constant (constants.py, per index)
+        when the instrument does not carry a usable (> 0) lot_size — a real order must
+        never be sized from a missing/zero value. Logs LOT_SIZE_AUTO_ADAPTED when the
+        live value differs from the constant (so an exchange change is visible in the
+        logs) and LOT_SIZE_FALLBACK_CONSTANT when it falls back."""
+        constant = int(self._runner.config.index_config.lot_size)
+        raw = getattr(ref, "lot_size", None)
+        try:
+            instrument_lot = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            instrument_lot = 0
+        if instrument_lot <= 0:
+            logger.warning(
+                "LOT_SIZE_FALLBACK_CONSTANT | symbol=%s instrument_lot_size=%r unusable "
+                "→ using strategy constant=%d",
+                getattr(ref, "tradingsymbol", "?"), raw, constant)
+            return constant
+        if instrument_lot != constant:
+            logger.warning(
+                "LOT_SIZE_AUTO_ADAPTED | symbol=%s zerodha_lot_size=%d != constant=%d — "
+                "sizing the order from the live Zerodha (exchange) value",
+                getattr(ref, "tradingsymbol", "?"), instrument_lot, constant)
+        return instrument_lot
 
     def _build_live_legs(self, *, label, is_long: bool, intent: str,
                          time_tag: Any, execution_id: str | None = None) -> list[dict[str, Any]]:
@@ -263,9 +288,9 @@ class ExecutionService:
             raise ZerodhaResolutionError("STRIKE_PRICE_UNAVAILABLE")
         entry_side = "BUY" if is_long else "SELL"
         side = entry_side if intent == "ENTRY" else ("SELL" if is_long else "BUY")
-        qty = self._leg_qty(is_long)
         # LIVE-10B — the strategy lot count (execution lot source); carried on the leg
         # so the runtime risk gate can enforce the maxLotsPerOrder safety ceiling.
+        # qty is computed PER LEG below (lots × the resolved instrument's lot_size).
         lots = int(self._runner.config.long.lots if is_long
                    else self._runner.config.short.lots)
         # LIVE-7A T2D — ONE deterministic straddle_group_id shared by BOTH legs of
@@ -277,8 +302,13 @@ class ExecutionService:
         legs = []
         for leg, price in (("CE", getattr(strike, "ce_close", None)),
                            ("PE", getattr(strike, "pe_close", None))):
+            ref = self._resolve_instrument(leg, strike_price)
+            # Order qty auto-sized from the resolved Zerodha instrument's lot_size (which
+            # tracks the current exchange contract), fail-safe to the strategy constant.
+            # Both legs of a straddle share the underlying/expiry, so they size equally.
+            qty = lots * self._effective_lot_size(ref)
             legs.append({
-                "broker_symbol": self._resolve_tradingsymbol(leg, strike_price),
+                "broker_symbol": ref.tradingsymbol,
                 "side": side, "qty": qty, "product": "MIS", "order_type": "LIMIT",
                 "limit_price": price, "leg": leg, "intent": intent,
                 "lots": lots,

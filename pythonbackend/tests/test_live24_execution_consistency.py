@@ -135,8 +135,12 @@ def _service(paper, send, monkeypatch):
 
     monkeypatch.setattr(svc, "_readiness_ok", _ready)
     monkeypatch.setattr(svc, "_exit_readiness_ok", lambda: _ready())
-    monkeypatch.setattr(svc, "_resolve_tradingsymbol",
-                        lambda opt, strike: f"NSE:NIFTY{opt}")
+    class _Ref:
+        def __init__(self, opt: str):
+            self.tradingsymbol = f"NSE:NIFTY{opt}"
+            self.lot_size = 65
+    monkeypatch.setattr(svc, "_resolve_instrument",
+                        lambda opt, strike: _Ref(opt))
     return svc
 
 

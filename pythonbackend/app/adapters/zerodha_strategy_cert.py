@@ -91,7 +91,7 @@ def _validate_symbol_phase(leg: dict[str, Any], *, option_type: str) -> dict[str
     """Phase 3 — symbol validation for one leg.
 
     Confirms:
-      - resolver was used (broker_symbol from _resolve_tradingsymbol, not built inline)
+      - resolver was used (broker_symbol from _resolve_instrument, not built inline)
       - tradingsymbol matches expected option_type suffix (CE/PE)
       - no synthetic symbol (no string-concatenation fingerprint — purely resolver output)
       - no fallback, no ambiguity (resolver raises on those, so reaching here = clean)
