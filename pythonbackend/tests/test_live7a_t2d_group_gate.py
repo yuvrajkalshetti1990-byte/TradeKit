@@ -175,12 +175,15 @@ def _green(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_both_legs_reach_adapter(db_ready, monkeypatch):
-    """A: same-group CE+PE BOTH reach adapter.place_order(), in order."""
+    """A: same-group CE+PE BOTH reach adapter.place_order(). Order-independent — the two
+    legs are now submitted concurrently (Part A), so their arrival order at the adapter is
+    not deterministic (and does not matter: independent instruments; the results list keeps
+    input order for the accepted/failed split)."""
     _green(monkeypatch)
     adapter = _AckAdapter()
     svc = ExecutionService(_runner(), live_send_adapter=adapter)
     res = await svc._live_entry(label="S3", current_time="2026-06-23T09:20:00")
-    assert adapter.calls == ["NIFTY2662324000CE", "NIFTY2662324000PE"]
+    assert set(adapter.calls) == {"NIFTY2662324000CE", "NIFTY2662324000PE"}
     # New contract: both legs reached the send adapter (above), then the strategy trade
     # row was created → _live_entry returns the accepted trade result.
     assert res.accepted is True and res.order_id == "TID"
