@@ -349,15 +349,35 @@ async def _check_static_ip() -> tuple[bool | None, bool, str]:
 
 
 async def _check_reconciliation() -> tuple[bool, bool, str]:
+    """Reconciliation readiness for the orchestrator/dashboard. Aligned with the
+    AUTHORITATIVE entry gate so the dashboard never shows "clean" while the validation
+    tab / the real submit gate blocks entries (2026-07-16 divergence).
+
+    Two conditions, EITHER blocks: (1) any in-flight / unknown / recon-flagged order, and
+    (2) the persisted reconciliation state blocks a LIVE entry
+    (is_live_entry_blocked_by_reconciliation — a position/fill orphan or no fresh CLEAN
+    verdict this session). Before, this checked only (1): today's orphan orders were
+    terminal (FILLED), so dirty==0 read "Reconciliation clean" while the gate said
+    RECONCILIATION_REQUIRED. Recoverable → the orchestrator shows PREPARING, not a
+    degrade."""
     try:
         from app.services.live_lifecycle_runtime import scan_in_flight_live_orders
         s = await scan_in_flight_live_orders()
     except Exception:
         return False, True, "Reconciling open positions…"
     dirty = (s.get("active_count", 0) or 0) + (s.get("unknown_count", 0) or 0) + (s.get("recon_count", 0) or 0)
-    if dirty == 0:
-        return True, False, "Reconciliation clean."
-    return False, True, "Reconciling open positions…"
+    if dirty > 0:
+        return False, True, "Reconciling open positions…"
+    # (2) The authoritative gate — a persisted RECONCILIATION_REQUIRED (position/fill
+    # orphan) blocks entries even with no order in-flight. Read the SAME source the
+    # validation tab and the submit gate use, so all three agree.
+    try:
+        from app.adapters.live_reconciliation import is_live_entry_blocked_by_reconciliation
+        if await is_live_entry_blocked_by_reconciliation("ZERODHA", None):
+            return False, True, "Reconciliation required — resolve open orphan(s)."
+    except Exception:
+        return False, True, "Reconciliation state unknown — verifying."
+    return True, False, "Reconciliation clean."
 
 
 def _check_adapter_health() -> tuple[bool, bool, str]:
