@@ -150,6 +150,55 @@ def test_degrade_to_paper_safe_when_no_open_positions(monkeypatch):
     assert st["status"] == orch.STATUS_DEGRADED
 
 
+# ── Open-position guard fires ONLY on a genuine degrade, never on benign warming ──
+# Regression for the 2026-07-16 market-open false alarm: a position opened at 09:15
+# saw a benign WAITING_FOR_FIRST_TICK (market_data_fresh bar-derived, not ready until the
+# ~09:18 bar) flipped into a CRITICAL "broker health degraded / manual intervention"
+# state, because the guard fired on `status != LIVE_ACTIVE`. It now fires only on the
+# genuine PAPER-family degrade (STATUS_DEGRADED).
+def test_open_position_waiting_first_tick_stays_benign(monkeypatch):
+    """Open position + benign WAITING_FOR_FIRST_TICK (market-open freshness window) must
+    NOT become LIVE_DEGRADED_OPEN_POSITIONS and must NOT raise a broker-degraded /
+    manual-intervention warning."""
+    rep = _report(market_data_fresh=False, first_tick_ok=False)
+    monkeypatch.setattr(prep, "assess", _make_async(rep))
+    monkeypatch.setattr(prep, "has_active_positions", lambda idx: True)
+    _set_readiness(monkeypatch, False)   # readiness NO-GO purely due to freshness
+    orch.set_selected_mode("LIVE")
+    st = asyncio.run(orch.evaluate("NIFTY"))
+    assert st["status"] == orch.STATUS_WAITING_FIRST_TICK
+    assert st["status"] != orch.STATUS_DEGRADED_OPEN_POSITIONS
+    assert "CRITICAL" not in (st["reason"] or "")
+    assert "manual intervention" not in (st["reason"] or "").lower()
+    assert st["reason"] == "Waiting for first market tick."
+
+
+def test_open_position_live_active_untouched(monkeypatch):
+    """Open position + all-green LIVE_ACTIVE stays LIVE_ACTIVE (guard does not fire)."""
+    monkeypatch.setattr(prep, "assess", _make_async(_report()))
+    monkeypatch.setattr(prep, "has_active_positions", lambda idx: True)
+    _set_readiness(monkeypatch, True)
+    orch.set_selected_mode("LIVE")
+    st = asyncio.run(orch.evaluate("NIFTY"))
+    assert st["status"] == orch.STATUS_LIVE_ACTIVE
+    assert st["reason"] is None
+
+
+def test_open_position_genuine_degrade_still_alerts(monkeypatch):
+    """Open position + a GENUINE STATUS_DEGRADED (real technical prerequisite failed)
+    still escalates to LIVE_DEGRADED_OPEN_POSITIONS with the CRITICAL alert — the
+    routing-safety guard is preserved."""
+    rep = _report(technical_ready=False, has_blocking_failure=True, recoverable_pending=False,
+                  operator_reason="Broker session expired.")
+    monkeypatch.setattr(prep, "assess", _make_async(rep))
+    monkeypatch.setattr(prep, "has_active_positions", lambda idx: True)
+    _set_readiness(monkeypatch, False)
+    orch.set_selected_mode("LIVE")
+    st = asyncio.run(orch.evaluate("NIFTY"))
+    assert st["status"] == orch.STATUS_DEGRADED_OPEN_POSITIONS
+    assert "CRITICAL" in (st["reason"] or "")
+
+
 # ── Scenario 5: market not open → WAITING_FOR_MARKET (not a failure) ────────────
 def test_live_market_closed_waits(monkeypatch):
     rep = _report(market_open=False, day_open_ok=False, first_tick_ok=False)
