@@ -481,13 +481,22 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
     # 3e. Derive status + reason.
     status, reason = _derive(report, verdict, live_allowed)
 
-    # 3e′. FINDING 2 (P0) — open-position orphan guard. NEVER report a PAPER-family
-    # degrade while there are open positions from the LIVE session: routing stays on
-    # SELECTED=LIVE regardless (routing never re-routes), so a subsequent exit goes to
-    # the broker (blocked by readiness until the session is restored — never faked).
-    # Surface the LIVE-family degraded status, keep new entries blocked, and raise a
-    # CRITICAL alert.
-    if status != STATUS_LIVE_ACTIVE and prep.has_active_positions(idx):
+    # 3e′. FINDING 2 (P0) — open-position orphan guard. NEVER report the PAPER-family
+    # degrade (STATUS_DEGRADED == "DEGRADED_PAPER") while there are open positions from
+    # the LIVE session: routing stays on SELECTED=LIVE regardless (routing never
+    # re-routes), so a subsequent exit goes to the broker (blocked by readiness until the
+    # broker session is restored — never faked). Surface the LIVE-family degraded status
+    # and raise a CRITICAL alert.
+    #
+    # Gate on the GENUINE degrade only — NOT on `status != LIVE_ACTIVE`. Benign LIVE-
+    # family warming states (WAITING_FOR_MARKET / DAY_OPEN / FIRST_TICK, PREPARING) are
+    # not broker-health failures and carry no fake-close risk (routing already stays
+    # LIVE). The old `!= LIVE_ACTIVE` condition mislabeled the market-open freshness
+    # window: market_data_fresh is bar-derived and structurally False from 09:15 until
+    # the first 3-min bar (~09:18) is processed, so a position opened at 09:15 turned a
+    # benign WAITING_FOR_FIRST_TICK into a CRITICAL "broker health degraded / manual
+    # intervention" alarm every day at the open. Those states now pass through unchanged.
+    if status == STATUS_DEGRADED and prep.has_active_positions(idx):
         status = STATUS_DEGRADED_OPEN_POSITIONS
         reason = ("CRITICAL: broker health degraded with open LIVE position(s). New "
                   "entries are blocked; exits will execute only when the broker session "
