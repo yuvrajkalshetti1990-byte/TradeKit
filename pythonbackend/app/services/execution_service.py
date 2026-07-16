@@ -15,6 +15,7 @@ adapter directly.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -435,10 +436,34 @@ class ExecutionService:
             return self._result(False, "LIVE_SYMBOL_UNRESOLVED",
                                 f"Resolver failed ({exc}); no LIVE order constructed.",
                                 {"reason": str(exc)})
-        # Submit both legs. CE first, then PE.
+        # Submit both legs CONCURRENTLY. Was sequential (CE, then PE) — PE waited on CE's
+        # full broker round-trip, so a slow leg-1 ack widened the naked-leg window to
+        # seconds. Firing both together shrinks that window to ~the scheduling gap.
+        # Safe because:
+        #  * the submit/in-flight gate is straddle-group-aware and PROVEN race-safe — it
+        #    excludes a same-group sibling whether or not the sibling's live_orders row
+        #    exists yet at check time (both concurrent orderings pass). See
+        #    tests/test_live7a_t2d_group_gate.py::test_same_group_acknowledged_does_not_block.
+        #  * per-leg correlation_id ({group}_{leg}) keeps the duplicate guard per-leg.
+        #  * the live_orders row is written AFTER the send (in _persist_place_result), so
+        #    neither leg's gate check depends on the other having reserved a row.
+        # return_exceptions=True so a raise in one leg cannot cancel the sibling
+        # mid-flight; an exception is mapped to a FAILED leg → the existing
+        # accepted/failed split + _partial_fail_closed handle it unchanged. Order is
+        # preserved by gather (results[0]=CE, results[1]=PE).
+        raw = await asyncio.gather(*(self._submit_leg(leg) for leg in legs),
+                                   return_exceptions=True)
         results = []
-        for leg in legs:
-            results.append(await self._submit_leg(leg))
+        for leg, r in zip(legs, raw):
+            if isinstance(r, BaseException):
+                logger.error("LIVE_LEG_SUBMIT_EXCEPTION | leg=%s | %s — treated as a "
+                             "failed leg (fail-closed partial policy applies)",
+                             leg.get("leg"), type(r).__name__)
+                results.append({"sent": False, "leg": leg.get("leg"),
+                                "reason": f"SUBMIT_EXCEPTION:{type(r).__name__}",
+                                "status": "FAILED"})
+            else:
+                results.append(r)
         # A leg is ACCEPTED only when it both reached the broker AND was acknowledged.
         # `sent` means "transmitted to the adapter" — a REJECTED / UNKNOWN / blocked
         # leg is NOT accepted. (A submit is never a fill; fills arrive via recon.)
