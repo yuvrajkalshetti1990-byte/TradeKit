@@ -46,6 +46,9 @@ class StartRequest(BaseModel):
 class StopRequest(BaseModel):
     index: str = "NIFTY"
     squareOff: bool = True
+    # Recommendation #2 — explicit, audited override to stop the engine even while a LIVE
+    # position is open (leaves the position unmanaged). Never defaults on.
+    force: bool = False
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -257,6 +260,48 @@ async def strategy_stop(request: StopRequest) -> dict[str, Any]:
             "status": "success",
             "data": {"message": f"Engine not running for {request.index}"},
         }
+
+    # Recommendation #2 (2026-07-16 RCA) — do NOT let an operator stop churn a LIVE
+    # session. While LIVE is the selected mode AND unresolved LIVE exposure exists (open
+    # broker position / pending order / reconciliation-required), refuse the stop:
+    # stopping would leave the real position unmanaged AND the orchestrator would
+    # auto-restart the engine on its next tick (ensure_engine_running), resetting runner
+    # state around the open position — the exact stop→auto-restart churn that orphaned
+    # trades and left a naked leg. Steer the operator to Emergency Stop (freezes new
+    # entries, keeps exits transmittable) or an explicit, audited force. Uses the single
+    # exposure authority (unresolved_live_exposure); no new logic.
+    if request.force:
+        logger.critical(
+            "STRATEGY_STOP_FORCED | index=%s | operator override — LIVE-exposure stop "
+            "guard bypassed; any open position is left unmanaged", request.index)
+    else:
+        try:
+            from app.services.execution_orchestrator import get_selected_mode
+            _live_selected = str(get_selected_mode()).upper() == "LIVE"
+        except Exception:
+            _live_selected = True  # fail-closed: unreadable mode → apply the guard
+        if _live_selected:
+            from app.services.live_preparation import unresolved_live_exposure
+            exposure = await unresolved_live_exposure(idx.value)
+            if exposure.get("blocked"):
+                logger.warning(
+                    "STRATEGY_STOP_REJECTED_LIVE_EXPOSURE | index=%s | reasons=%s | evidence=%s",
+                    request.index, exposure.get("reasons"), exposure.get("evidence"))
+                return {
+                    "status": "rejected",
+                    "message": (
+                        "Cannot stop the engine while a LIVE position is open. Use "
+                        "Emergency Stop to freeze new entries (open positions keep being "
+                        "managed and exits still execute), or close the position first. "
+                        "To override anyway, resend with force=true — this leaves the "
+                        "open position unmanaged."),
+                    "data": {
+                        "engineRunning": True,
+                        "index": request.index,
+                        "reasons": exposure.get("reasons"),
+                        "evidence": exposure.get("evidence"),
+                    },
+                }
 
     await stop_runner(idx, square_off=request.squareOff, shutdown_reason="CLEAN_STOP")
     logger.info(f"Strategy engine stopped for {request.index}")
