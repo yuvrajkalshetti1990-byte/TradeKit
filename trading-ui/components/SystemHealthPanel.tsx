@@ -11,7 +11,7 @@
  * separate truth-of-feed signal and is rendered as its own card/row.
  */
 
-import React from 'react';
+import React, { useState } from 'react';
 import { useMarketHealth, useMarketHealthError } from '@/providers/MarketProvider';
 import { useExecutionMode } from '@/providers/StrategyProvider';
 import { useReadiness } from '@/providers/ValidationProvider';
@@ -216,6 +216,32 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   const readiness = brokerReadiness as unknown as BrokerReadiness | null;
   const liveReadiness = liveRdy as unknown as LiveReadiness | null;
   const execMode = useExecutionMode() as unknown as ExecModeState | null;
+
+  // Operator "Reconcile & Recover" — the ONLY on-demand recovery action. It calls the
+  // backend convergence endpoint (POST /api/v1/live/reconciliation/resolve?recover=true);
+  // the frontend NEVER computes reconciliation. It shows progress and the final
+  // CLEAN/BLOCKED verdict + explicit reason straight from the response. The block can only
+  // lift because broker truth converged server-side — this button cannot force it.
+  const [recovering, setRecovering] = useState(false);
+  const [recoverResult, setRecoverResult] = useState<
+    { clean: boolean; reason?: string; blockingReasons?: string[] } | null>(null);
+  const runReconcileRecover = async () => {
+    if (recovering) return;
+    setRecovering(true);
+    setRecoverResult(null);
+    try {
+      const res = await fetch(
+        `/api/v1/live/reconciliation/resolve?recover=true&index=${encodeURIComponent(indexName)}`,
+        { method: 'POST' });
+      const json = await res.json();
+      const d = (json?.data ?? {}) as { clean?: boolean; reason?: string; blockingReasons?: string[] };
+      setRecoverResult({ clean: d.clean === true, reason: d.reason, blockingReasons: d.blockingReasons });
+    } catch {
+      setRecoverResult({ clean: false, reason: 'REQUEST_FAILED' });
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   // ── Derived statuses for the 8 top-level cards ───────────────────────────
   const sessionOpen = !!health?.marketCalendar?.isSessionOpen;
@@ -712,6 +738,47 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {liveReadiness.blockers!.map((b) => <Badge key={b} text={b} tone="bad" />)}
+                </div>
+              )}
+            </div>
+
+            {/* Operator on-demand recovery. After a MANUAL Zerodha close, this converges
+                TradeKit to fresh broker truth and unblocks entries ONLY IF broker truth
+                agrees. It cannot force a block open — the verdict below is the backend's. */}
+            <div className="mt-4 pt-3 border-t border-gray-700/60">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-gray-200">Reconcile &amp; Recover</div>
+                  <div className="text-[10px] text-gray-500 leading-snug max-w-md">
+                    Converge to fresh broker truth after a manual close. Resolves a
+                    broker-flat orphan and unblocks entries only if broker truth agrees —
+                    never forces the block open.
+                  </div>
+                </div>
+                <button
+                  onClick={runReconcileRecover}
+                  disabled={recovering}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-md border transition-colors whitespace-nowrap ${
+                    recovering
+                      ? 'bg-gray-700 text-gray-400 border-gray-600 cursor-not-allowed'
+                      : 'bg-blue-600/20 text-blue-300 border-blue-600/40 hover:bg-blue-600/30'
+                  }`}
+                >
+                  {recovering ? 'Reconciling…' : 'Reconcile & Recover'}
+                </button>
+              </div>
+              {recoverResult && (
+                <div className={`mt-2 text-[11px] rounded border px-2 py-1.5 ${
+                  recoverResult.clean
+                    ? 'bg-green-600/10 text-green-300 border-green-600/30'
+                    : 'bg-red-600/10 text-red-300 border-red-600/30'
+                }`}>
+                  <span className="font-bold">{recoverResult.clean ? '✓ CLEAN — entries unblocked' : '✗ BLOCKED'}</span>
+                  {!recoverResult.clean && (recoverResult.reason || (recoverResult.blockingReasons?.length ?? 0) > 0) && (
+                    <span className="text-gray-400"> · {recoverResult.reason}
+                      {(recoverResult.blockingReasons?.length ?? 0) > 0
+                        ? ` [${recoverResult.blockingReasons!.join(', ')}]` : ''}</span>
+                  )}
                 </div>
               )}
             </div>
