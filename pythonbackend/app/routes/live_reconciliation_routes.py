@@ -81,3 +81,19 @@ async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY") ->
     from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
     result = await ensure_session_reconciliation_clean(reason="OPERATOR_RESOLVE")
     return {"status": "success", "data": result}
+
+
+@router.post("/adopt-order")
+async def adopt_broker_order(brokerOrderId: str, index: str = "NIFTY") -> dict[str, Any]:
+    """Stage 3B (2026-07-17 RC3) — operator-gated adoption of ONE unknown broker order.
+
+    For a BROKER_ORDER_DB_MISSING surfaced by Reconcile & Recover (an order the operator
+    placed manually at the broker that TradeKit never recorded), record that FILLED order
+    into the DB as an OPERATOR_ADOPTED_MANUAL EXIT leg, book realized P&L from the actual
+    broker fills, and re-reconcile. Explicit, per-order, never automatic. FAILS CLOSED —
+    including ADOPT_CONFLICT_EXISTING_EXIT when the trade already has an exit leg for that
+    option (a tangled/phantom case), which defers to the manual repair. Read-only against
+    the broker (records to the DB only); never places, cancels or squares off."""
+    from app.services.live_lifecycle_runtime import operator_adopt_broker_order
+    result = await operator_adopt_broker_order(broker_order_id=brokerOrderId, index=index)
+    return {"status": "success", "data": result}

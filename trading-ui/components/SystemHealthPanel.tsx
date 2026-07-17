@@ -223,6 +223,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   // CLEAN/BLOCKED verdict + explicit reason straight from the response. The block can only
   // lift because broker truth converged server-side — this button cannot force it.
   const [recovering, setRecovering] = useState(false);
+  const [adopting, setAdopting] = useState<string | null>(null);
   const [recoverResult, setRecoverResult] = useState<
     { clean: boolean; reason?: string; blockingReasons?: string[];
       cancelledOrders?: string[];
@@ -249,6 +250,23 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
       setRecoverResult({ clean: false, reason: 'REQUEST_FAILED' });
     } finally {
       setRecovering(false);
+    }
+  };
+  // Stage 3B — operator-gated per-order adoption of an unknown manual broker order,
+  // then refresh the panel from a fresh recover so the operator sees the new state.
+  const runAdoptOrder = async (brokerOrderId?: string | null) => {
+    if (!brokerOrderId || adopting) return;
+    setAdopting(brokerOrderId);
+    try {
+      await fetch(
+        `/api/v1/live/reconciliation/adopt-order?brokerOrderId=${encodeURIComponent(brokerOrderId)}` +
+        `&index=${encodeURIComponent(indexName)}`,
+        { method: 'POST' });
+    } catch {
+      /* the refresh below surfaces the resulting state */
+    } finally {
+      setAdopting(null);
+      await runReconcileRecover();
     }
   };
 
@@ -803,7 +821,13 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
                           {m.brokerSymbol ? ` · ${m.brokerSymbol}` : ''}
                           {m.brokerOrderId ? ` · order ${m.brokerOrderId}` : ''}
                           {m.recommendedAction ? <span className="text-gray-500"> — {m.recommendedAction}</span> : null}
-                          {m.adoptable ? <span className="ml-1 text-amber-300">(adopt to resolve)</span> : null}
+                          {m.adoptable && m.brokerOrderId ? (
+                            <button
+                              onClick={() => runAdoptOrder(m.brokerOrderId)}
+                              disabled={adopting !== null || recovering}
+                              className="ml-2 px-1.5 py-0.5 rounded border border-amber-500/40 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
+                            >{adopting === m.brokerOrderId ? 'Adopting…' : 'Adopt'}</button>
+                          ) : null}
                         </li>
                       ))}
                     </ul>
