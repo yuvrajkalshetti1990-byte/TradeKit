@@ -234,6 +234,23 @@ class TickProcessor:
 
             tick_price = ce_ltp + pe_ltp
 
+            # LIVE PRICES (display) — always update these three fields. daily_reset never
+            # touches them, so writing them during warmup is race-free. (Moved up from the
+            # "Update LTP" block below so it runs BEFORE the warmup gate.)
+            strike.ce_close = ce_ltp
+            strike.pe_close = pe_ltp
+            strike.close = tick_price
+
+            # WARMUP GATE (WS-parallel-with-backfill). While is_ready_for_market is False,
+            # the WS runs for FAST PRICE DISPLAY ONLY: skip everything below that writes
+            # daily_reset-managed state (session-tick validity, tick_high/low) or evaluates
+            # trading (exits, forced entry). The late daily_reset inside the backfill can
+            # therefore never wipe fresh tick/session-tick state, and no entry/exit path
+            # runs before indicator warmup. Full tick-authority processing resumes the
+            # moment is_ready_for_market flips True (post-backfill, post-daily_reset).
+            if not getattr(self._r.state, "is_ready_for_market", True):
+                continue
+
             # Mark per-leg session validity: a leg must satisfy BOTH:
             #   (a) last_traded_time >= 09:15 IST today (existing Bug #1 guard)
             #   (b) vol_traded_today > 0 (Bug #2 guard)
@@ -440,10 +457,7 @@ class TickProcessor:
                         )
                         self._r._prov_anchor_logged.add(label)
 
-            # Update LTP (tick authority)
-            strike.ce_close = ce_ltp
-            strike.pe_close = pe_ltp
-            strike.close = tick_price
+            # LTP already written above (before the warmup gate).
 
             # Sync current_price for active trades on this strike so MTM P&L is live at tick frequency
             for _trade in self._r.state.active_trades:

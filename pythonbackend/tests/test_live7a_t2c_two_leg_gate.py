@@ -157,7 +157,9 @@ async def test_two_leg_entry_both_legs_pass_after_t2d(db_ready, monkeypatch):
 
     place_calls = [c for c in adapter.calls if not isinstance(c, tuple)]
     # BOTH legs reach the send adapter — group-aware gate allows the sibling leg.
-    assert place_calls == ["NIFTY2662324000CE", "NIFTY2662324000PE"], adapter.calls
+    # Order-independent: the two legs are submitted concurrently (asyncio.gather), so their
+    # arrival order at the adapter is non-deterministic (independent instruments).
+    assert set(place_calls) == {"NIFTY2662324000CE", "NIFTY2662324000PE"}, adapter.calls
     # New contract: after both legs ACK, the strategy trade row is created → accepted.
     assert res.accepted is True and res.order_id == "TID"
 
