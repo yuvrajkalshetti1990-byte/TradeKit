@@ -29,6 +29,11 @@ def _patch(monkeypatch, *, armed, capability, mutation, engaged):
                         lambda: (mutation, None if mutation else "KILL_SWITCH"))
     monkeypatch.setattr("app.adapters.live_kill_switch.is_engaged", lambda: engaged)
     monkeypatch.setattr("app.adapters.zerodha_live_adapter.is_live_execution_available", lambda: True)
+    # Hermetic: readiness scans in-flight live_orders from the DB — stub it so these gate
+    # tests need no DB (they assert transmit-gate logic, not order counts).
+    async def _empty_scan():
+        return {"active_count": 0, "unknown_count": 0, "recon_count": 0}
+    monkeypatch.setattr("app.services.live_lifecycle_runtime.scan_in_flight_live_orders", _empty_scan)
 
 
 _SESSION = dict(token_valid=True, broker_session_ready=True, broker_validation_recent=True)
