@@ -87,7 +87,10 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
         return {"action": "skip", "reason": "no_live_orders"}
 
     entry = [o for o in orders if _intent_of(o) == "ENTRY"]
-    exits = [o for o in orders if _intent_of(o) == "EXIT"]
+    # A CANCELLED exit order is superseded (e.g. by a bounded-lifecycle reprice) and must
+    # not count toward "both legs filled" — only the live exit lineage per leg does.
+    exits = [o for o in orders if _intent_of(o) == "EXIT"
+             and str(o.get("status") or "").upper() != "CANCELLED"]
     actions: list[str] = []
 
     # ── ENTRY confirmation: lock entry price to combined broker fill average ──────
@@ -108,9 +111,72 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
         if filled:
             await _book_live_close(runner, trade, entry, exits, exit_summaries)
             actions.append("exit_booked")
+        else:
+            # Bounded automatic exit lifecycle (layer 2): a still-working exit leg past
+            # the stuck timeout is cancelled + repriced (or escalated) by ExecutionService
+            # — the single execution boundary. Detection only lives here; all broker
+            # mutation stays behind ExecutionService + the existing gated primitives.
+            actions.extend(await _recover_stuck_exit_legs(runner, trade, exits))
 
     return {"action": "reconciled", "trade_id": trade.trade_id, "did": actions} if actions \
         else {"action": "noop", "trade_id": trade.trade_id}
+
+
+# Detection threshold: an exit leg non-terminal longer than this is "stuck" and handed
+# to the actuator (ExecutionService). The DETECTOR owns this timeout; the actuator owns
+# the reprice/cancel budget. Kept here so live_fill_bridge needs no execution_service
+# import (avoids an import cycle in the LIVE-execution package).
+_EXIT_LEG_STUCK_SEC = 20
+
+# Per-live_order in-progress guard so the 4s poller cannot double-fire a stuck-leg
+# recovery while a prior cancel→confirm→replace cycle (with its bounded waits) is running.
+_stuck_leg_inflight: set[Any] = set()
+
+
+def _order_age_sec(o: dict[str, Any]) -> float | None:
+    ts = o.get("acknowledged_at") or o.get("created_at")
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+        return (now - dt).total_seconds()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _recover_stuck_exit_legs(runner: Any, trade: Any,
+                                   exits: list[dict[str, Any]]) -> list[str]:
+    """For each non-terminal exit leg older than the stuck timeout, delegate the bounded
+    cancel→confirm→reprice/escalate to the runner's ExecutionService — the SINGLE execution
+    boundary (no new instance, no execution_service import here). Idempotent + guarded;
+    never raises."""
+    from app.services.live_fill_pnl import live_order_fill_summary
+    svc = getattr(runner, "execution_service", None)
+    if svc is None:  # no execution boundary available → detection is a no-op, never a crash
+        return []
+    acted: list[str] = []
+    for o in exits:
+        try:
+            summ = await live_order_fill_summary(o["id"])
+            if summ.get("status") == "FILLED":
+                continue
+            age = _order_age_sec(o)
+            if age is None or age < _EXIT_LEG_STUCK_SEC:
+                continue
+            lid = o.get("id")
+            if lid in _stuck_leg_inflight:
+                continue
+            _stuck_leg_inflight.add(lid)
+            try:
+                res = await svc.resolve_stuck_exit_leg(trade, o)
+                acted.append(f"stuck_exit:{res.get('action')}")
+            finally:
+                _stuck_leg_inflight.discard(lid)
+        except Exception as exc:  # noqa: BLE001 — recovery must never crash the poller
+            logger.warning("STUCK_EXIT_RECOVER_ERROR | order=%s | %s",
+                           o.get("id"), type(exc).__name__)
+    return acted
 
 
 async def _book_live_close(runner: Any, trade: Any, entry: list[dict[str, Any]],
