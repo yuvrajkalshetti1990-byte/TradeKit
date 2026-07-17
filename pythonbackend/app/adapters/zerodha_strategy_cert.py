@@ -140,14 +140,23 @@ def _validate_side_phase(
 def _validate_price_phase(
     leg: dict[str, Any], *, ce_close: float | None, pe_close: float | None
 ) -> dict[str, Any]:
-    """Phase 6 — price authority: CE uses ce_close, PE uses pe_close; never synthetic."""
+    """Phase 6 — price authority: CE uses ce_close, PE uses pe_close; never synthetic.
+    ENTRY legs price AT the per-leg LTP. EXIT legs price the LTP-derived *marketable*
+    limit (RC1 — crosses the spread so a close actually fills); still sourced from the
+    correct per-leg close, never the synthetic straddle."""
+    from app.services.execution_service import _DEFAULT_TICK, _marketable_exit_price
     opt = leg.get("leg", "")
     limit_price = leg.get("limit_price")
-    expected    = ce_close if opt == "CE" else pe_close
+    ltp = ce_close if opt == "CE" else pe_close
+    is_exit = str(leg.get("intent", "")).upper() == "EXIT"
+    expected = (_marketable_exit_price(ltp, leg.get("side", ""), _DEFAULT_TICK)
+                if is_exit and ltp is not None else ltp)
     return {
         "legType":       opt,
         "price":         limit_price,
         "priceSource":   "ce_close" if opt == "CE" else "pe_close",
+        "ltp":           ltp,
+        "marketableExit": is_exit,
         "expectedPrice": expected,
         "neverSynthetic": True,   # _build_live_legs uses per-leg close, not straddle sum
         "passed":        (limit_price == expected),

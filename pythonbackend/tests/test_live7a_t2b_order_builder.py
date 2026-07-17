@@ -78,8 +78,15 @@ def test_two_leg_payload_matrix(monkeypatch, intent, is_long, exp_side):
     # qty = lots × lot_size (long.lots=6, short.lots=2, lot_size=65)
     expected_qty = (6 if is_long else 2) * 65
     assert ce["qty"] == expected_qty and pe["qty"] == expected_qty
-    # per-leg LTP, never synthetic straddle
-    assert ce["limit_price"] == 210.0 and pe["limit_price"] == 190.0
+    # per-leg LTP, never synthetic straddle. ENTRY prices AT the leg LTP; EXIT
+    # prices the LTP-derived *marketable* limit (RC1 — crosses the spread so a
+    # close actually fills), still sourced from the correct per-leg close.
+    if intent == "EXIT":
+        from app.services.execution_service import _DEFAULT_TICK, _marketable_exit_price
+        assert ce["limit_price"] == _marketable_exit_price(210.0, exp_side, _DEFAULT_TICK)
+        assert pe["limit_price"] == _marketable_exit_price(190.0, exp_side, _DEFAULT_TICK)
+    else:
+        assert ce["limit_price"] == 210.0 and pe["limit_price"] == 190.0
     assert ce["order_type"] == "LIMIT" and ce["product"] == "MIS"
 
 
