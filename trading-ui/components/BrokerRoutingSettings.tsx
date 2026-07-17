@@ -1,6 +1,7 @@
 'use client'
 
 import { usePolling } from '@/hooks/usePolling';
+import { useAuthRefresh } from '@/providers/AuthProvider';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   deleteBrokerAccount, getBrokerAccountsRaw, getBrokerRoutingRaw, getExecutionArmRaw,
@@ -255,6 +256,9 @@ const ModeToggle = ({ value }: { value: Mode }) => (
 );
 
 const BrokerRoutingSettings = () => {
+  // Refresh /auth/status immediately after a Zerodha token exchange so the connection
+  // status reflects at once instead of on the next auth poll.
+  const refreshAuth = useAuthRefresh();
   const [routing, setRouting] = useState<Routing | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
@@ -422,6 +426,7 @@ const BrokerRoutingSettings = () => {
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Token exchange failed');
       const d = json.data;
+      refreshAuth();   // reflect Zerodha connection immediately, not on the next poll
       setAccountMsg(
         d?.tokenStatus === 'VALID'
           ? `✅ Zerodha token VALID — profile linked`

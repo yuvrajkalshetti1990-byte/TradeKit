@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
+import { useAuthRefresh } from '@/providers/AuthProvider';
 import {
   getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw,
   setEmergencyStop as apiSetEmergencyStop, setExecutionMode, setFyersToken,
@@ -65,6 +66,9 @@ const StartupOrchestrator = ({
   const [manualSaving, setManualSaving]             = useState(false);
   const [authMsg, setAuthMsg]                       = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
+  // Force an immediate /auth/status refetch the moment a login/token action succeeds,
+  // so the connection status reflects near-instantly instead of on the next auth poll.
+  const refreshAuth = useAuthRefresh();
 
   // Execution Mode state — sourced exclusively from the backend
   const [execMode, setExecMode] = useState<ExecutionModeState | null>(null);
@@ -161,6 +165,7 @@ const StartupOrchestrator = ({
           if (t.valid) {
             stopPoll();
             setWaitingForCallback(false);
+            refreshAuth();   // reflect the connection immediately, not on the next poll
             setAuthMsg({ type: 'success', text: '✓ Fyers connected! Starting engine…' });
             setTimeout(() => startEngine(), 800);
           }
@@ -181,6 +186,7 @@ const StartupOrchestrator = ({
       const res  = await setFyersToken({ access_token: t });
       const data = await res.json();
       if (data.status === 'success') {
+        refreshAuth();   // reflect the connection immediately, not on the next poll
         setAuthMsg({ type: 'success', text: '✓ Token verified! Starting engine…' });
         setManualToken('');
         setShowManualPaste(false);
