@@ -17,9 +17,40 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+# RC1 — EXIT legs must cross the spread so a risk-reducing close actually fills.
+# A passive LIMIT at LTP can rest unfilled when the option ticks away, leaving a
+# naked leg AND a stale resting order that can fill late and re-open the opposite
+# position (2026-07-17 S3 incident). The exit LIMIT is therefore made marketable:
+# priced past LTP by the DEEPER of a % of LTP or a min-tick floor, tick-aligned
+# toward the fill side. ENTRIES are unaffected (an unfilled entry is harmless).
+# NOTE: this bounds slippage, not fill certainty — an intrabar spike larger than
+# the buffer can still miss; the complete backstop is a fill-timeout escalation
+# (deferred Stage 2). Tunable here (1-line + redeploy); intentionally NOT wired
+# into the fail-closed 4-field live_risk_config, where a missing field blocks LIVE.
+_EXIT_MARKETABLE_PCT = 0.03        # cross at least 3% of LTP …
+_EXIT_MARKETABLE_MIN_TICKS = 15    # … or 15 ticks, whichever is deeper
+_DEFAULT_TICK = 0.05               # NSE options tick
+
+
+def _marketable_exit_price(ltp: float, side: str, tick: float = _DEFAULT_TICK) -> float:
+    """Cross-the-spread LIMIT price for an EXIT leg. BUY-to-close → above LTP
+    (aligned UP); SELL-to-close → below LTP (aligned DOWN, floored at one tick).
+    Buffer = max(pct·LTP, min_ticks·tick). Returns LTP unchanged for a non-positive
+    LTP — the downstream LIMIT-price gate rejects that as BAD_LIMIT_PRICE."""
+    eff_tick = tick if tick and tick > 0 else _DEFAULT_TICK
+    if not isinstance(ltp, (int, float)) or ltp <= 0:
+        return ltp
+    buf = max(_EXIT_MARKETABLE_PCT * ltp, _EXIT_MARKETABLE_MIN_TICKS * eff_tick)
+    if str(side).upper() == "BUY":
+        return round(math.ceil((ltp + buf) / eff_tick) * eff_tick, 2)
+    proposed = math.floor((ltp - buf) / eff_tick) * eff_tick
+    return round(proposed if proposed > 0 else eff_tick, 2)
 
 
 # LIVE-14 — translate readiness blockers (UNKNOWN_*/NOT_READY_*) into explicit
@@ -306,6 +337,15 @@ class ExecutionService:
         for leg, price in (("CE", getattr(strike, "ce_close", None)),
                            ("PE", getattr(strike, "pe_close", None))):
             ref = self._resolve_instrument(leg, strike_price)
+            # RC1 — an EXIT must actually close: price the LIMIT past LTP so it
+            # crosses the spread and fills, rather than resting as a passive limit
+            # that leaves a naked leg / stale order. ENTRY keeps LIMIT @ LTP. The
+            # recorded exit P&L still comes from the real broker fill (the poller),
+            # never this limit ceiling — so parity/PAPER/replay are unaffected.
+            limit_price = price
+            if is_exit and price is not None:
+                tick = float(getattr(ref, "tick_size", 0) or _DEFAULT_TICK)
+                limit_price = _marketable_exit_price(price, side, tick)
             if is_exit and exit_qty_by_leg and int(exit_qty_by_leg.get(leg, 0)) > 0:
                 # EXIT closes EXACTLY the opened quantity (broker-fill truth of what this
                 # position holds) — never a recompute. This is the invariant that keeps
@@ -327,7 +367,7 @@ class ExecutionService:
             legs.append({
                 "broker_symbol": ref.tradingsymbol,
                 "side": side, "qty": qty, "product": "MIS", "order_type": "LIMIT",
-                "limit_price": price, "leg": leg, "intent": intent,
+                "limit_price": limit_price, "leg": leg, "intent": intent,
                 "lots": lots,
                 "straddle_group_id": group_id,
                 # LIVE-24 (24B): the ONE execution_id shared by both legs of this
