@@ -37,20 +37,63 @@ _EXIT_MARKETABLE_PCT = 0.03        # cross at least 3% of LTP …
 _EXIT_MARKETABLE_MIN_TICKS = 15    # … or 15 ticks, whichever is deeper
 _DEFAULT_TICK = 0.05               # NSE options tick
 
+# Bounded automatic exit lifecycle (2026-07-17 S3 RC — layer 2: prevent(#83) →
+# auto-recover(here) → operator(#84)). A stuck exit leg (still working past the
+# timeout — the timeout lives in live_fill_bridge, the DETECTOR) is cancelled,
+# broker-confirmed terminal, then the REMAINING qty is replaced at a WIDER
+# marketable buffer, up to a bounded number of attempts; then it fails closed to
+# RECONCILIATION_REQUIRED. Actuator constants (module constants, not the fail-closed
+# risk store — #83 precedent).
+_EXIT_MAX_REPRICE = 2              # cancel→replace cycles before terminal fail-closed
+_EXIT_REPRICE_PCT_LADDER = (0.03, 0.06, 0.10)  # buffer by attempt index (initial, 1, 2)
+_CANCEL_CONFIRM_ATTEMPTS = 3       # broker re-fetches to confirm a cancel terminal
+_CANCEL_CONFIRM_INTERVAL_S = 3.0
+_ORDER_TERMINAL_STATES = frozenset({"CANCELLED", "REJECTED", "EXPIRED"})
 
-def _marketable_exit_price(ltp: float, side: str, tick: float = _DEFAULT_TICK) -> float:
+
+def _marketable_exit_price(ltp: float, side: str, tick: float = _DEFAULT_TICK,
+                           pct: float = _EXIT_MARKETABLE_PCT) -> float:
     """Cross-the-spread LIMIT price for an EXIT leg. BUY-to-close → above LTP
     (aligned UP); SELL-to-close → below LTP (aligned DOWN, floored at one tick).
-    Buffer = max(pct·LTP, min_ticks·tick). Returns LTP unchanged for a non-positive
-    LTP — the downstream LIMIT-price gate rejects that as BAD_LIMIT_PRICE."""
+    Buffer = max(pct·LTP, min_ticks·tick); ``pct`` widens on each reprice attempt.
+    Returns LTP unchanged for a non-positive LTP — the downstream LIMIT-price gate
+    rejects that as BAD_LIMIT_PRICE."""
     eff_tick = tick if tick and tick > 0 else _DEFAULT_TICK
     if not isinstance(ltp, (int, float)) or ltp <= 0:
         return ltp
-    buf = max(_EXIT_MARKETABLE_PCT * ltp, _EXIT_MARKETABLE_MIN_TICKS * eff_tick)
+    buf = max(pct * ltp, _EXIT_MARKETABLE_MIN_TICKS * eff_tick)
     if str(side).upper() == "BUY":
         return round(math.ceil((ltp + buf) / eff_tick) * eff_tick, 2)
     proposed = math.floor((ltp - buf) / eff_tick) * eff_tick
     return round(proposed if proposed > 0 else eff_tick, 2)
+
+
+# ── Bounded-exit-lifecycle default collaborators (injection seams for tests) ──
+async def _default_cancel_live_order(*, broker_order_id: str) -> dict[str, Any]:
+    from app.services.live_execution_service import cancel_live_order
+    return await cancel_live_order(broker_order_id=broker_order_id)
+
+
+async def _default_sync_order(live_order_id: Any) -> dict[str, Any]:
+    from app.services.live_order_sync import sync_order_status_from_broker
+    from app.adapters.zerodha_readonly import get_readonly_zerodha_creds
+    creds = get_readonly_zerodha_creds()
+    if not creds:
+        return {"result": "BLOCKED", "reason": "NO_CREDS"}
+    api_key, access_token = creds
+    return await sync_order_status_from_broker(
+        live_order_id, api_key=api_key, access_token=access_token)
+
+
+def _event_meta(event: dict[str, Any]) -> dict[str, Any]:
+    import json
+    m = event.get("meta")
+    if isinstance(m, dict):
+        return m
+    try:
+        return json.loads(m) if m else {}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 # LIVE-14 — translate readiness blockers (UNKNOWN_*/NOT_READY_*) into explicit
@@ -222,6 +265,146 @@ class ExecutionService:
         from app.services.live_readiness import evaluate_exit_readiness
         verdict = await evaluate_exit_readiness()
         return bool(verdict.get("exitReady")), list(verdict.get("blockers", []))
+
+    # ── Bounded automatic exit lifecycle (stuck-leg corrective recovery) ────────
+    async def resolve_stuck_exit_leg(
+        self, trade: Any, leg_order: dict[str, Any], *,
+        cancel_fn: Any = None, sync_fn: Any = None,
+        readiness_fn: Any = None, submit_fn: Any = None,
+    ) -> dict[str, Any]:
+        """Corrective recovery of ONE stuck LIVE exit leg (layer 2: prevent(#83) →
+        auto-recover(here) → operator(#84)). Cancel the working order, broker-confirm it
+        terminal, then replace the REMAINING qty at a wider marketable buffer — bounded by
+        _EXIT_MAX_REPRICE, else fail closed to RECONCILIATION_REQUIRED. Reuses the existing
+        gated primitives (cancel_live_order, _submit_leg with intent=EXIT,
+        sync_order_status_from_broker) and the established EXIT readiness gate — no gate
+        weakened, no parallel path.
+
+        INVARIANT: never submit a replacement until the prior order is broker-confirmed
+        terminal with a known filled_qty; replace only (requested − filled). Any UNKNOWN /
+        fetch failure / unconfirmed cancel / exhausted attempts → escalate, never resubmit.
+        Injection seams keep it fully offline in tests."""
+        from db.live_models import (
+            get_trade_execution_id, get_execution_events, emit_execution_event,
+        )
+        trade_id = getattr(trade, "trade_id", None)
+        boid = leg_order.get("broker_order_id")
+        symbol = str(leg_order.get("broker_symbol") or "")
+        live_order_id = leg_order.get("id")
+        exit_side = str(leg_order.get("order_side") or leg_order.get("side") or "").upper()
+        execution_id = await get_trade_execution_id(trade_id) if trade_id else None
+
+        # Attempt budget from the LIVE-24 timeline (no schema change — the approved
+        # structured-event mechanism).
+        events = await get_execution_events(execution_id) if execution_id else []
+        attempts = sum(
+            1 for e in events if e.get("event_type") == "EXIT_REPRICE_ATTEMPT"
+            and str(_event_meta(e).get("brokerSymbol")) == symbol)
+        if attempts >= _EXIT_MAX_REPRICE:
+            return await self._escalate_stuck_exit(symbol, boid, "MAX_REPRICE_EXHAUSTED")
+        if not boid:
+            return await self._escalate_stuck_exit(symbol, boid, "NO_BROKER_ORDER_ID")
+
+        # RESTART-BOUND INVARIANT: record the attempt on the LIVE-24 timeline (committed to
+        # DB) BEFORE any broker mutation. The retry budget is reconstructed from these
+        # persisted events keyed by the trade's persisted execution_id, so a restart at ANY
+        # point in the cancel→confirm→replace cycle can never lose an attempt — reprices are
+        # STRICTLY bounded by _EXIT_MAX_REPRICE regardless of restart timing (an attempt that
+        # a restart interrupts still counts, which only bounds tighter → escalate, never loop).
+        new_attempt = attempts + 1
+        await emit_execution_event(execution_id, "EXIT_REPRICE_ATTEMPT", {
+            "attempt": new_attempt, "priorBrokerOrderId": boid, "brokerSymbol": symbol,
+        }, unique=False)
+
+        # 1) Cancel the working order (existing gated primitive).
+        cres = await (cancel_fn or _default_cancel_live_order)(broker_order_id=boid)
+        if not cres.get("sent"):
+            return await self._escalate_stuck_exit(
+                symbol, boid, f"CANCEL_REFUSED:{cres.get('reason')}")
+
+        # 2) Broker-confirm terminal + read filled_qty (bounded).
+        confirmed = await self._confirm_cancel_terminal(live_order_id, trade_id, sync_fn=sync_fn)
+        status, filled = confirmed.get("status"), confirmed.get("filled_qty")
+        if status == "FILLED":  # cancel lost the race — leg is filled; let the bridge book.
+            return {"action": "filled_during_cancel", "brokerOrderId": boid, "symbol": symbol}
+        if status not in _ORDER_TERMINAL_STATES or filled is None:  # UNKNOWN/unconfirmed
+            return await self._escalate_stuck_exit(symbol, boid, f"CANCEL_UNCONFIRMED:{status}")
+
+        # 3) Remaining qty — INVARIANT: only after confirmed terminal, only the remainder.
+        remaining = int(leg_order.get("requested_qty") or 0) - int(filled or 0)
+        if remaining <= 0:  # fully filled before the cancel landed → nothing to replace.
+            return {"action": "already_flat", "brokerOrderId": boid, "symbol": symbol}
+
+        # 4) Inherit the established EXIT readiness gate (kill switch / broker session /
+        #    capability-while-position-open per the orchestrator invariant). A genuine
+        #    safety block → escalate, never force.
+        ok, blockers = await (readiness_fn or self._exit_readiness_ok)()
+        if not ok:
+            return await self._escalate_stuck_exit(symbol, boid, f"EXIT_NOT_READY:{blockers}")
+
+        # 5) Build + submit the replacement (remaining qty, wider marketable buffer, EXIT
+        #    intent → inherits every exit gate incl. the phantom-exit proof).
+        pct = _EXIT_REPRICE_PCT_LADDER[min(new_attempt, len(_EXIT_REPRICE_PCT_LADDER) - 1)]
+        leg = "CE" if symbol.upper().endswith("CE") else "PE"
+        strike = self._runner.strikes.get(getattr(trade, "strike_label", None))
+        ltp = getattr(strike, "ce_close" if leg == "CE" else "pe_close", None)
+        limit_price = _marketable_exit_price(ltp, exit_side, _DEFAULT_TICK, pct) if ltp else ltp
+        group_id = f"SR_EXIT_REPRICE{new_attempt}_{leg}_{boid}"
+        replacement = {
+            "broker_symbol": symbol, "side": exit_side, "qty": remaining,
+            "product": "MIS", "order_type": "LIMIT", "limit_price": limit_price,
+            "leg": leg, "intent": "EXIT", "straddle_group_id": group_id,
+            "correlation_id": f"{group_id}_{leg}", "execution_id": execution_id,
+        }
+        sres = await (submit_fn or self._submit_leg)(replacement)
+        if not (sres.get("sent") and str(sres.get("status", "")).upper()
+                not in ("REJECTED", "FAILED")):
+            return await self._escalate_stuck_exit(
+                symbol, boid, f"REPLACE_BLOCKED:{sres.get('reason') or sres.get('status')}")
+
+        logger.warning(
+            "EXIT_LEG_REPRICED | trade=%s | leg=%s | attempt=%d | remaining=%d | "
+            "priorOrder=%s | newLimit=%s",
+            trade_id, leg, new_attempt, remaining, boid, limit_price)
+        return {"action": "repriced", "attempt": new_attempt, "remainingQty": remaining,
+                "brokerSymbol": symbol, "newLimitPrice": limit_price}
+
+    async def _confirm_cancel_terminal(
+        self, live_order_id: Any, trade_id: Any, *, sync_fn: Any = None,
+    ) -> dict[str, Any]:
+        """Bounded broker re-fetch until the order is terminal. Returns {status,
+        filled_qty}. UNKNOWN / unconfirmed within the window → filled_qty=None so the
+        caller fails closed and never replaces."""
+        from db.live_models import get_live_orders_for_trade
+        _sync = sync_fn or _default_sync_order
+        status = None
+        for i in range(_CANCEL_CONFIRM_ATTEMPTS):
+            await _sync(live_order_id)
+            row = next((o for o in await get_live_orders_for_trade(trade_id)
+                        if o.get("id") == live_order_id), None)
+            if row is not None:
+                status = str(row.get("status") or "").upper()
+                if status == "FILLED" or status in _ORDER_TERMINAL_STATES:
+                    return {"status": status, "filled_qty": int(row.get("filled_qty") or 0)}
+            if i + 1 < _CANCEL_CONFIRM_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_CONFIRM_INTERVAL_S)
+        return {"status": status, "filled_qty": None}
+
+    async def _escalate_stuck_exit(self, symbol: str, boid: Any, reason: str) -> dict[str, Any]:
+        """Terminal fail-closed: persist RECONCILIATION_REQUIRED (blocks new LIVE entries,
+        routes the operator to Reconcile & Recover / Adopt) + emit LIVE_EXIT_LEG_UNRESOLVED.
+        Never resubmits."""
+        try:
+            from app.adapters.live_reconciliation import mark_manual_intervention_required
+            await mark_manual_intervention_required(
+                f"LIVE_EXIT_LEG_UNRESOLVED:{reason} symbol={symbol} order={boid}")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("STUCK_EXIT_ESCALATE_PERSIST_FAILED | %s", type(exc).__name__)
+        logger.critical(
+            "LIVE_EXIT_LEG_UNRESOLVED | symbol=%s | order=%s | reason=%s — automation "
+            "stopped, RECONCILIATION_REQUIRED; operator recovery required",
+            symbol, boid, reason)
+        return {"action": "escalated", "reason": reason, "symbol": symbol, "brokerOrderId": boid}
 
     def _result(self, accepted: bool, code: str, message: str, raw: dict | None = None) -> Any:
         # Same OrderResult type the PaperExecutionAdapter returns (models, not

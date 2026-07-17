@@ -212,6 +212,36 @@ def _arm_live(reason: str) -> None:
         logger.warning("EXEC_KILLSWITCH_DISENGAGE_FAILED | %s", type(exc).__name__)
 
 
+def _standdown_decision(*, technical_ready: bool, has_blocking_failure: bool,
+                        has_open_position: bool) -> str:
+    """Pure decision for the auto-prep stand-down (2026-07-17 S3 root-cause fix).
+
+    Returns one of ARM / STANDDOWN_KILL / DEFER_OPEN_POSITION / STANDDOWN_SOFT.
+
+    The established invariant (see set_emergency_stop) is that LIVE EXITS must remain
+    transmittable so an open position can always be flattened — capability/arm must not be
+    disarmed in a way that blocks exits. A SOFT technical-not-ready tick (waiting on
+    market-data / day-open, no hard failure) used to disarm capability/arm unconditionally,
+    which blocked exits mid-session — including the very SL/target/corrective exit meant to
+    reduce exposure (on 2026-07-17 capability+arm were auto-disabled at 14:15:24 while the
+    CE exit leg was still working). So:
+      - technical_ready                         → ARM
+      - hard blocking failure                   → STANDDOWN_KILL (kill switch; exits blocked
+                                                   too, correctly — transmit is unsafe)
+      - soft not-ready WITH an open position    → DEFER_OPEN_POSITION (keep capability/arm
+                                                   ARMED so exits transmit; entries stay
+                                                   blocked by entry-grade readiness)
+      - soft not-ready, no open position        → STANDDOWN_SOFT (nothing to protect)
+    """
+    if technical_ready:
+        return "ARM"
+    if has_blocking_failure:
+        return "STANDDOWN_KILL"
+    if has_open_position:
+        return "DEFER_OPEN_POSITION"
+    return "STANDDOWN_SOFT"
+
+
 def _stand_down_live(reason: str, *, engage_kill_switch: bool = True) -> None:
     """Disarm capability + arm and (optionally) engage the kill switch. The default
     safe posture whenever LIVE is not selected-and-ready. Idempotent; never raises."""
@@ -460,14 +490,29 @@ async def _evaluate_inner(index: str | None) -> dict[str, Any]:
 
     # 3c. Drive the enforcement services from technical readiness (everything except
     #     capability/arm/kill-switch, which the orchestrator owns).
-    if report["technical_ready"]:
+    decision = _standdown_decision(
+        technical_ready=report["technical_ready"],
+        has_blocking_failure=report["has_blocking_failure"],
+        has_open_position=prep.has_active_positions(idx))
+    if decision == "ARM":
         _arm_live("orchestrator auto-prep: technical prerequisites healthy")
-    else:
-        # Not technically ready → keep LIVE stood down, but DO NOT engage the kill
-        # switch aggressively mid-session if we are only waiting on market/day-open;
-        # engage it when a real prerequisite failed.
-        _stand_down_live("technical prerequisites not ready",
-                         engage_kill_switch=report["has_blocking_failure"])
+    elif decision == "STANDDOWN_KILL":
+        # A real prerequisite FAILED (broker/session-level) → full stand-down incl. the
+        # kill switch. Exits are blocked too and must be — the order cannot be safely
+        # transmitted. Genuine-safety case, never relaxed.
+        _stand_down_live("technical prerequisites not ready", engage_kill_switch=True)
+    elif decision == "DEFER_OPEN_POSITION":
+        # SOFT not-ready with a real open LIVE position: keep capability/arm ARMED so the
+        # position's exit — including the bounded-lifecycle corrective auto-recovery — can
+        # transmit (mirrors the Emergency-Stop invariant). New ENTRIES stay blocked by the
+        # entry-grade readiness verdict below, so this cannot open a new position. See
+        # _standdown_decision for the full rationale (2026-07-17 S3 root cause).
+        logger.warning(
+            "EXEC_STANDDOWN_DEFERRED_OPEN_POSITION | idx=%s | soft not-ready with an open "
+            "LIVE position — keeping capability/arm ARMED so exits stay transmittable "
+            "(new entries remain blocked by readiness)", idx)
+    else:  # STANDDOWN_SOFT — no open position to protect; stand down without the kill switch.
+        _stand_down_live("technical prerequisites not ready", engage_kill_switch=False)
 
     # 3d. Final readiness verdict (capability/arm/kill-switch now reflect 3c).
     from app.services.live_readiness import evaluate_live_readiness
