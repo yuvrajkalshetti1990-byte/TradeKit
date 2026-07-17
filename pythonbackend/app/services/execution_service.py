@@ -305,6 +305,17 @@ class ExecutionService:
         if not boid:
             return await self._escalate_stuck_exit(symbol, boid, "NO_BROKER_ORDER_ID")
 
+        # RESTART-BOUND INVARIANT: record the attempt on the LIVE-24 timeline (committed to
+        # DB) BEFORE any broker mutation. The retry budget is reconstructed from these
+        # persisted events keyed by the trade's persisted execution_id, so a restart at ANY
+        # point in the cancel→confirm→replace cycle can never lose an attempt — reprices are
+        # STRICTLY bounded by _EXIT_MAX_REPRICE regardless of restart timing (an attempt that
+        # a restart interrupts still counts, which only bounds tighter → escalate, never loop).
+        new_attempt = attempts + 1
+        await emit_execution_event(execution_id, "EXIT_REPRICE_ATTEMPT", {
+            "attempt": new_attempt, "priorBrokerOrderId": boid, "brokerSymbol": symbol,
+        }, unique=False)
+
         # 1) Cancel the working order (existing gated primitive).
         cres = await (cancel_fn or _default_cancel_live_order)(broker_order_id=boid)
         if not cres.get("sent"):
@@ -333,7 +344,6 @@ class ExecutionService:
 
         # 5) Build + submit the replacement (remaining qty, wider marketable buffer, EXIT
         #    intent → inherits every exit gate incl. the phantom-exit proof).
-        new_attempt = attempts + 1
         pct = _EXIT_REPRICE_PCT_LADDER[min(new_attempt, len(_EXIT_REPRICE_PCT_LADDER) - 1)]
         leg = "CE" if symbol.upper().endswith("CE") else "PE"
         strike = self._runner.strikes.get(getattr(trade, "strike_label", None))
@@ -352,11 +362,6 @@ class ExecutionService:
             return await self._escalate_stuck_exit(
                 symbol, boid, f"REPLACE_BLOCKED:{sres.get('reason') or sres.get('status')}")
 
-        # 6) Record the attempt on the LIVE-24 timeline (attempt-count source of truth).
-        await emit_execution_event(execution_id, "EXIT_REPRICE_ATTEMPT", {
-            "attempt": new_attempt, "priorBrokerOrderId": boid, "brokerSymbol": symbol,
-            "remainingQty": remaining, "newLimitPrice": limit_price, "bufferPct": pct,
-        }, unique=False)
         logger.warning(
             "EXIT_LEG_REPRICED | trade=%s | leg=%s | attempt=%d | remaining=%d | "
             "priorOrder=%s | newLimit=%s",

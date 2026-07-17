@@ -50,11 +50,14 @@ def _fast_and_db(monkeypatch):
     # LIVE-24 + trade DB helpers (overridable per test)
     monkeypatch.setattr("db.live_models.get_trade_execution_id",
                         _afn(lambda tid: "EID"))
-    monkeypatch.setattr("db.live_models.get_execution_events", _afn(lambda eid: []))
     emitted = []
     async def _emit(eid, etype, meta, unique=True):
         emitted.append({"event_type": etype, "meta": meta})
     monkeypatch.setattr("db.live_models.emit_execution_event", _emit)
+    # get_execution_events returns the PERSISTED (committed) view — what a fresh process
+    # sees after a restart. Making it reflect `emitted` lets the restart-bound tests prove
+    # attempts accumulate across calls and hard-stop at the budget.
+    monkeypatch.setattr("db.live_models.get_execution_events", _afn(lambda eid: list(emitted)))
     # escalation persistence — record, no broker/DB
     marks = []
     async def _mark(reason, **kw):
@@ -207,3 +210,35 @@ async def test_c_second_attempt_uses_wider_buffer(monkeypatch, _fast_and_db):
     assert out["attempt"] == 2
     # attempt 2 buffer (6%) → price further above LTP than attempt 1 (3%) would be
     assert submit.calls[0]["limit_price"] >= 200.0 * 1.06
+
+
+# ── RESTART BOUND: the count survives restart and hard-stops at the budget ────
+@pytest.mark.asyncio
+async def test_restart_attempts_accumulate_and_bound(monkeypatch, _fast_and_db):
+    """Each resolve call is a fresh detection — exactly what a restart produces (the leg is
+    still stuck, the count is reconstructed from PERSISTED events). Attempts accumulate and
+    hard-stop at _EXIT_MAX_REPRICE; a restart can neither reset the count nor exceed it."""
+    _confirm_returns(monkeypatch, "CANCELLED", 0)
+    svc, trade, leg = _svc(), _trade(), _leg()
+    kw = dict(sync_fn=_afn(lambda x: {}), readiness_fn=_ok_ready())
+    r1 = await svc.resolve_stuck_exit_leg(trade, leg, cancel_fn=_cancel_ok(), submit_fn=_submit_ok(), **kw)
+    r2 = await svc.resolve_stuck_exit_leg(trade, leg, cancel_fn=_cancel_ok(), submit_fn=_submit_ok(), **kw)
+    r3 = await svc.resolve_stuck_exit_leg(trade, leg, cancel_fn=_cancel_ok(), submit_fn=_submit_ok(), **kw)
+    assert (r1["action"], r1["attempt"]) == ("repriced", 1)
+    assert (r2["action"], r2["attempt"]) == ("repriced", 2)
+    assert r3["action"] == "escalated" and r3["reason"] == "MAX_REPRICE_EXHAUSTED"
+    n = sum(1 for e in _fast_and_db["emitted"] if e["event_type"] == "EXIT_REPRICE_ATTEMPT")
+    assert n == _EXIT_MAX_REPRICE                         # never more than the budget
+
+
+@pytest.mark.asyncio
+async def test_attempt_recorded_before_broker_mutation(monkeypatch, _fast_and_db):
+    """The attempt is persisted BEFORE the broker cancel, so an attempt a restart interrupts
+    (here a refused cancel) is still counted — the budget cannot be circumvented by timing."""
+    submit = _submit_ok()
+    cancel_no = _afn(lambda *, broker_order_id: {"sent": False, "reason": "KILL_SWITCH"})
+    out = await _svc().resolve_stuck_exit_leg(
+        _trade(), _leg(), cancel_fn=cancel_no, readiness_fn=_ok_ready(), submit_fn=submit)
+    assert out["action"] == "escalated"
+    assert any(e["event_type"] == "EXIT_REPRICE_ATTEMPT" for e in _fast_and_db["emitted"])
+    assert submit.calls == []                             # no replacement submitted
