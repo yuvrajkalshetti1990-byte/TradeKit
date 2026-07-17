@@ -54,14 +54,24 @@ async def reconciliation_status() -> dict[str, Any]:
 
 
 @router.post("/resolve")
-async def resolve_reconciliation() -> dict[str, Any]:
+async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY") -> dict[str, Any]:
     """Operator action — the exit hatch for a stuck reconciliation block.
 
-    Fail-closed by construction: it delegates to ensure_session_reconciliation_clean(),
-    which can only mark CLEAN via a successful read-only broker reconciliation. A
-    mismatch, an orphan, a fetch failure or a disabled runtime flag all leave the block
-    in place, with reasons. It cannot fabricate a clean state."""
-    from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
+    Default (recover=false): delegates to ensure_session_reconciliation_clean() — a
+    read-only reconciliation that records CLEAN only if broker truth and DB truth already
+    agree. It cannot fabricate a clean state.
 
+    recover=true — "Reconcile & Clear": converge TradeKit state to FRESH broker truth
+    after a MANUAL Zerodha close (operator_reconcile_and_recover). It resolves a local
+    orphan (broker flat), syncs the runner runtime, and re-reconciles; only that final
+    reconciliation against fresh broker truth may persist CLEAN. It FAILS CLOSED (stays
+    BLOCKED) if the broker fetch fails, a real broker position remains (adopted), or the
+    runtime sync fails. The button never lifts the block — only broker-truth convergence
+    does. Places / cancels / squares off NOTHING."""
+    if recover:
+        from app.services.live_lifecycle_runtime import operator_reconcile_and_recover
+        result = await operator_reconcile_and_recover(index=index)
+        return {"status": "success", "data": result}
+    from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
     result = await ensure_session_reconciliation_clean(reason="OPERATOR_RESOLVE")
     return {"status": "success", "data": result}

@@ -530,6 +530,7 @@ async def run_position_reconciliation(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
     fetch_positions: Any = None, persist: bool = True,
+    force_recovery: bool = False,
 ) -> dict[str, Any]:
     """LIVE-7C — read-only position reconciliation.
 
@@ -612,7 +613,7 @@ async def run_position_reconciliation(
                          for p in (net or [])] if isinstance(net, list) else None
         recovery = await recover_from_reconciliation(
             report, broker=broker, execution_account_id=execution_account_id,
-            broker_positions=net_positions)
+            broker_positions=net_positions, force=force_recovery)
     except Exception as exc:  # noqa: BLE001 — recovery never breaks reconciliation
         logger.warning("TRUTH_RECOVERY_WIRE_ERROR | %s", type(exc).__name__)
         recovery = {"enabled": False}
@@ -622,6 +623,90 @@ async def run_position_reconciliation(
     return {"ok": True, "overallStatus": report.overallStatus,
             "blockingReasons": report.blockingReasons, "blocked": blocked,
             "report": report.to_dict(), "state": state, "recovery": recovery}
+
+
+async def operator_reconcile_and_recover(
+    *, broker: str = "ZERODHA", execution_account_id: str | None = None,
+    index: str = "NIFTY",
+) -> dict[str, Any]:
+    """Operator-triggered "Reconcile & Clear" — converge TradeKit state to FRESH broker
+    truth after a manual Zerodha close, and unblock LIVE entries ONLY IF broker truth
+    agrees. This is state convergence, NOT a "clear the blocker" button: the button never
+    lifts the block — only the final reconciliation against fresh broker truth can.
+
+    Flow — FAIL CLOSED (remain BLOCKED) at every step:
+      1. Recon #1 (fresh broker fetch) + FORCED truth recovery. Recovery is DB-side only
+         (marks local orphans, adopts broker orphans) — the runtime is NOT touched here.
+      2. Fail closed if the broker fetch failed, or if recovery ADOPTED a broker position
+         (a real position remains → BLOCKED).
+      3. Runtime sync owned by the RUNNER (existing lifecycle owner): remove the resolved
+         orphan trades from active_trades + flatten their strikes. Fail closed if it
+         fails, or no runner is available.
+      4. Recon #2 (fresh broker fetch). ONLY this final reconciliation may persist CLEAN
+         and naturally unblock entries.
+
+    Operator-triggered only; serialized by the shared recon lock; truth recovery is forced
+    HERE only (LIVE_TRUTH_RECOVERY_ENABLED is never globally enabled). PAPER / manual-QTP,
+    Emergency Stop, kill switch, arm and every submit gate are untouched."""
+    async with _recon_run_lock:
+        if not is_runtime_reconciliation_enabled():
+            logger.warning("OPERATOR_RECON_DISABLED | %s!=true — cannot reconcile",
+                           RUNTIME_ENABLED_VAR)
+            return {"clean": False, "ran": False, "blocked": True,
+                    "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
+
+        # 1. Recon #1 + forced recovery (DB-side).
+        r1 = await run_position_reconciliation(
+            broker=broker, execution_account_id=execution_account_id,
+            persist=True, force_recovery=True)
+        if not r1.get("ok"):
+            logger.warning("OPERATOR_RECON_FETCH_FAILED | %s — staying BLOCKED",
+                           r1.get("error"))
+            return {"clean": False, "ran": True, "blocked": True,
+                    "reason": f"FETCH_FAILED:{r1.get('error')}"}
+        recovery = r1.get("recovery") or {}
+
+        # 2. Adoption of a real broker position → a real position remains → fail closed.
+        if int(recovery.get("broker_orphans", 0) or 0) > 0:
+            logger.critical(
+                "OPERATOR_RECON_BROKER_POSITION_ADOPTED | count=%s — real broker position "
+                "remains; staying BLOCKED", recovery.get("broker_orphans"))
+            return {"clean": False, "ran": True, "blocked": True,
+                    "reason": "BROKER_POSITION_ADOPTED", "recovery": recovery}
+
+        # 3. Runtime sync — owned by the runner (the existing lifecycle owner).
+        orphaned = set(recovery.get("orphaned_trades") or [])
+        if orphaned:
+            try:
+                from app.runtime.registry import get_runner
+                from app.strategy.types import IndexType
+                runner = get_runner(IndexType(index))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("OPERATOR_RECON_RUNNER_LOOKUP_ERROR | %s", type(exc).__name__)
+                runner = None
+            if runner is None:
+                logger.warning("OPERATOR_RECON_NO_RUNNER | cannot sync runtime — BLOCKED")
+                return {"clean": False, "ran": True, "blocked": True,
+                        "reason": "RUNTIME_SYNC_NO_RUNNER", "recovery": recovery}
+            synced = await runner.resolve_orphaned_runtime_trades(orphaned)
+            if not synced:
+                logger.critical(
+                    "OPERATOR_RECON_RUNTIME_SYNC_FAILED | trades=%s — staying BLOCKED",
+                    sorted(orphaned))
+                return {"clean": False, "ran": True, "blocked": True,
+                        "reason": "RUNTIME_SYNC_FAILED", "recovery": recovery}
+
+        # 4. Recon #2 (fresh broker truth) — the ONLY step that may persist CLEAN.
+        r2 = await run_position_reconciliation(
+            broker=broker, execution_account_id=execution_account_id, persist=True)
+        clean = bool(r2.get("ok")) and not r2.get("blocked")
+        logger.warning(
+            "OPERATOR_RECON_FINAL | clean=%s | overall=%s | blocking=%s | resolvedOrphans=%s",
+            clean, r2.get("overallStatus"), r2.get("blockingReasons"), sorted(orphaned))
+        return {"clean": clean, "ran": True, "blocked": not clean,
+                "reason": r2.get("overallStatus"),
+                "blockingReasons": r2.get("blockingReasons"),
+                "resolvedOrphans": sorted(orphaned), "recovery": recovery}
 
 
 def validate_readonly_broker_access(

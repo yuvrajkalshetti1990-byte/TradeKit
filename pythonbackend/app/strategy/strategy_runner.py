@@ -1183,6 +1183,51 @@ class StrategyRunner:
         """Delegates to RecoveryService (Phase 6) — sole recovery owner."""
         await RecoveryService(self)._sync_strike_state_from_db()
 
+    async def resolve_orphaned_runtime_trades(self, trade_ids: set[str]) -> bool:
+        """Runtime-state convergence for trades the reconciliation truth-recovery layer
+        has ALREADY marked ORPHANED in the DB (broker confirms flat). This method owns
+        ONLY the in-memory side (per the recon-convergence contract — execution_truth_
+        recovery stays DB-only): it moves each matching trade active→closed and flattens
+        its strike (lSig/lSigLong→0, current_trade_id cleared, xt/sl_safe reset) so the
+        strike is free for a NEW entry.
+
+        No P&L is computed — a MANUAL broker close is not a strategy exit, so banked /
+        realized_pnl are untouched. PAPER / manual-QTP state is never touched (this only
+        scans this runner's strategy active_trades). Returns True on success; False on ANY
+        failure so the operator recon flow can FAIL CLOSED and keep the block. Never
+        raises."""
+        if not trade_ids:
+            return True
+        try:
+            from app.strategy.types import TradeResolution
+            now = datetime.now(MARKET_TZ)
+            state = self.state
+            resolved: list[str] = []
+            for trade in list(state.active_trades):
+                if trade.trade_id not in trade_ids:
+                    continue
+                trade.resolution_type = TradeResolution.CANCELLED_BY_RECOVERY
+                trade.resolved_session_id = getattr(self, "session_id", None)
+                state.active_trades = [t for t in state.active_trades
+                                       if t.trade_id != trade.trade_id]
+                state.closed_trades.append(trade)
+                strike = self.strikes.get(trade.strike_label)
+                if strike is not None:
+                    strike.lSig = 0
+                    strike.lSigLong = 0
+                    if getattr(strike, "current_trade_id", None) == trade.trade_id:
+                        strike.current_trade_id = None
+                    strike.xt = now
+                    strike.sl_safe = False
+                resolved.append(trade.trade_id)
+            logger.warning("RECON_RUNTIME_ORPHAN_SYNCED | resolved=%s | requested=%s",
+                           resolved, sorted(trade_ids))
+            return True
+        except Exception as exc:  # noqa: BLE001 — caller fails closed on False
+            logger.error("RECON_RUNTIME_ORPHAN_SYNC_FAILED | %s: %s",
+                         type(exc).__name__, exc)
+            return False
+
     async def _reconcile_paper_active_trades_on_recovery(self, _date_str: str | None = None) -> None:
         """Delegates to RecoveryService (Phase 6)."""
         await RecoveryService(self)._reconcile_paper_active_trades_on_recovery(_date_str)
