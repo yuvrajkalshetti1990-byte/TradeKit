@@ -13,9 +13,12 @@ one, and the state pinned itself into RECONCILIATION_REQUIRED with PERMANENT mar
 no route, CLI or UI action to resolve it — so LIVE entries were blocked indefinitely
 behind a "manual intervention needed" banner with no way to perform that intervention.
 
-NEITHER endpoint places, cancels, modifies or squares off a broker order. The resolve
-action runs a READ-ONLY reconciliation (GET orderbook / tradebook / positions) and can
-only record CLEAN when broker truth and DB truth agree; a real mismatch keeps the block.
+The read-only reconciliation (GET orderbook / tradebook / positions) never mutates a
+broker order and can only record CLEAN when broker truth and DB truth agree; a real
+mismatch keeps the block. The one exception is the ``recover=true`` action, which — as an
+explicit operator convergence step — CANCELS our own still-working orders (via the fully
+gated cancel primitive) so a resting order cannot fill late and re-open a position; it
+still never places or squares off, and still cannot fabricate a CLEAN verdict.
 """
 
 from typing import Any
@@ -61,13 +64,16 @@ async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY") ->
     read-only reconciliation that records CLEAN only if broker truth and DB truth already
     agree. It cannot fabricate a clean state.
 
-    recover=true — "Reconcile & Clear": converge TradeKit state to FRESH broker truth
+    recover=true — "Reconcile & Recover": converge TradeKit state to FRESH broker truth
     after a MANUAL Zerodha close (operator_reconcile_and_recover). It resolves a local
-    orphan (broker flat), syncs the runner runtime, and re-reconciles; only that final
+    orphan (broker flat), CANCELS our own still-working orders so a resting order cannot
+    fill late (RC2), syncs the runner runtime, and re-reconciles; only that final
     reconciliation against fresh broker truth may persist CLEAN. It FAILS CLOSED (stays
-    BLOCKED) if the broker fetch fails, a real broker position remains (adopted), or the
-    runtime sync fails. The button never lifts the block — only broker-truth convergence
-    does. Places / cancels / squares off NOTHING."""
+    BLOCKED) if the broker fetch fails, a real broker position remains (adopted), a cancel
+    is refused, or the runtime sync fails. The response carries ``cancelledOrders`` and a
+    per-order ``mismatches`` list (Stage 3A) so the operator sees exactly why it is still
+    blocked. The button never lifts the block — only broker-truth convergence does. Places
+    / squares off NOTHING (it does cancel our own working orders)."""
     if recover:
         from app.services.live_lifecycle_runtime import operator_reconcile_and_recover
         result = await operator_reconcile_and_recover(index=index)

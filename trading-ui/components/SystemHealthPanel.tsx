@@ -224,7 +224,11 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   // lift because broker truth converged server-side — this button cannot force it.
   const [recovering, setRecovering] = useState(false);
   const [recoverResult, setRecoverResult] = useState<
-    { clean: boolean; reason?: string; blockingReasons?: string[] } | null>(null);
+    { clean: boolean; reason?: string; blockingReasons?: string[];
+      cancelledOrders?: string[];
+      mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
+                     reason?: string; recommendedAction?: string; adoptable?: boolean }[]
+    } | null>(null);
   const runReconcileRecover = async () => {
     if (recovering) return;
     setRecovering(true);
@@ -234,8 +238,13 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
         `/api/v1/live/reconciliation/resolve?recover=true&index=${encodeURIComponent(indexName)}`,
         { method: 'POST' });
       const json = await res.json();
-      const d = (json?.data ?? {}) as { clean?: boolean; reason?: string; blockingReasons?: string[] };
-      setRecoverResult({ clean: d.clean === true, reason: d.reason, blockingReasons: d.blockingReasons });
+      const d = (json?.data ?? {}) as {
+        clean?: boolean; reason?: string; blockingReasons?: string[];
+        cancelledOrders?: string[];
+        mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
+                       reason?: string; recommendedAction?: string; adoptable?: boolean }[] };
+      setRecoverResult({ clean: d.clean === true, reason: d.reason, blockingReasons: d.blockingReasons,
+        cancelledOrders: d.cancelledOrders, mismatches: d.mismatches });
     } catch {
       setRecoverResult({ clean: false, reason: 'REQUEST_FAILED' });
     } finally {
@@ -778,6 +787,26 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
                     <span className="text-gray-400"> · {recoverResult.reason}
                       {(recoverResult.blockingReasons?.length ?? 0) > 0
                         ? ` [${recoverResult.blockingReasons!.join(', ')}]` : ''}</span>
+                  )}
+                  {(recoverResult.cancelledOrders?.length ?? 0) > 0 && (
+                    <div className="mt-1 text-gray-400">
+                      Cancelled {recoverResult.cancelledOrders!.length} working order
+                      {recoverResult.cancelledOrders!.length > 1 ? 's' : ''}: {recoverResult.cancelledOrders!.join(', ')}
+                    </div>
+                  )}
+                  {/* Stage 3A — actionable per-order detail: WHY it is still blocked. */}
+                  {(recoverResult.mismatches?.length ?? 0) > 0 && (
+                    <ul className="mt-1.5 space-y-1">
+                      {recoverResult.mismatches!.map((m, i) => (
+                        <li key={m.brokerOrderId ?? i} className="text-gray-300">
+                          <span className="font-semibold">{m.type}</span>
+                          {m.brokerSymbol ? ` · ${m.brokerSymbol}` : ''}
+                          {m.brokerOrderId ? ` · order ${m.brokerOrderId}` : ''}
+                          {m.recommendedAction ? <span className="text-gray-500"> — {m.recommendedAction}</span> : null}
+                          {m.adoptable ? <span className="ml-1 text-amber-300">(adopt to resolve)</span> : null}
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
               )}

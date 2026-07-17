@@ -625,6 +625,70 @@ async def run_position_reconciliation(
             "report": report.to_dict(), "state": state, "recovery": recovery}
 
 
+_ADOPTABLE_MISMATCH_TYPES = frozenset({"BROKER_ORDER_DB_MISSING", "FILL_MISMATCH"})
+
+
+def _actionable_mismatches(recon: dict[str, Any]) -> list[dict[str, Any]]:
+    """Stage 3A — distill the reconciliation report into the operator-facing
+    "why is it blocked" list: one entry per BLOCKING mismatch with the exact broker
+    order id, symbol, reason and recommended action. ``adoptable`` marks an unknown
+    broker order the operator can resolve per-order via the Stage 3B adopt action
+    (an unknown order / orphan fill — e.g. a manual Zerodha close TradeKit never
+    recorded). Pure read of the already-computed report; no logic duplicated."""
+    report = (recon or {}).get("report") or {}
+    out: list[dict[str, Any]] = []
+    for m in report.get("mismatches", []):
+        if m.get("severity") != "BLOCKING":
+            continue
+        out.append({
+            "type": m.get("type"),
+            "brokerOrderId": m.get("brokerOrderId"),
+            "brokerSymbol": m.get("brokerSymbol"),
+            "brokerStatus": m.get("brokerStatus"),
+            "reason": m.get("reason"),
+            "recommendedAction": m.get("recommendedAction"),
+            "adoptable": (m.get("type") in _ADOPTABLE_MISMATCH_TYPES
+                          and bool(m.get("brokerOrderId"))),
+        })
+    return out
+
+
+async def _cancel_working_live_orders(
+    *, broker: str, execution_account_id: str | None,
+) -> dict[str, Any]:
+    """Stage 2 (2026-07-17 S3 RC2) — cancel every one of OUR still-working
+    (non-terminal) broker orders so the book settles to a known state before the
+    final reconciliation. A resting exit LIMIT left open here is exactly what
+    filled 9 minutes late on 2026-07-17 and re-opened the opposite position after
+    the operator had manually flattened the leg. Uses the existing fully-gated
+    cancel primitive (kill switch → capability → live-send → rate-limit) — no new
+    broker-mutation capability. Returns {cancelled:[boid], failed:[{...}], noOrderId:[...]}.
+    Any cancel FAILURE is surfaced so the caller can stay BLOCKED (fail-closed)."""
+    from db.live_models import get_open_live_orders
+    from app.services.live_execution_service import cancel_live_order
+    working = await get_open_live_orders()
+    cancelled: list[str] = []
+    failed: list[dict[str, Any]] = []
+    no_order_id: list[str] = []
+    for o in working:
+        boid = o.get("broker_order_id")
+        if not boid:
+            no_order_id.append(o.get("id"))
+            continue
+        res = await cancel_live_order(
+            broker_order_id=boid, broker=broker,
+            execution_account_id=execution_account_id)
+        if res.get("sent"):
+            cancelled.append(boid)
+        else:
+            failed.append({"brokerOrderId": boid, "reason": res.get("reason")})
+    if cancelled or failed or no_order_id:
+        logger.warning(
+            "OPERATOR_RECON_CANCEL_WORKING | cancelled=%s | failed=%s | noOrderId=%s",
+            cancelled, failed, no_order_id)
+    return {"cancelled": cancelled, "failed": failed, "noOrderId": no_order_id}
+
+
 async def operator_reconcile_and_recover(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     index: str = "NIFTY",
@@ -674,6 +738,21 @@ async def operator_reconcile_and_recover(
             return {"clean": False, "ran": True, "blocked": True,
                     "reason": "BROKER_POSITION_ADOPTED", "recovery": recovery}
 
+        # 2b. Cancel our still-working broker orders (RC2) so a resting exit LIMIT
+        # cannot fill late and re-open the opposite position after the operator has
+        # intervened. Fail closed if any cancel is refused — a working order left
+        # alive means the book is not settled and CLEAN must not be reachable.
+        cancels = await _cancel_working_live_orders(
+            broker=broker, execution_account_id=execution_account_id)
+        if cancels["failed"]:
+            logger.critical(
+                "OPERATOR_RECON_CANCEL_FAILED | failed=%s — staying BLOCKED",
+                cancels["failed"])
+            return {"clean": False, "ran": True, "blocked": True,
+                    "reason": "WORKING_ORDER_CANCEL_FAILED",
+                    "cancelFailed": cancels["failed"],
+                    "cancelledOrders": cancels["cancelled"], "recovery": recovery}
+
         # 3. Runtime sync — owned by the runner (the existing lifecycle owner).
         orphaned = set(recovery.get("orphaned_trades") or [])
         if orphaned:
@@ -706,7 +785,12 @@ async def operator_reconcile_and_recover(
         return {"clean": clean, "ran": True, "blocked": not clean,
                 "reason": r2.get("overallStatus"),
                 "blockingReasons": r2.get("blockingReasons"),
-                "resolvedOrphans": sorted(orphaned), "recovery": recovery}
+                "resolvedOrphans": sorted(orphaned), "recovery": recovery,
+                "cancelledOrders": cancels["cancelled"],
+                # Stage 3A — surface the exact per-order mismatches from the final
+                # broker-truth reconciliation so the operator sees WHICH orders are
+                # unknown/working and the recommended action (not a bare "blocked").
+                "mismatches": _actionable_mismatches(r2)}
 
 
 def validate_readonly_broker_access(
