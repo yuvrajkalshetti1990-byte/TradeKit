@@ -526,6 +526,23 @@ async def reconciliation_loop(
     return {"started": True, "iterations": iterations}
 
 
+def _broker_ts_is_today_ist(ts: Any) -> bool:
+    """True if a Kite order/fill timestamp (IST, 'YYYY-MM-DD HH:MM:SS…') belongs to the
+    current IST trading session. Used to drop prior-day broker orders/fills that Kite's
+    orderbook/tradebook retain over a weekend/holiday, so the order/fill reconciliation is
+    scoped to the current session on BOTH sides. FAIL-OPEN: an empty/unparseable ts is kept
+    (return True) so the safety comparison never silently drops a real current order."""
+    if not ts:
+        return True
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        d = datetime.strptime(str(ts)[:10], "%Y-%m-%d").date()
+        return d == datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    except Exception:  # noqa: BLE001 — unparseable → fail-open (keep), never drop a real order
+        return True
+
+
 async def run_position_reconciliation(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
@@ -591,8 +608,23 @@ async def run_position_reconciliation(
                 "detail": {"ob": errs["orders"], "tb": errs["fills"],
                            "pos": errs["positions"]}}
     payloads = tc["payloads"]
-    orders = [kite_order_to_simulated(o) for o in (payloads["orders"] or [])]
-    fills = [kite_trade_to_simulated_fill(t) for t in (payloads["fills"] or [])]
+    # Session-scope the broker ORDER/FILL input to match the (already session-scoped) DB
+    # side (reconcile_live_state uses get_current_session_live_orders). Kite's orderbook /
+    # tradebook RETAIN the prior trading day's orders over a weekend / holiday; comparing
+    # those against a current-session DB that has archived them produced false
+    # BROKER_ORDER_DB_MISSING / FILL_MISMATCH blocks (2026-07-17 orders still listed by Kite
+    # on 07-18). POSITIONS are deliberately NOT filtered below — a genuinely open prior-day
+    # net position is real exposure and must still block. Fail-open (an unparseable/empty ts
+    # is kept) so a broker format change can never silently drop a real CURRENT order from
+    # the safety comparison.
+    raw_orders = [o for o in (payloads["orders"] or [])
+                  if _broker_ts_is_today_ist(o.get("order_timestamp"))]
+    raw_fills = [t for t in (payloads["fills"] or [])
+                 if _broker_ts_is_today_ist(t.get("fill_timestamp")
+                                            or t.get("exchange_timestamp")
+                                            or t.get("order_timestamp"))]
+    orders = [kite_order_to_simulated(o) for o in raw_orders]
+    fills = [kite_trade_to_simulated_fill(t) for t in raw_fills]
     pdata = payloads["positions"] or {}
     net = pdata.get("net") if isinstance(pdata, dict) else (pdata or [])
     positions = [kite_position_to_simulated(p) for p in (net or [])
