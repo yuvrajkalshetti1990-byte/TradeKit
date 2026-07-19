@@ -531,6 +531,25 @@ class StrategyRunner:
         """Background routine for warmup and loop."""
         logger.info(f"LIFECYCLE: _startup_routine started [{self.config.index.value}]")
         try:
+            # WS-PARALLEL WARMUP: start the WS + tick loop BEFORE the backfill so live
+            # CE/PE prices are available in ~2s instead of waiting ~27s for the 3-day
+            # indicator backfill. During warmup the tick loop updates ONLY the live-price
+            # fields (close/ce_close/pe_close) via the TickProcessor warmup gate — it does
+            # NOT write session-tick / tick-high-low state and evaluates NO entry/exit, so
+            # the late daily_reset inside the backfill cannot race it and no trading runs
+            # before indicators are ready. strike_price is seeded from config in start()
+            # before this routine, so the WS subscribes correctly even pre-backfill.
+            #
+            # Fail-safe: a WS start failure must NEVER skip the indicator backfill. Wrap it
+            # so any error is logged and warmup still proceeds; the reconnect watchdog
+            # heals the WS independently (concurrent WS/backfill isolation).
+            try:
+                self._start_ws()
+                self._tick_task = asyncio.create_task(self._tick_loop())
+            except Exception as _ws_exc:  # noqa: BLE001 — WS must not block warmup
+                logger.warning(
+                    "WS_PARALLEL_START_FAILED | %s — continuing to backfill; reconnect "
+                    "watchdog will heal the WS", type(_ws_exc).__name__)
             self._log_startup_timing("BACKFILL_START")
             logger.info(f"READINESS_STRATEGY_WARMUP_PENDING | index={self.config.index.value}")
             await self._backfill_strikes()
@@ -558,8 +577,9 @@ class StrategyRunner:
             self.state.is_ready_for_market = True
             logger.info(f"LIFECYCLE: READY_FOR_MARKET [{self.config.index.value}]")
             self._log_startup_timing("READY_FOR_MARKET_TRUE")
-            self._start_ws()
-            self._tick_task = asyncio.create_task(self._tick_loop())
+            # WS + tick loop already started at the top (WS-parallel warmup). Full
+            # tick-authority processing (session-tick, exits, forced entry) activates now
+            # that is_ready_for_market is True — the TickProcessor warmup gate opens.
             logger.info(f"LIFECYCLE: warmup complete, entering _run_loop [{self.config.index.value}]")
             # Phase B1 — startup window closes here; subsequent reconnects are not logged.
             self._startup_t0 = None
@@ -797,7 +817,9 @@ class StrategyRunner:
     def _start_ws(self) -> None:
         """
         Start FyersDataSocket and subscribe to all CE+PE symbols.
-        Called from _startup_routine() after is_ready_for_market=True.
+        Called from _startup_routine() BEFORE the backfill (WS-parallel warmup) so live
+        prices are available immediately; the TickProcessor warmup gate keeps all
+        tick-authority trading/state writes off until is_ready_for_market=True.
         WS callbacks fire on a background thread; they bridge to asyncio via
         loop.call_soon_threadsafe → _tick_queue → _tick_loop.
 

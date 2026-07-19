@@ -23,6 +23,11 @@ def _drive_tick(sr, ce_vol, pe_vol):
     runner = sr._runner
     cfg = runner.config
     runner._market_data_armed = True
+    # Session-tick validation is a POST-warmup operation (a real 09:15 tick, warmup long
+    # done pre-market). The TickProcessor warmup gate only runs the session-tick / vol>0
+    # guard once is_ready_for_market is True, so set it here to exercise that guard (was
+    # implicitly relying on the pre-gate behavior where the tick ran unconditionally).
+    runner.state.is_ready_for_market = True
 
     s3 = runner.strikes[StrikeLabel.S3]
     s3.strike_price = 22000.0
