@@ -1,9 +1,9 @@
 'use client'
 
-import { usePolling } from '@/hooks/usePolling';
-import { getStrategyConfigRaw, getStrategyStatusRaw } from '@/services/strategy';
+import { useStrategyStatus } from '@/providers/StrategyProvider';
+import { getStrategyConfigRaw } from '@/services/strategy';
 import { useBookTrade } from '@/hooks/useBookTrade';
-import React, { useState, useCallback, useSyncExternalStore } from 'react';
+import React, { useState, useCallback, useEffect, useSyncExternalStore } from 'react';
 
 const subscribeNoop = () => () => {};
 
@@ -56,41 +56,47 @@ const PINE_LABEL_MAP: Record<string, string> = {
 const STRIKE_ORDER = ["S1", "S2", "S3", "S4", "S5"];
 
 export const PinePnLTable = ({ className = "" }: { className?: string }) => {
-  const [statusData, setStatusData] = useState<StrategyStatusData | null>(null);
+  // Phase B (audit #8): StrategyProvider is the single /strategy/status poller —
+  // this component renders its payload instead of running its own 3s fetch loop.
+  // NIFTY pin preserved: this table mounts only on /trades, which is reached via
+  // full-page navigation (`<a href>` / window.location) — providers remount and
+  // selectedIndex is 'NIFTY' with no selector on the route (unpinning DEFERRED).
+  const statusData = useStrategyStatus() as unknown as StrategyStatusData | null;
   const [configData, setConfigData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   // Hydration guard without a setState-in-effect: server snapshot false, client true.
   const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
 
-  const fetchState = useCallback(async () => {
+  // Config (lot size / lots) is operator configuration, not a runtime fact — one
+  // load on mount replaces the old 3s re-poll. It changes only via a Settings
+  // save, and a full-page revisit of /trades refetches it.
+  const loadConfig = useCallback(async () => {
     try {
-      const [statusRes, configRes] = await Promise.all([
-        getStrategyStatusRaw('NIFTY'),
-        getStrategyConfigRaw('NIFTY')
-      ]);
-      const statusResult = await statusRes.json();
+      const configRes = await getStrategyConfigRaw('NIFTY');
       const configResult = await configRes.json();
-      if (statusResult.status === 'success') {
-        setStatusData(statusResult.data);
-        setError(null);
-      } else {
-        setError(statusResult.message || 'Failed to fetch status');
-      }
       if (configResult.status === 'success') {
         setConfigData(configResult.data);
+        setError(null);
+      } else {
+        setError(configResult.message || 'Failed to fetch config');
       }
     } catch (err: any) {
       setError(err.message || 'Connection error');
     }
   }, []);
 
-  // Phase 10: shared polling hook — identical semantics (immediate + 3s while mounted).
-  usePolling(fetchState, 3000, { enabled: mounted, deps: [fetchState] });
+  useEffect(() => {
+    if (!mounted) return;
+    // Deferred so no setState runs synchronously inside the effect body.
+    const t = setTimeout(() => { void loadConfig(); }, 0);
+    return () => clearTimeout(t);
+  }, [mounted, loadConfig]);
 
   // BOOK — one shared implementation (useBookTrade) drives this and AccountSummary.
+  // Rows refresh via the provider poll (≤2s); config is re-read for lot integrity.
   const { bookingId, bookResult, book: handleBook } = useBookTrade({
     getIndex: () => 'NIFTY',
-    onBooked: fetchState,
+    onBooked: loadConfig,
     successSuffix: (d) => ` · ${(d.points ?? 0) > 0 ? '+' : ''}${d.points} pts`,
   });
 

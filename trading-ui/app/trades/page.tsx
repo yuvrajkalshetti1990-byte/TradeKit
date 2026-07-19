@@ -1,25 +1,28 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { usePolling } from '@/hooks/usePolling';
+import React, { useState } from 'react';
+import { useStrategyTrades } from '@/providers/StrategyProvider';
 import MainLayout from '@/components/layout/MainLayout';
 import PinePnLTable from '@/components/PinePnLTable';
-import { getStrategyTradesRaw } from '@/services/strategy';
 
 // Phase A (audit H1/H2/H6/H7): this page renders ONLY backend truth.
-// Removed: fabricated summary cards, console.log-only Exit/Modify/Square-Off
-// controls, dead Analytics/New Trade/Refresh buttons, hardcoded expiry, and the
-// wall-clock "Last Updated" (lastDataReceivedAt is the sole data timestamp,
-// shown on the dashboard). Read-only ledger; BOOK lives in the Pine P&L tab.
+// Phase B (audit #9): rows come from StrategyProvider — the single
+// /strategy/trades poller — instead of a page-owned fetch loop. NIFTY pin
+// preserved: /trades is reached only by full-page navigation, so providers
+// remount with selectedIndex='NIFTY' and the route has no index selector
+// (unpinning DEFERRED). `optionType` and `exitPrice` render the backend DTO
+// fields verbatim — no frontend inference, no fabricated market data.
 interface Trade {
   id: string;
   symbol: string;
-  type: 'CE' | 'PE';
+  /** Backend option_type verbatim: CE | PE | STR (straddle). */
+  type: string;
   strike: string;
   side: 'BUY' | 'SELL';
   quantity: number;
   entryPrice: number;
   currentPrice: number;
+  exitPrice: number | null;
   entryTime: string;
   status: 'OPEN' | 'CLOSED';
   pnl: number;
@@ -28,36 +31,20 @@ interface Trade {
 
 const TradesPage = () => {
   const [activeTab, setActiveTab] = useState<'pine' | 'active' | 'history'>('pine');
-  const [mounted, setMounted] = useState(false);
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
-  const [allTrades, setAllTrades] = useState<any[]>([]);
-
-  usePolling(async () => {
-    try {
-      // Fetch all trades (active + closed) from the engine
-      const res = await getStrategyTradesRaw('NIFTY');
-      const result = await res.json();
-      if (result.status === 'success') {
-        setAllTrades(result.data.trades || []);
-      }
-    } catch (error) {
-      console.error('Error fetching all trades:', error);
-    }
-  }, 5000, { enabled: mounted, deps: [mounted] });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const allTrades = (useStrategyTrades() ?? []) as any[];
 
   const activeTrades: Trade[] = allTrades.filter(t => t.active).map(t => ({
     id: t.tradeId,
     symbol: t.index,
-    type: t.optionType === 'STR' ? 'CE' : t.optionType as any,
+    type: t.optionType,
     strike: t.strikeLabel,
     side: t.direction === 'LONG' ? 'BUY' : 'SELL',
     quantity: t.lots,
     entryPrice: t.entryPrice,
     currentPrice: t.currentPrice,
+    exitPrice: null,
     entryTime: new Date(t.entryTime).toLocaleTimeString(),
     status: 'OPEN',
     pnl: t.floatingPnl,
@@ -67,12 +54,13 @@ const TradesPage = () => {
   const tradeHistory: Trade[] = allTrades.filter(t => !t.active).map(t => ({
     id: t.tradeId,
     symbol: t.index,
-    type: t.optionType === 'STR' ? 'CE' : t.optionType as any,
+    type: t.optionType,
     strike: t.strikeLabel,
     side: t.direction === 'LONG' ? 'BUY' : 'SELL',
     quantity: t.lots,
     entryPrice: t.entryPrice,
-    currentPrice: t.entryPrice, // Closed trade current price is entry price for simplicity here
+    currentPrice: t.currentPrice,
+    exitPrice: t.exitPrice ?? null,
     entryTime: new Date(t.entryTime).toLocaleTimeString(),
     status: 'CLOSED',
     pnl: t.realizedPnl,
@@ -161,7 +149,9 @@ const TradesPage = () => {
                   <th className="p-3 text-left text-gray-300 font-semibold">Side</th>
                   <th className="p-3 text-left text-gray-300 font-semibold">Qty</th>
                   <th className="p-3 text-left text-gray-300 font-semibold">Entry Price</th>
-                  <th className="p-3 text-left text-gray-300 font-semibold">Current Price</th>
+                  <th className="p-3 text-left text-gray-300 font-semibold">
+                    {activeTab === 'history' ? 'Exit Price' : 'Current Price'}
+                  </th>
                   <th className="p-3 text-left text-gray-300 font-semibold">P&L</th>
                   <th className="p-3 text-left text-gray-300 font-semibold">Time</th>
                   <th className="p-3 text-left text-gray-300 font-semibold">Status</th>
@@ -172,8 +162,12 @@ const TradesPage = () => {
                   <tr key={trade.id} className="border-t border-gray-700 hover:bg-gray-750">
                     <td className="p-3 font-semibold text-yellow-400">{trade.symbol}</td>
                     <td className="p-3">
+                      {/* Backend option_type verbatim — STR (straddle) gets its own
+                          badge instead of being mislabeled as CE (Phase B honesty). */}
                       <span className={`px-2 py-1 rounded text-xs font-bold ${
-                        trade.type === 'CE' ? 'bg-blue-600 text-white' : 'bg-red-600 text-white'
+                        trade.type === 'CE' ? 'bg-blue-600 text-white' :
+                        trade.type === 'PE' ? 'bg-red-600 text-white' :
+                        'bg-purple-600 text-white'
                       }`}>
                         {trade.type}
                       </span>
@@ -188,7 +182,13 @@ const TradesPage = () => {
                     </td>
                     <td className="p-3 text-gray-300">{trade.quantity}</td>
                     <td className="p-3 text-gray-300">₹{trade.entryPrice.toFixed(2)}</td>
-                    <td className="p-3 text-white font-semibold">₹{trade.currentPrice.toFixed(2)}</td>
+                    {/* Active rows: live currentPrice. Closed rows: authoritative
+                        exitPrice (— if absent). Never entry price relabeled. */}
+                    <td className="p-3 text-white font-semibold">
+                      {trade.status === 'OPEN'
+                        ? `₹${trade.currentPrice.toFixed(2)}`
+                        : trade.exitPrice != null ? `₹${trade.exitPrice.toFixed(2)}` : '—'}
+                    </td>
                     <td className="p-3">
                       <div className={`font-bold ${trade.pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                         ₹{trade.pnl.toFixed(2)}

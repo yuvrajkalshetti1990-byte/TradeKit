@@ -15,6 +15,7 @@ import React, { useState } from 'react';
 import { useMarketHealth, useMarketHealthError } from '@/providers/MarketProvider';
 import { useExecutionMode } from '@/providers/StrategyProvider';
 import { useReadiness } from '@/providers/ValidationProvider';
+import { adoptReconciliationOrder, resolveReconciliation } from '@/services/validation';
 import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
 import SystemDiagnostics from '@/components/SystemDiagnostics';
 
@@ -235,9 +236,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
     setRecovering(true);
     setRecoverResult(null);
     try {
-      const res = await fetch(
-        `/api/v1/live/reconciliation/resolve?recover=true&index=${encodeURIComponent(indexName)}`,
-        { method: 'POST' });
+      const res = await resolveReconciliation(indexName);
       const json = await res.json();
       const d = (json?.data ?? {}) as {
         clean?: boolean; reason?: string; blockingReasons?: string[];
@@ -258,10 +257,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
     if (!brokerOrderId || adopting) return;
     setAdopting(brokerOrderId);
     try {
-      await fetch(
-        `/api/v1/live/reconciliation/adopt-order?brokerOrderId=${encodeURIComponent(brokerOrderId)}` +
-        `&index=${encodeURIComponent(indexName)}`,
-        { method: 'POST' });
+      await adoptReconciliationOrder(brokerOrderId, indexName);
     } catch {
       /* the refresh below surfaces the resulting state */
     } finally {

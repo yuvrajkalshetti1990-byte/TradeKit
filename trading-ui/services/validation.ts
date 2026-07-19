@@ -1,5 +1,7 @@
-/** Validation domain API surface (UI_ARCHITECTURE §2/§4). Called only by ValidationProvider. */
-import { getJson } from "./http";
+/** Validation domain API surface (UI_ARCHITECTURE §2/§4). Reads are called only by
+ * ValidationProvider; the reconciliation actions below are operator mutations
+ * raised by SystemHealthPanel (component produces intent, service performs it). */
+import { getJson, postJson } from "./http";
 
 export interface BrokerReadinessResponse {
   data?: Record<string, unknown>;
@@ -46,5 +48,29 @@ export function getValidationSummary(index: string) {
   return getJson<ValidationSummaryResponse>(
     `/api/v1/strategy/validation-summary?index=${encodeURIComponent(index)}`,
     { timeoutMs: 10000 },
+  );
+}
+
+/**
+ * Operator "Reconcile & Recover" — the ONLY on-demand recovery action. Calls the
+ * backend convergence endpoint; the frontend NEVER computes reconciliation. The
+ * block can only lift because broker truth converged server-side.
+ * Returns the raw Response — the caller owns verdict parsing (unchanged from the
+ * pre-service call site in SystemHealthPanel).
+ */
+export function resolveReconciliation(index: string): Promise<Response> {
+  return postJson(
+    `/api/v1/live/reconciliation/resolve?recover=true&index=${encodeURIComponent(index)}`,
+  );
+}
+
+/** Stage 3B — operator-gated adoption of one unknown manual broker order. */
+export function adoptReconciliationOrder(
+  brokerOrderId: string,
+  index: string,
+): Promise<Response> {
+  return postJson(
+    `/api/v1/live/reconciliation/adopt-order?brokerOrderId=${encodeURIComponent(brokerOrderId)}` +
+      `&index=${encodeURIComponent(index)}`,
   );
 }
