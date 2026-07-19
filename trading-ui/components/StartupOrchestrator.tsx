@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { usePolling } from '@/hooks/usePolling';
 import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
+import { useAuthRefresh } from '@/providers/AuthProvider';
 import {
   getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw,
   setEmergencyStop as apiSetEmergencyStop, setExecutionMode, setFyersToken,
@@ -56,15 +57,18 @@ const StartupOrchestrator = ({
   onStatusChange?: (running: boolean) => void;
   compact?: boolean;
 }) => {
-  const [status, setStatus]           = useState<StartupStatus>({ state: 'LOADING', message: 'Checking...' });
+  const [status, setStatus] = useState<StartupStatus>({ state: 'LOADING', message: 'Checking...' });
   const [isProcessing, setIsProcessing] = useState(false);
 
   // Fyers auth UI
   const [waitingForCallback, setWaitingForCallback] = useState(false);
-  const [showManualPaste, setShowManualPaste]       = useState(false);
-  const [manualToken, setManualToken]               = useState('');
-  const [manualSaving, setManualSaving]             = useState(false);
-  const [authMsg, setAuthMsg]                       = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [showManualPaste, setShowManualPaste] = useState(false);
+  const [manualToken, setManualToken] = useState('');
+  const [manualSaving, setManualSaving] = useState(false);
+  const [authMsg, setAuthMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // Force an immediate /auth/status refetch the moment a login/token action succeeds,
+  // so the connection status reflects near-instantly instead of on the next auth poll.
+  const refreshAuth = useAuthRefresh();
 
   // Execution Mode state — sourced exclusively from the backend
   const [execMode, setExecMode] = useState<ExecutionModeState | null>(null);
@@ -136,7 +140,7 @@ const StartupOrchestrator = ({
   const openFyersLogin = async () => {
     setAuthMsg(null);
     try {
-      const res  = await getFyersAuthUrlRaw();
+      const res = await getFyersAuthUrlRaw();
       const data = await res.json();
       if (data.status !== 'success' || !data.url) {
         setAuthMsg({ type: 'error', text: data.message || 'Could not generate login URL.' });
@@ -159,9 +163,10 @@ const StartupOrchestrator = ({
     setManualSaving(true);
     setAuthMsg(null);
     try {
-      const res  = await setFyersToken({ access_token: t });
+      const res = await setFyersToken({ access_token: t });
       const data = await res.json();
       if (data.status === 'success') {
+        refreshAuth();   // reflect the connection immediately, not on the next poll
         setAuthMsg({ type: 'success', text: '✓ Token verified! Starting engine…' });
         setManualToken('');
         setShowManualPaste(false);
@@ -185,11 +190,11 @@ const StartupOrchestrator = ({
     // The start endpoint returns "success" even with an expired token —
     // it just silently fails to backfill candles. We gate it here.
     try {
-      const authRes  = await getFyersTokenStatusRaw();
+      const authRes = await getFyersTokenStatusRaw();
       const authData = await authRes.json();
       if (!authData.valid) {
         setStatus({
-          state:   'AUTHENTICATING',
+          state: 'AUTHENTICATING',
           message: 'Fyers Login Required',
           details: 'Token expired — login to connect live data',
         });
@@ -236,10 +241,11 @@ const StartupOrchestrator = ({
       if (isCancelled()) return;
       if (t.valid) {
         setWaitingForCallback(false);
+        refreshAuth();   // reflect the connection immediately, not on the next poll
         setAuthMsg({ type: 'success', text: '✓ Fyers connected! Starting engine…' });
         setTimeout(() => startEngine(), 800);
       }
-    } catch (_) {}
+    } catch (_) { }
   }, 2000, { enabled: waitingForCallback, immediate: false });
 
   // ── Stop engine ──────────────────────────────────────────────────────
@@ -250,7 +256,7 @@ const StartupOrchestrator = ({
       await apiStopEngine({ index: selectedIndex });
       setStatus({ state: 'IDLE', message: 'Stopped' });
       if (onStatusChange) onStatusChange(false);
-    } catch (_) {} finally {
+    } catch (_) { } finally {
       setIsProcessing(false);
     }
   };
@@ -329,33 +335,33 @@ const StartupOrchestrator = ({
     // object every tick would re-trigger the effect forever.
     setStatus((prev) =>
       prev.state === next.state &&
-      prev.message === next.message &&
-      prev.details === next.details &&
-      prev.executionMode === next.executionMode
+        prev.message === next.message &&
+        prev.details === next.details &&
+        prev.executionMode === next.executionMode
         ? prev
         : next,
     );
   }, [engineStatus, status.state, onStatusChange]);
 
   // ── Derived ──────────────────────────────────────────────────────────
-  const isLoading  = status.state === 'LOADING';
-  const isAuth     = status.state === 'AUTHENTICATING';
-  const isRunning  = status.state === 'WARMING_UP' || status.state === 'READY';
+  const isLoading = status.state === 'LOADING';
+  const isAuth = status.state === 'AUTHENTICATING';
+  const isRunning = status.state === 'WARMING_UP' || status.state === 'READY';
   const isStarting = status.state === 'STARTING';
 
   const borderCls =
-    status.state === 'READY'      ? 'bg-green-500/10 border-green-500/30' :
-    status.state === 'ERROR'      ? 'bg-red-500/10 border-red-500/30' :
-    status.state === 'WARMING_UP' ? 'bg-blue-500/10 border-blue-500/30' :
-    isAuth                        ? 'bg-orange-500/10 border-orange-500/30' :
-    'bg-gray-800/50 border-gray-700';
+    status.state === 'READY' ? 'bg-green-500/10 border-green-500/30' :
+      status.state === 'ERROR' ? 'bg-red-500/10 border-red-500/30' :
+        status.state === 'WARMING_UP' ? 'bg-blue-500/10 border-blue-500/30' :
+          isAuth ? 'bg-orange-500/10 border-orange-500/30' :
+            'bg-gray-800/50 border-gray-700';
 
   const iconCls =
-    status.state === 'READY'      ? 'bg-green-500/20 text-green-400' :
-    status.state === 'ERROR'      ? 'bg-red-500/20 text-red-400' :
-    isAuth                        ? 'bg-orange-500/20 text-orange-400' :
-    ['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
-    'bg-gray-700 text-gray-400';
+    status.state === 'READY' ? 'bg-green-500/20 text-green-400' :
+      status.state === 'ERROR' ? 'bg-red-500/20 text-red-400' :
+        isAuth ? 'bg-orange-500/20 text-orange-400' :
+          ['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) ? 'bg-blue-500/20 text-blue-400' :
+            'bg-gray-700 text-gray-400';
 
   // ── Execution Mode panel helpers ──────────────────────────────────────
 
@@ -401,14 +407,14 @@ const StartupOrchestrator = ({
   };
 
   const execToneClass = (t: ExecTone): string =>
-    t === 'ready'   ? 'text-green-200 bg-green-500/10 border-green-500/25'
-    : t === 'blocked' ? 'text-red-200 bg-red-500/10 border-red-500/30'
-    : t === 'paper'   ? 'text-gray-300 bg-gray-600/10 border-gray-600/25'
-    :                   'text-blue-200 bg-blue-500/10 border-blue-500/25'; // preparing (neutral)
+    t === 'ready' ? 'text-green-200 bg-green-500/10 border-green-500/25'
+      : t === 'blocked' ? 'text-red-200 bg-red-500/10 border-red-500/30'
+        : t === 'paper' ? 'text-gray-300 bg-gray-600/10 border-gray-600/25'
+          : 'text-blue-200 bg-blue-500/10 border-blue-500/25'; // preparing (neutral)
 
   const execStateColor = (t: ExecTone): string =>
     t === 'ready' ? 'text-green-300' : t === 'blocked' ? 'text-red-300'
-    : t === 'paper' ? 'text-gray-300' : 'text-blue-300';
+      : t === 'paper' ? 'text-gray-300' : 'text-blue-300';
 
   const prepIcon = (step: PrepStep): string => {
     if (step.ok === true) return '✓';
@@ -446,11 +452,10 @@ const StartupOrchestrator = ({
                 onClick={() => selectMode('PAPER')}
                 disabled={modeChanging || execMode.emergencyStop}
                 title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select PAPER mode'}
-                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${
-                  execMode.selectedMode === 'PAPER'
+                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${execMode.selectedMode === 'PAPER'
                     ? 'bg-amber-600/30 text-amber-300 border-r border-amber-600/30'
                     : 'text-gray-400 hover:text-gray-200 border-r border-gray-700 hover:bg-gray-800 disabled:opacity-50'
-                }`}
+                  }`}
               >
                 PAPER
               </button>
@@ -458,11 +463,10 @@ const StartupOrchestrator = ({
                 onClick={() => selectMode('LIVE')}
                 disabled={modeChanging || execMode.emergencyStop}
                 title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select LIVE — execution is prepared automatically before market open; the next valid signal places a real Zerodha order'}
-                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${
-                  execMode.selectedMode === 'LIVE'
+                className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${execMode.selectedMode === 'LIVE'
                     ? 'bg-green-600/25 text-green-300'
                     : 'text-gray-400 hover:text-gray-200 hover:bg-gray-800 disabled:opacity-50'
-                }`}
+                  }`}
               >
                 {modeChanging ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
                 LIVE
@@ -627,14 +631,13 @@ const StartupOrchestrator = ({
               disabled={isProcessing || isStarting || isLoading}
               title={
                 isStarting || isProcessing ? 'Engine starting...' :
-                isLoading ? undefined :
-                'Engine can be started before market open'
+                  isLoading ? undefined :
+                    'Engine can be started before market open'
               }
-              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${
-                isProcessing || isStarting || isLoading
+              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${isProcessing || isStarting || isLoading
                   ? 'bg-gray-700 text-gray-500 cursor-not-allowed opacity-50'
                   : 'bg-blue-600 hover:bg-blue-500 text-white'
-              }`}>
+                }`}>
               {isStarting
                 ? <><Loader2 size={15} className="animate-spin" /> Starting…</>
                 : <><Play size={15} fill="currentColor" /> Start Engine</>}
@@ -656,11 +659,10 @@ const StartupOrchestrator = ({
               </p>
               <div className="flex gap-2">
                 <button onClick={openFyersLogin} disabled={waitingForCallback}
-                  className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
-                    waitingForCallback
+                  className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${waitingForCallback
                       ? 'bg-orange-800/50 text-orange-400 cursor-not-allowed'
                       : 'bg-orange-600 hover:bg-orange-500 text-white shadow-lg shadow-orange-900/30'
-                  }`}>
+                    }`}>
                   {waitingForCallback
                     ? <><Loader2 size={15} className="animate-spin" /> Waiting for Fyers login…</>
                     : <><ExternalLink size={15} /> Login with Fyers</>}
@@ -673,9 +675,8 @@ const StartupOrchestrator = ({
             </div>
 
             {authMsg && (
-              <div className={`text-sm px-3 py-2 rounded-lg font-medium ${
-                authMsg.type === 'success' ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'
-              }`}>
+              <div className={`text-sm px-3 py-2 rounded-lg font-medium ${authMsg.type === 'success' ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'
+                }`}>
                 {authMsg.text}
               </div>
             )}
@@ -697,11 +698,10 @@ const StartupOrchestrator = ({
                   rows={3} placeholder="Paste Fyers access token here…"
                   className="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-lg text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:border-blue-500 resize-none" />
                 <button onClick={saveManualToken} disabled={manualSaving || !manualToken.trim()}
-                  className={`py-2 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 ${
-                    manualSaving || !manualToken.trim()
+                  className={`py-2 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 ${manualSaving || !manualToken.trim()
                       ? 'bg-gray-700 text-gray-500 cursor-not-allowed'
                       : 'bg-blue-600 hover:bg-blue-500 text-white'
-                  }`}>
+                    }`}>
                   {manualSaving ? <><Loader2 size={14} className="animate-spin" /> Verifying…</> : 'Save & Start'}
                 </button>
               </div>
@@ -727,11 +727,11 @@ const StartupOrchestrator = ({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-4">
             <div className={`p-3 rounded-xl ${iconCls}`}>
-              {status.state === 'READY'   && <CheckCircle2 size={24} />}
-              {status.state === 'ERROR'   && <AlertCircle size={24} />}
+              {status.state === 'READY' && <CheckCircle2 size={24} />}
+              {status.state === 'ERROR' && <AlertCircle size={24} />}
               {['LOADING', 'WARMING_UP', 'STARTING'].includes(status.state) && <Loader2 size={24} className="animate-spin" />}
-              {isAuth                     && <ShieldCheck size={24} />}
-              {status.state === 'IDLE'    && <Play size={24} />}
+              {isAuth && <ShieldCheck size={24} />}
+              {status.state === 'IDLE' && <Play size={24} />}
             </div>
             <div>
               <div className="text-lg font-bold text-white tracking-tight">{status.message}</div>
@@ -774,14 +774,13 @@ const StartupOrchestrator = ({
                 disabled={isProcessing || isStarting || isLoading}
                 title={
                   isStarting || isProcessing ? 'Engine starting...' :
-                  isLoading ? undefined :
-                  'Engine can be started before market open'
+                    isLoading ? undefined :
+                      'Engine can be started before market open'
                 }
-                className={`px-6 py-2.5 rounded-xl font-bold shadow-lg transition-all flex items-center gap-2 ${
-                  isProcessing || isStarting || isLoading
+                className={`px-6 py-2.5 rounded-xl font-bold shadow-lg transition-all flex items-center gap-2 ${isProcessing || isStarting || isLoading
                     ? 'bg-gray-700 text-gray-500 cursor-not-allowed opacity-50'
                     : 'bg-blue-600 hover:bg-blue-500 text-white shadow-blue-900/20'
-                }`}>
+                  }`}>
                 {isStarting
                   ? <><Loader2 size={18} className="animate-spin" /> Starting…</>
                   : <><Play size={18} fill="currentColor" /> Start Engine</>}
@@ -801,11 +800,10 @@ const StartupOrchestrator = ({
               </p>
               <div className="flex gap-2">
                 <button onClick={openFyersLogin} disabled={waitingForCallback}
-                  className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
-                    waitingForCallback
+                  className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${waitingForCallback
                       ? 'bg-orange-800/50 text-orange-400 cursor-not-allowed'
                       : 'bg-orange-600 hover:bg-orange-500 text-white shadow-lg shadow-orange-900/30'
-                  }`}>
+                    }`}>
                   {waitingForCallback
                     ? <><Loader2 size={15} className="animate-spin" /> Waiting for Fyers login…</>
                     : <><ExternalLink size={15} /> Login with Fyers</>}
@@ -819,9 +817,8 @@ const StartupOrchestrator = ({
 
             {/* Feedback message */}
             {authMsg && (
-              <div className={`text-sm px-3 py-2 rounded-lg font-medium ${
-                authMsg.type === 'success' ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'
-              }`}>
+              <div className={`text-sm px-3 py-2 rounded-lg font-medium ${authMsg.type === 'success' ? 'bg-green-500/20 text-green-300' : 'bg-red-500/20 text-red-300'
+                }`}>
                 {authMsg.text}
               </div>
             )}
@@ -844,11 +841,10 @@ const StartupOrchestrator = ({
                   rows={3} placeholder="Paste Fyers access token here…"
                   className="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-lg text-xs text-white placeholder-gray-500 font-mono focus:outline-none focus:border-blue-500 resize-none" />
                 <button onClick={saveManualToken} disabled={manualSaving || !manualToken.trim()}
-                  className={`py-2 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 ${
-                    manualSaving || !manualToken.trim()
+                  className={`py-2 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 ${manualSaving || !manualToken.trim()
                       ? 'bg-gray-700 text-gray-500 cursor-not-allowed'
                       : 'bg-blue-600 hover:bg-blue-500 text-white'
-                  }`}>
+                    }`}>
                   {manualSaving ? <><Loader2 size={14} className="animate-spin" /> Verifying…</> : 'Save & Start'}
                 </button>
               </div>
