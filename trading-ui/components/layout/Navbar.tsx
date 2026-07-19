@@ -104,6 +104,15 @@ const Navbar: React.FC<NavbarProps> = ({
             <span className="text-lg font-semibold" style={{ color: 'var(--text-hi)' }}>TradeKit</span>
           </div>
 
+          {/* P0 (audit H4): engaged emergency stop must be visible on EVERY viewport.
+              Lives here (always-rendered left cluster), not in the md-hidden pill. */}
+          {emergencyStop && (
+            <div className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-red-900/70 border border-red-500 text-red-200 animate-pulse"
+                 title="Execution emergency stop is ENGAGED — no LIVE orders will be sent. Disengage from the engine panel.">
+              ⛔ E-STOP
+            </div>
+          )}
+
           {/* Dashboard view tabs — rendered immediately after the TradeKit title */}
           {headerNav && (
             <div className="hidden lg:flex items-center">{headerNav}</div>
@@ -126,14 +135,6 @@ const Navbar: React.FC<NavbarProps> = ({
           }`} style={tradingMode === 'live' ? { color: 'var(--bear)' } : { color: 'var(--accent)', borderColor: 'var(--accent)' }}>
             {tradingMode}
           </div>
-          {/* P0 promotion (Phase 6): engaged emergency stop is never hidden —
-              it previously surfaced only inside StartupOrchestrator's panel. */}
-          {emergencyStop && (
-            <div className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-red-900/70 border border-red-500 text-red-200 animate-pulse"
-                 title="Execution emergency stop is ENGAGED — no LIVE orders will be sent. Disengage from the engine panel.">
-              ⛔ E-STOP
-            </div>
-          )}
           <span style={{ color: 'var(--line)' }}>|</span>
           <div>
             <span style={{ color: 'var(--text-mid)' }}>NIFTY: </span>
