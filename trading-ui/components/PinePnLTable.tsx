@@ -149,7 +149,8 @@ export const PinePnLTable = ({ className = "" }: { className?: string }) => {
       {/* Pine Script Style Header */}
       <div className="bg-[#111] p-2 border-b border-gray-800 flex justify-between items-center">
         <h3 className="text-[11px] font-bold text-gray-300">PINE SCRIPT T2 TABLE</h3>
-        <span className="text-[10px] text-gray-500">{statusData.engineRunning ? '🟢 LIVE' : '🔴 STOPPED'}</span>
+        {/* "RUNNING" = engine run-state. "LIVE" is reserved for execution mode (audit H5). */}
+        <span className="text-[10px] text-gray-500">{statusData.engineRunning ? '🟢 RUNNING' : '🔴 STOPPED'}</span>
       </div>
 
       {/* Book result banner */}

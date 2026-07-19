@@ -1,11 +1,15 @@
 'use client'
 
 import React, { useState, useEffect } from "react";
+import { useExecutionMode } from '@/providers/StrategyProvider';
 import StrikePricesTable from './StrikePricesTable';
 import AccountSummary from './AccountSummary';
 import TradingChart from './TradingChart';
 
 const MobileTradingDashboard = () => {
+  // Selected Mode is routing authority — read from the single /live/execution-mode
+  // poller (StrategyProvider), never hardcoded (audit H3). null = not yet loaded.
+  const execMode = useExecutionMode() as { selectedMode?: string } | null;
   const [activeTab, setActiveTab] = useState<'strikes' | 'account' | 'chart'>('strikes');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -107,28 +111,18 @@ const MobileTradingDashboard = () => {
         )}
       </div>
 
-      {/* Mobile Quick Actions */}
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        <button
-          disabled
-          title="Future: Auto Buy — PAPER manual entry not yet implemented."
-          className="px-3 py-2 bg-green-600/30 text-white/40 text-sm rounded cursor-not-allowed opacity-50 flex items-center justify-center gap-1"
-        >
-          🤖 Auto Buy
-        </button>
-        <button
-          disabled
-          title="Future: Auto Sell — PAPER manual entry not yet implemented."
-          className="px-3 py-2 bg-red-600/30 text-white/40 text-sm rounded cursor-not-allowed opacity-50 flex items-center justify-center gap-1"
-        >
-          🤖 Auto Sell
-        </button>
-      </div>
-
-      {/* Mobile Status */}
+      {/* Mobile Status — mode badge from backend truth, never hardcoded */}
       <div className="mt-3 text-xs text-gray-400 text-center">
-        <span className="inline-block px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/20 font-bold text-[10px] uppercase tracking-widest">PAPER</span>
-        <span className="ml-1.5 text-gray-500">· Live Data</span>
+        {execMode === null ? (
+          <span className="inline-block px-2 py-0.5 rounded bg-gray-500/15 text-gray-400 border border-gray-500/20 font-bold text-[10px] uppercase tracking-widest">MODE —</span>
+        ) : execMode.selectedMode === 'LIVE' ? (
+          <span className="inline-block px-2 py-0.5 rounded bg-red-900/50 text-red-400 border border-red-500/50 font-bold text-[10px] uppercase tracking-widest">LIVE</span>
+        ) : (
+          <>
+            <span className="inline-block px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/20 font-bold text-[10px] uppercase tracking-widest">PAPER</span>
+            <span className="ml-1.5 text-gray-500">· Live Data</span>
+          </>
+        )}
       </div>
     </div>
   );
