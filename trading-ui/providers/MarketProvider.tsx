@@ -34,6 +34,9 @@ interface MarketContextValue extends MarketState {
   subscribeSnapshot: Subscribe;
   subscribeHealth: Subscribe;
   subscribeQuotes: Subscribe;
+  /** Out-of-band quote refresh (the manual "Refresh Market Data" button) — not a
+   *  poll; mirrors StrategyProvider.refreshMtm. Read-only, never touches engine state. */
+  refreshQuotes: () => Promise<void>;
 }
 
 const MarketContext = createContext<MarketContextValue | null>(null);
@@ -89,6 +92,11 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
     { enabled: quoteSubs > 0, deps: [quoteSubs] },
   );
 
+  const refreshQuotes = async () => {
+    const json: IndexQuotesResponse | null = await getIndexQuotes();
+    if (json?.data?.quotes) setQuotes(json.data.quotes);
+  };
+
   return (
     <MarketContext.Provider
       value={{
@@ -101,6 +109,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
         subscribeSnapshot,
         subscribeHealth,
         subscribeQuotes,
+        refreshQuotes,
       }}
     >
       {children}
@@ -142,4 +151,10 @@ export function useIndexQuotes(): Record<string, unknown> | null {
   const ctx = useMarketContext();
   useResource(ctx.subscribeQuotes);
   return ctx.quotes;
+}
+
+/** Manual out-of-band quote refresh. Reads context WITHOUT adding a subscription —
+ *  callers already subscribe via useIndexQuotes(). */
+export function useRefreshQuotes(): () => Promise<void> {
+  return useMarketContext().refreshQuotes;
 }

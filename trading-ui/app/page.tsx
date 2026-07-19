@@ -3,11 +3,10 @@
 import { useState, useRef, useEffect } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useAuth } from "@/providers/AuthProvider";
-import { useIndexQuotes, useMarketHealth, useSelectedIndex } from "@/providers/MarketProvider";
+import { useIndexQuotes, useMarketHealth, useRefreshQuotes, useSelectedIndex } from "@/providers/MarketProvider";
 import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
-import { getIndexQuotes } from "@/services/market";
 import {
-  engineAction, getManualTradesRaw, getStrategyConfigRaw, manualTradeEntry,
+  getManualTradesRaw, getStrategyConfigRaw, manualTradeEntry,
   manualTradeExit, startEngine,
 } from "@/services/strategy";
 import { useMtmProtection } from "@/hooks/useMtmProtection";
@@ -105,20 +104,13 @@ function formatLastData(isoString: string | null | undefined): string {
 }
 
 export default function Home() {
-  const [leftWidth, setLeftWidth] = useState(50);
-  const [tableHeight, setTableHeight] = useState(500);
-  const [isResizable, setIsResizable] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
   const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'history' | 'validation'>('dashboard');
   // Mount the mobile tree OR the desktop tree — never both. Previously both were
   // rendered and one was hidden with CSS, so every polling component ran twice.
   // null until mounted (no viewport on the server): render neither tree.
   const isMobile = useIsMobile();
-  const [engineRunning, setEngineRunning] = useState(false);
   const [showQTPPopup, setShowQTPPopup] = useState(false);
   const [qtpIndex, setQTPIndex] = useState('NIFTY');
-  const [strategyStatus, setStrategyStatus] = useState<StrategyStatusShape | null>(null);
-  const [timeframe, setTimeframe] = useState('3');
 
   // Strike prices per index (10 strikes each, in S1-S5 groups)
   // QTP strike groups populated from saved Settings config per index — not hardcoded.
@@ -169,8 +161,6 @@ export default function Home() {
     setMounted(true);
   }, []);
 
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [killSwitchActive, setKillSwitchActive] = useState(false);
   // Phase 3: the selected index is a Market fact, owned by MarketProvider — not by
   // this page (Law 3). The providers key their polls off the same value, so status,
   // MTM and trades all follow the selector from one place.
@@ -180,13 +170,6 @@ export default function Home() {
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
 
 
-  // Live index prices — sourced from table-snapshot (single source of truth per CLAUDE.md).
-  // NIFTY is displayed in the top TradeKit header (Navbar); this page command bar
-  // shows BankNifty / VIX only, so NIFTY price is no longer tracked here.
-  const [bankNiftyPrice, setBankNiftyPrice] = useState<number | null>(null);
-  const [bankNiftyChangePercent, setBankNiftyChangePercent] = useState<number | null>(null);
-  const [vixPrice, setVixPrice] = useState<number | null>(null);
-  const [vixChangePercent, setVixChangePercent] = useState<number | null>(null);
   const [isRefreshingMarketData, setIsRefreshingMarketData] = useState(false);
 
   // Phase 3: connection comes from AuthProvider (the single /auth/status poller).
@@ -234,20 +217,15 @@ export default function Home() {
   // onward and does NOT gate on engineRunning or the 09:15 NORMAL_OPEN boundary, so the
   // header updates during PRE_OPEN_COLLECTION / PRE_OPEN_REFERENCE. Strategy entries are
   // still blocked by the backend until 09:15 — this display changes no trading behavior.
-  // Read-only loader shared by the 5s poll and the manual Refresh Market Data
-  // button. Updates header summary fields only; never touches engine/trade state.
   // Phase 3: MarketProvider owns the single /market/index-quotes poll. This page
-  // renders BankNifty + VIX from it (Navbar renders NIFTY from the same payload —
-  // one call now serves both, where each used to poll separately).
-  const quotes = useIndexQuotes();
-  useEffect(() => {
-    if (!quotes) return;
-    const q = quotes as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined>;
-    setBankNiftyPrice(q.bankNifty?.ltp ?? null);
-    setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
-    setVixPrice(q.vix?.ltp ?? null);
-    setVixChangePercent(q.vix?.changePercent ?? null);
-  }, [quotes]);
+  // renders BankNifty + VIX from it (Navbar renders NIFTY from the same payload).
+  // Phase B (audit #16): DERIVED from the provider payload — no useEffect+setState
+  // mirror. The manual button refreshes the provider's own state (useRefreshQuotes),
+  // so every consumer of the payload updates together.
+  const quotes = useIndexQuotes() as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined> | null;
+  const bankNiftyPrice = quotes?.bankNifty?.ltp ?? null;
+  const vixPrice = quotes?.vix?.ltp ?? null;
+  const refreshQuotes = useRefreshQuotes();
 
   // Manual Refresh Market Data — read-only quote refresh. Enabled regardless of
   // market state / engineRunning / warmup / active trades. Disabled only while
@@ -256,14 +234,7 @@ export default function Home() {
   const handleRefreshMarketData = async () => {
     setIsRefreshingMarketData(true);
     try {
-      // Read-only out-of-band quote refresh (the provider keeps polling on its own
-      // 5s cadence regardless). Never touches engine or trade state.
-      const out = await getIndexQuotes();
-      const q = (out?.data?.quotes ?? {}) as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined>;
-      setBankNiftyPrice(q.bankNifty?.ltp ?? null);
-      setBankNiftyChangePercent(q.bankNifty?.changePercent ?? null);
-      setVixPrice(q.vix?.ltp ?? null);
-      setVixChangePercent(q.vix?.changePercent ?? null);
+      await refreshQuotes();
     } catch (error) {
       console.error('Refresh Market Data failed:', error);
     } finally {
@@ -272,21 +243,11 @@ export default function Home() {
   };
 
   // Phase 3: StrategyProvider owns the single /strategy/status poll (2s).
-  const strategyStatusRaw = useStrategyStatus();
-  useEffect(() => {
-    try {
-      const result = { status: strategyStatusRaw ? 'success' : 'none', data: strategyStatusRaw as StrategyStatusShape | null };
-      if (result.status === 'success' && result.data) {
-        setStrategyStatus(result.data);
-        setEngineRunning(!!result.data.engineRunning);
-        if (result.data.config?.timeframe_minutes) {
-          setTimeframe(result.data.config.timeframe_minutes.toString());
-        }
-      }
-    } catch (error) {
-      console.error('Error applying strategy status:', error);
-    }
-  }, [strategyStatusRaw]);
+  // Phase B (audit #16): derived, not mirrored. `timeframe` follows the backend
+  // config echo — after a timeframe change the badge updates on the next status
+  // tick (≤2s) instead of an optimistic local set.
+  const strategyStatus = useStrategyStatus() as StrategyStatusShape | null;
+  const timeframe = strategyStatus?.config?.timeframe_minutes?.toString() ?? '3';
 
   // QTP Draggable handlers
   const handleQtpMouseDown = (e: React.MouseEvent) => {
@@ -325,43 +286,6 @@ export default function Home() {
     };
   }, [qtpDragging, qtpDragOffset]);
 
-  // Reset QTP position when popup opens
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (!isResizable) return;
-    setIsDragging(true);
-    e.preventDefault();
-  };
-
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isDragging || !isResizable || !containerRef.current) return;
-
-    const rect = containerRef.current.getBoundingClientRect();
-    const newLeftWidth = ((e.clientX - rect.left) / rect.width) * 100;
-
-    if (newLeftWidth >= 20 && newLeftWidth <= 80) {
-      setLeftWidth(Math.round(newLeftWidth));
-    }
-  };
-
-  const handleMouseUp = () => {
-    setIsDragging(false);
-  };
-
-  const handleEngineToggle = async () => {
-    const action = engineRunning ? 'stop' : 'start';
-    try {
-      const res = await engineAction(action, { index: selectedIndex });
-      const result = await res.json();
-      if (result.status === 'success') {
-        setEngineRunning(!engineRunning);
-      } else {
-        alert(`Failed to ${action} engine: ${result.message}`);
-      }
-    } catch (error) {
-      alert(`Error ${action}ing engine: ${error}`);
-    }
-  };
-
   const handleTimeframeChange = async (newTf: string) => {
     if ((strategyStatus?.activeTrades ?? 0) > 0) {
       alert("❌ Cannot change timeframe while trades are active. Please square off first.");
@@ -379,7 +303,7 @@ export default function Home() {
       });
       const result = await res.json();
       if (result.status === 'success') {
-        setTimeframe(newTf);
+        // Badge follows the backend config echo on the next /status tick (≤2s).
         alert(`✅ Engine restarting with ${newTf}m timeframe...`);
       } else {
         alert(`Failed to change timeframe: ${result.message}`);
@@ -387,10 +311,6 @@ export default function Home() {
     } catch (error) {
       alert(`Error changing timeframe: ${error}`);
     }
-  };
-
-  const handleSquareOffAll = () => {
-    console.log('Square off all positions');
   };
 
   const [qtpSubmitting, setQtpSubmitting] = useState(false);
@@ -673,12 +593,7 @@ export default function Home() {
 
   return (
     <MainLayout headerNav={navTabs} headerSummary={navSummary}>
-      <div
-        className="bg-[#0b1220] min-h-screen text-white p-1 select-none"
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-      >
+      <div className="bg-[#0b1220] min-h-screen text-white p-1 select-none">
 
         {/* Mobile mini status — Navbar's date/connection pill is hidden below md,
             so keep a slim status line for small screens only. */}
@@ -844,11 +759,7 @@ export default function Home() {
           {/* RIGHT command cluster — Row 1 Start/Stop · Row 2 Square Off All · Row 3 QTP | Refresh */}
           <div className="flex flex-col items-end gap-2 flex-shrink-0">
             {/* Row 1: Start/Stop Engine (primary) */}
-            <StartupOrchestrator
-              compact
-              selectedIndex={selectedIndex}
-              onStatusChange={(running) => setEngineRunning(running)}
-            />
+            <StartupOrchestrator compact selectedIndex={selectedIndex} />
 
             {/* Row 2: Square Off All (disabled/handler unchanged) */}
             <button
@@ -892,10 +803,7 @@ export default function Home() {
           <>
             {/* Engine control — full card (the compact bar is desktop-only) */}
             <div className="mb-3">
-              <StartupOrchestrator
-                selectedIndex={selectedIndex}
-                onStatusChange={(running) => setEngineRunning(running)}
-              />
+              <StartupOrchestrator selectedIndex={selectedIndex} />
             </div>
 
             {/* Action Bar — index selector + QTP only */}
@@ -945,7 +853,7 @@ export default function Home() {
                 {/* Strike Prices Table and Account Summary - Side by Side */}
                 <div className="flex gap-2 mb-2">
                   {/* Strike Prices Table - Left (60%) */}
-                  <div ref={containerRef} className="w-[60%]">
+                  <div className="w-[60%]">
                     <StrikePricesTable />
                   </div>
 

@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { usePolling } from '@/hooks/usePolling';
 import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
 import {
   getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw,
@@ -64,18 +65,12 @@ const StartupOrchestrator = ({
   const [manualToken, setManualToken]               = useState('');
   const [manualSaving, setManualSaving]             = useState(false);
   const [authMsg, setAuthMsg]                       = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const pollRef = useRef<NodeJS.Timeout | null>(null);
 
   // Execution Mode state — sourced exclusively from the backend
   const [execMode, setExecMode] = useState<ExecutionModeState | null>(null);
   const [modeChanging, setModeChanging] = useState(false);
   const [modeError, setModeError] = useState<string | null>(null);
   const [emergencyChanging, setEmergencyChanging] = useState(false);
-
-  // ── helpers ─────────────────────────────────────────────────────────────
-  const stopPoll = () => {
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-  };
 
   // ── Fetch execution mode from backend (read-only) ───────────────────────
   const fetchExecMode = useCallback(async () => {
@@ -125,7 +120,6 @@ const StartupOrchestrator = ({
     };
     init();
     fetchExecMode();
-    return stopPoll;
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Execution mode — Phase 3: StrategyProvider owns the single 4s poll ──
@@ -149,23 +143,10 @@ const StartupOrchestrator = ({
         return;
       }
       window.open(data.url, '_blank', 'noopener,noreferrer');
+      // Flipping this on is what starts the 2s token-status poll below (Phase B:
+      // shared usePolling engine instead of a hand-rolled setInterval + ref).
       setWaitingForCallback(true);
       setAuthMsg({ type: 'success', text: 'Fyers login opened in new tab. Complete login there, then return here.' });
-
-      // Poll token-status every 2 s until valid
-      stopPoll();
-      pollRef.current = setInterval(async () => {
-        try {
-          const r = await getFyersTokenStatusRaw();
-          const t = await r.json();
-          if (t.valid) {
-            stopPoll();
-            setWaitingForCallback(false);
-            setAuthMsg({ type: 'success', text: '✓ Fyers connected! Starting engine…' });
-            setTimeout(() => startEngine(), 800);
-          }
-        } catch (_) {}
-      }, 2000);
     } catch (e) {
       setAuthMsg({ type: 'error', text: e instanceof Error && e.message ? e.message : 'Network error.' });
     }
@@ -244,10 +225,27 @@ const StartupOrchestrator = ({
     }
   };
 
+  // ── OAuth wait: poll token-status every 2s while the login tab is open ──
+  // (Phase B, audit #11: shared usePolling instead of setInterval + pollRef.
+  // Behavior preserved: first check after 2s, stops on valid token, on Stop
+  // Engine, and on unmount.)
+  usePolling(async (isCancelled) => {
+    try {
+      const r = await getFyersTokenStatusRaw();
+      const t = await r.json();
+      if (isCancelled()) return;
+      if (t.valid) {
+        setWaitingForCallback(false);
+        setAuthMsg({ type: 'success', text: '✓ Fyers connected! Starting engine…' });
+        setTimeout(() => startEngine(), 800);
+      }
+    } catch (_) {}
+  }, 2000, { enabled: waitingForCallback, immediate: false });
+
   // ── Stop engine ──────────────────────────────────────────────────────
   const stopEngine = async () => {
     setIsProcessing(true);
-    stopPoll();
+    setWaitingForCallback(false);
     try {
       await apiStopEngine({ index: selectedIndex });
       setStatus({ state: 'IDLE', message: 'Stopped' });
