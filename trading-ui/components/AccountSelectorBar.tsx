@@ -30,16 +30,9 @@ interface Props {
 export default function AccountSelectorBar({
   accounts, accountsLoaded, activeAccountId, onSelectAccount,
 }: Props) {
-  // NOTE: the original inline JSX had an extra closing </div> after the two
-  // dropdown+button rows, so the "Account List (when multiple)" chip strip
-  // renders OUTSIDE the bg-[#1f2937] header div — as a sibling, not nested
-  // inside it. That is a pre-existing structural quirk with zero behavior
-  // change requested by this program; reproduced exactly via the Fragment
-  // below rather than "fixed" as part of a mechanical extraction.
   return (
-    <>
-      <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+    <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs text-gray-400">Account:</span>
             {accountsLoaded && accounts.length === 0 ? (
@@ -90,7 +83,6 @@ export default function AccountSelectorBar({
             </button>
           </div>
         </div>
-      </div>
 
       {/* Account List (when multiple) — read-only broker accounts */}
       {accounts.length > 1 && (
@@ -111,6 +103,6 @@ export default function AccountSelectorBar({
           ))}
         </div>
       )}
-    </>
+    </div>
   );
 }
