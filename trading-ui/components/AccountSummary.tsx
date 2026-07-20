@@ -1,7 +1,6 @@
 'use client'
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Shield } from 'lucide-react';
 import { useStrategyTrades } from '@/providers/StrategyProvider';
 import {
   deleteRiskControls, engineAction, getRiskControlsRaw,
@@ -10,18 +9,9 @@ import {
 import { useMtmProtection } from '@/hooks/useMtmProtection';
 import { useBookTrade } from '@/hooks/useBookTrade';
 import { getBrokerAccountsRaw } from '@/services/broker';
-
-// Public, masked broker account shape from GET /api/v1/broker/accounts.
-// Owned by Settings > Broker Routing. No secrets/tokens are ever read here.
-interface BrokerAccount {
-  id: string;
-  broker: string;
-  accountName: string;
-  clientId?: string;
-  enabled?: boolean;
-  tokenStatus?: string;
-  lastValidatedAt?: string | null;
-}
+import AccountSelectorBar, { type BrokerAccount } from './AccountSelectorBar';
+import RowRiskControls from './RowRiskControls';
+import AccountTriggerPopup from './AccountTriggerPopup';
 
 interface TradeRow {
   strike: string;
@@ -625,80 +615,12 @@ const AccountSummary = ({
 
   return (
     <div className={`tk-table-wrap ${className}`}>
-      {/* Account Selector Section */}
-      <div className="bg-[#1f2937] border-b border-gray-700 px-3 py-2">
-        <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs text-gray-400">Account:</span>
-            {accountsLoaded && accounts.length === 0 ? (
-              <span className="text-xs text-gray-400 italic">
-                No broker accounts configured · Add account in Broker Routing
-              </span>
-            ) : (
-              <select
-                value={activeAccountId}
-                onChange={(e) => setActiveAccountId(e.target.value)}
-                disabled={accounts.length === 0}
-                className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-400 disabled:opacity-50"
-              >
-                {accounts.map(acc => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.accountName} ({acc.broker})
-                  </option>
-                ))}
-              </select>
-            )}
-            <span className="text-[10px] text-gray-500 border border-gray-700 rounded px-1.5 py-0.5">
-              Execution: PAPER
-            </span>
-          </div>
-
-          <div className="flex gap-2">
-            <button
-              disabled={true}
-              className="px-3 py-1.5 rounded-md text-xs font-bold bg-gray-700/50 text-gray-500 border border-gray-600/30 cursor-not-allowed flex items-center gap-2"
-              title="Real broker order execution is not yet implemented in the current shadow-validation phase."
-            >
-              <Shield size={12} />
-              Live Execution Pending
-            </button>
-            <button
-              disabled
-              title="Add accounts from Settings > Broker Routing"
-              className="bg-green-600/40 text-green-300/50 px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1 cursor-not-allowed opacity-50"
-            >
-              <span className="text-lg">+</span> Add Account
-            </button>
-            <button
-              disabled
-              title="Manage/remove accounts from Settings > Broker Routing"
-              className="bg-red-600/40 text-red-300/50 px-3 py-1.5 rounded-md text-xs font-bold cursor-not-allowed opacity-50"
-            >
-              Remove
-            </button>
-          </div>
-          </div>
-        </div>
-
-        {/* Account List (when multiple) — read-only broker accounts */}
-        {accounts.length > 1 && (
-          <div className="mt-2 flex flex-wrap gap-1">
-            {accounts.map(acc => (
-              <div
-                key={acc.id}
-                onClick={() => setActiveAccountId(acc.id)}
-                className={`px-2 py-1 rounded text-[10px] cursor-pointer transition-colors ${
-                  acc.id === activeAccountId
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-                }`}
-              >
-                {acc.accountName}
-                <span className="ml-1 text-gray-400">{acc.broker}</span>
-              </div>
-            ))}
-          </div>
-        )}
+      <AccountSelectorBar
+        accounts={accounts}
+        accountsLoaded={accountsLoaded}
+        activeAccountId={activeAccountId}
+        onSelectAccount={setActiveAccountId}
+      />
 
       {bookResult && (
         <div className={`px-3 py-1.5 text-[11px] font-semibold border-b border-gray-800 ${
@@ -736,48 +658,16 @@ const AccountSummary = ({
                 </td>
                 <td className="px-1 py-1 text-gray-300 font-mono text-[9px]">
                   {trade.isActive && trade.tradeId ? (
-                    <div className="flex flex-col gap-0.5">
-                      <div className="flex items-center gap-0.5">
-                        <input
-                          type="number"
-                          step="any"
-                          placeholder="SL"
-                          title="Row SL in ₹ (compared to floating P&L). Empty = no SL."
-                          value={rowRisk[trade.tradeId]?.sl ?? ''}
-                          onChange={(e) => setRowRiskField(trade.tradeId!, 'sl', e.target.value)}
-                          className="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0.5 text-gray-100 text-[9px]"
-                        />
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          placeholder="TGT"
-                          title="Row Target in ₹ (>0, compared to floating P&L). Empty = no target."
-                          value={rowRisk[trade.tradeId]?.target ?? ''}
-                          onChange={(e) => setRowRiskField(trade.tradeId!, 'target', e.target.value)}
-                          className="w-12 bg-gray-600 border border-gray-500 rounded px-1 py-0.5 text-gray-100 text-[9px]"
-                        />
-                      </div>
-                      <div className="flex items-center gap-0.5">
-                        <button
-                          onClick={() => saveRowRisk(trade.tradeId!)}
-                          disabled={rowRiskSaving === trade.tradeId}
-                          className="px-1 py-0.5 text-[8px] font-bold rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
-                        >
-                          {rowRiskSaving === trade.tradeId ? '…' : 'Save'}
-                        </button>
-                        <button
-                          onClick={() => clearRowRisk(trade.tradeId!)}
-                          disabled={rowRiskSaving === trade.tradeId}
-                          className="px-1 py-0.5 text-[8px] font-bold rounded bg-gray-700 hover:bg-gray-600 text-gray-200 disabled:opacity-50"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                      {rowRiskErr[trade.tradeId] && (
-                        <span className="text-red-400 text-[8px] whitespace-nowrap">{rowRiskErr[trade.tradeId]}</span>
-                      )}
-                    </div>
+                    <RowRiskControls
+                      sl={rowRisk[trade.tradeId]?.sl ?? ''}
+                      target={rowRisk[trade.tradeId]?.target ?? ''}
+                      error={rowRiskErr[trade.tradeId]}
+                      saving={rowRiskSaving === trade.tradeId}
+                      onChangeSl={(v) => setRowRiskField(trade.tradeId!, 'sl', v)}
+                      onChangeTarget={(v) => setRowRiskField(trade.tradeId!, 'target', v)}
+                      onSave={() => saveRowRisk(trade.tradeId!)}
+                      onClear={() => clearRowRisk(trade.tradeId!)}
+                    />
                   ) : (
                     <span className="text-gray-700 text-[9px]">—</span>
                   )}
@@ -983,95 +873,14 @@ const AccountSummary = ({
 
       {/* Trigger Popup (no background overlay) */}
       {triggerPopup?.show && (
-        <div 
-          ref={popupRef}
-          className="fixed z-50 bg-[#c0c8d4] border-2 border-blue-600 rounded shadow-xl"
-          style={{ 
-            left: popupPosition.x,
-            top: popupPosition.y,
-            cursor: isDragging ? 'grabbing' : 'default'
-          }}
-        >
-          {/* Header with Trade button - Draggable */}
-          <div
-            className="flex items-center justify-between px-3 py-2 border-b border-gray-400 cursor-grab active:cursor-grabbing"
-            onMouseDown={handleMouseDown}
-          >
-            <span className="px-4 py-1 bg-gray-400/50 text-gray-600 text-sm font-bold rounded">
-              {triggerPopup?.strike}
-            </span>
-            <button
-              onClick={() => setTriggerPopup(null)}
-              className="text-gray-600 hover:text-black text-lg font-bold leading-none ml-2"
-            >
-              ×
-            </button>
-          </div>
-
-          {/* Action Buttons */}
-          <div className="p-3 space-y-2">
-            <p className="text-[10px] text-amber-600/80 mb-1">⚠ Future PAPER manual entry. Uses same ownership path as QTP.</p>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                disabled
-                title="Future PAPER manual entry. Uses same ownership path as QTP."
-                className="px-4 py-2 bg-gray-200 text-blue-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
-              >
-                LE
-              </button>
-              <button
-                disabled
-                title="Future PAPER manual entry. Uses same ownership path as QTP."
-                className="px-4 py-2 bg-gray-200 text-blue-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
-              >
-                LX
-              </button>
-              <button
-                disabled
-                title="Future PAPER manual entry. Uses same ownership path as QTP."
-                className="px-4 py-2 bg-gray-200 text-red-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
-              >
-                SX
-              </button>
-              <button
-                disabled
-                title="Future PAPER manual entry. Uses same ownership path as QTP."
-                className="px-4 py-2 bg-gray-200 text-red-300/50 font-bold text-sm border border-gray-300 rounded cursor-not-allowed opacity-50"
-              >
-                SE
-              </button>
-            </div>
-
-            {/* Price Info */}
-            <div className="bg-white rounded p-2 mt-2 space-y-1 text-xs border border-gray-300">
-              <div className="flex justify-between">
-                <span className="text-gray-600">Strike(CE)</span>
-                <span className="text-black font-semibold">{triggerPopup?.ceStrike}</span>
-              </div>
-              <div className="flex justify-between pl-4">
-                <span className="text-gray-500 text-[10px]">CE Price</span>
-                <span className="text-blue-600 font-semibold">₹{triggerPopup?.cePrice}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-gray-600">Strike(PE)</span>
-                <span className="text-black font-semibold">{triggerPopup?.peStrike}</span>
-              </div>
-              <div className="flex justify-between pl-4">
-                <span className="text-gray-500 text-[10px]">PE Price</span>
-                <span className="text-red-600 font-semibold">₹{triggerPopup?.pePrice}</span>
-              </div>
-            </div>
-
-            {/* Exit All Button */}
-            <button
-              disabled
-              title="Future PAPER manual entry. Uses same ownership path as QTP."
-              className="w-full px-3 py-2 bg-[#4a6fa5]/40 text-white/50 text-sm font-bold rounded cursor-not-allowed opacity-50 mt-2"
-            >
-              Exit All
-            </button>
-          </div>
-        </div>
+        <AccountTriggerPopup
+          popup={triggerPopup}
+          position={popupPosition}
+          isDragging={isDragging}
+          popupRef={popupRef}
+          onMouseDownHeader={handleMouseDown}
+          onClose={() => setTriggerPopup(null)}
+        />
       )}
     </div>
   );
