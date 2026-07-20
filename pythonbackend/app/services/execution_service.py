@@ -520,15 +520,25 @@ class ExecutionService:
         for leg, price in (("CE", getattr(strike, "ce_close", None)),
                            ("PE", getattr(strike, "pe_close", None))):
             ref = self._resolve_instrument(leg, strike_price)
-            # RC1 — an EXIT must actually close: price the LIMIT past LTP so it
-            # crosses the spread and fills, rather than resting as a passive limit
-            # that leaves a naked leg / stale order. ENTRY keeps LIMIT @ LTP. The
-            # recorded exit P&L still comes from the real broker fill (the poller),
-            # never this limit ceiling — so parity/PAPER/replay are unaffected.
-            limit_price = price
-            if is_exit and price is not None:
-                tick = float(getattr(ref, "tick_size", 0) or _DEFAULT_TICK)
-                limit_price = _marketable_exit_price(price, side, tick)
+            # EXIT: marketable LIMIT (#83) — crosses the spread so a close fills instead
+            # of resting as a passive limit / leaving a stale order.
+            # ENTRY: MARKET — both straddle legs must fill TOGETHER in ~ms. A passive
+            # LIMIT@LTP entry leg rests whenever its price ticks away in the moment after
+            # placement, leaving a NAKED single leg (2026-07-20: a PE entry LIMIT@96.5
+            # rested ~57s → ~56s naked short CE). Zerodha allows MARKET for NIFTY/BANKNIFTY
+            # current+near weekly/monthly, non-deep-ITM (<5%); a restricted contract rejects
+            # → the existing _partial_fail_closed flattens the filled sibling (never a naked
+            # leg). The recorded entry price is the REAL broker fill (live_fill_bridge),
+            # never a limit — so PAPER / replay / parity are unaffected.
+            if is_exit:
+                order_type = "LIMIT"
+                limit_price = price
+                if price is not None:
+                    tick = float(getattr(ref, "tick_size", 0) or _DEFAULT_TICK)
+                    limit_price = _marketable_exit_price(price, side, tick)
+            else:
+                order_type = "MARKET"
+                limit_price = None
             if is_exit and exit_qty_by_leg and int(exit_qty_by_leg.get(leg, 0)) > 0:
                 # EXIT closes EXACTLY the opened quantity (broker-fill truth of what this
                 # position holds) — never a recompute. This is the invariant that keeps
@@ -549,7 +559,7 @@ class ExecutionService:
                         leg, getattr(label, "value", label), qty)
             legs.append({
                 "broker_symbol": ref.tradingsymbol,
-                "side": side, "qty": qty, "product": "MIS", "order_type": "LIMIT",
+                "side": side, "qty": qty, "product": "MIS", "order_type": order_type,
                 "limit_price": limit_price, "leg": leg, "intent": intent,
                 "lots": lots,
                 "straddle_group_id": group_id,
