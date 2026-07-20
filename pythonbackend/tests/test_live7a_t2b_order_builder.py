@@ -85,9 +85,11 @@ def test_two_leg_payload_matrix(monkeypatch, intent, is_long, exp_side):
         from app.services.execution_service import _DEFAULT_TICK, _marketable_exit_price
         assert ce["limit_price"] == _marketable_exit_price(210.0, exp_side, _DEFAULT_TICK)
         assert pe["limit_price"] == _marketable_exit_price(190.0, exp_side, _DEFAULT_TICK)
-    else:
-        assert ce["limit_price"] == 210.0 and pe["limit_price"] == 190.0
-    assert ce["order_type"] == "LIMIT" and ce["product"] == "MIS"
+        assert ce["order_type"] == "LIMIT" and pe["order_type"] == "LIMIT"
+    else:  # ENTRY → MARKET order (no limit price; both legs fill together)
+        assert ce["order_type"] == "MARKET" and pe["order_type"] == "MARKET"
+        assert ce["limit_price"] is None and pe["limit_price"] is None
+    assert ce["product"] == "MIS"
 
 
 def test_resolver_success_banknifty(monkeypatch):

@@ -98,13 +98,17 @@ def _svc(monkeypatch):
     return svc
 
 
-def test_entry_legs_keep_ltp(monkeypatch):
+def test_entry_legs_are_market(monkeypatch):
+    # ENTRY legs are MARKET orders (no limit price) so both straddle legs fill together;
+    # a passive LIMIT@LTP entry leg would rest and leave a naked leg. EXIT stays LIMIT.
     svc = _svc(monkeypatch)
     legs = svc._build_live_legs(label="S3", is_long=False,
                                 intent="ENTRY", time_tag="t")
     by = {l["leg"]: l for l in legs}
-    assert by["CE"]["side"] == "SELL" and by["CE"]["limit_price"] == 168.0
-    assert by["PE"]["side"] == "SELL" and by["PE"]["limit_price"] == 97.0
+    assert by["CE"]["side"] == "SELL" and by["CE"]["order_type"] == "MARKET"
+    assert by["CE"]["limit_price"] is None
+    assert by["PE"]["side"] == "SELL" and by["PE"]["order_type"] == "MARKET"
+    assert by["PE"]["limit_price"] is None
 
 
 def test_exit_legs_are_marketable(monkeypatch):

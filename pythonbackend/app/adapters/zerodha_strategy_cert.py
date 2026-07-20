@@ -140,19 +140,30 @@ def _validate_side_phase(
 def _validate_price_phase(
     leg: dict[str, Any], *, ce_close: float | None, pe_close: float | None
 ) -> dict[str, Any]:
-    """Phase 6 — price authority: CE uses ce_close, PE uses pe_close; never synthetic.
-    ENTRY legs price AT the per-leg LTP. EXIT legs price the LTP-derived *marketable*
-    limit (RC1 — crosses the spread so a close actually fills); still sourced from the
-    correct per-leg close, never the synthetic straddle."""
+    """Phase 6 — price authority. ENTRY legs are MARKET orders (no limit price — both
+    straddle legs fill together; the recorded entry price is the real broker fill). EXIT
+    legs price the LTP-derived *marketable* LIMIT (RC1 — crosses the spread so a close
+    actually fills), sourced from the correct per-leg close, never the synthetic straddle."""
     from app.services.execution_service import _DEFAULT_TICK, _marketable_exit_price
     opt = leg.get("leg", "")
+    order_type = str(leg.get("order_type", "LIMIT")).upper()
     limit_price = leg.get("limit_price")
     ltp = ce_close if opt == "CE" else pe_close
     is_exit = str(leg.get("intent", "")).upper() == "EXIT"
+    if order_type == "MARKET":
+        # A MARKET entry carries NO limit price (Kite price=0). Certified when there is
+        # genuinely no limit price attached — the fill price comes from the broker.
+        return {
+            "legType": opt, "orderType": "MARKET", "price": limit_price,
+            "priceSource": "MARKET_NO_LIMIT", "ltp": ltp, "marketableExit": False,
+            "expectedPrice": None, "neverSynthetic": True,
+            "passed": limit_price is None,
+        }
     expected = (_marketable_exit_price(ltp, leg.get("side", ""), _DEFAULT_TICK)
                 if is_exit and ltp is not None else ltp)
     return {
         "legType":       opt,
+        "orderType":     order_type,
         "price":         limit_price,
         "priceSource":   "ce_close" if opt == "CE" else "pe_close",
         "ltp":           ltp,

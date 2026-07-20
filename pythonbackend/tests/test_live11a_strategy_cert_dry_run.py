@@ -158,8 +158,8 @@ async def test_full_payload_short_entry(monkeypatch):
     assert ce["product"] == "MIS"
     assert ce["variety"] == "regular"
     assert ce["quantity"] == SHORT_LOTS * LOT_SIZE            # 6 × 65 = 390
-    assert ce["order_type"] == "LIMIT"
-    assert ce["price"] == 215.5                               # ce_close
+    assert ce["order_type"] == "MARKET"                       # ENTRY is a MARKET order
+    assert ce["price"] == 0                                   # MARKET → no limit price
     assert ce["trigger_price"] == 0
     assert ce["validity"] == "DAY"
     assert "correlation_id" in ce and ce["correlation_id"]
@@ -170,7 +170,7 @@ async def test_full_payload_short_entry(monkeypatch):
     assert pe["exchange"] == "NFO"
     assert pe["transaction_type"] == "SELL"
     assert pe["quantity"] == SHORT_LOTS * LOT_SIZE
-    assert pe["price"] == 185.0                               # pe_close
+    assert pe["order_type"] == "MARKET" and pe["price"] == 0  # MARKET entry, no limit price
 
 
 @pytest.mark.asyncio
@@ -304,7 +304,9 @@ async def test_quantity_validation(monkeypatch, action, side, lots):
 
 @pytest.mark.asyncio
 async def test_price_authority_per_leg(monkeypatch):
-    """Phase 6 — CE uses ce_close, PE uses pe_close; never combined/synthetic."""
+    """Phase 6 — ENTRY legs are MARKET orders: no per-leg limit price, so a synthetic
+    straddle price can never leak in. (Per-leg LTP authority for priced LIMITs is exercised
+    on the EXIT path — see the marketable-exit assertions in test_live7a_t2b.)"""
     _patch_master(monkeypatch)
     runner = _make_runner(ce_close=312.75, pe_close=198.50)
     report = await run_strategy_cert_dry_run(
@@ -312,15 +314,14 @@ async def test_price_authority_per_leg(monkeypatch):
     )
     assert "error" not in report
 
-    assert report["CE_order"]["price"] == 312.75   # ce_close
-    assert report["PE_order"]["price"] == 198.50   # pe_close
+    assert report["CE_order"]["price"] == 0 and report["PE_order"]["price"] == 0
+    assert report["CE_order"]["order_type"] == "MARKET"
+    assert report["PE_order"]["order_type"] == "MARKET"
 
     pv = report["phases"]["priceValidation"]
-    assert pv["CE"]["priceSource"] == "ce_close"
-    assert pv["CE"]["price"]       == 312.75
+    assert pv["CE"]["priceSource"] == "MARKET_NO_LIMIT"
     assert pv["CE"]["neverSynthetic"] is True
-    assert pv["PE"]["priceSource"] == "pe_close"
-    assert pv["PE"]["price"]       == 198.50
+    assert pv["PE"]["priceSource"] == "MARKET_NO_LIMIT"
     assert pv["PE"]["neverSynthetic"] is True
     assert pv["passed"]            is True
 
