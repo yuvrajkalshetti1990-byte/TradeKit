@@ -16,7 +16,6 @@ import ValidationDashboard from '@/components/ValidationDashboard';
 import SystemHealthPanel from '@/components/SystemHealthPanel';
 import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
-import TradingHistory from "@/components/TradingHistory";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 import QtpPanel from '@/components/QtpPanel';
 
@@ -102,7 +101,7 @@ function formatLastData(isoString: string | null | undefined): string {
 }
 
 export default function Home() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'history' | 'validation'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'validation'>('dashboard');
   // Mount the mobile tree OR the desktop tree — never both. Previously both were
   // rendered and one was hidden with CSS, so every polling component ran twice.
   // null until mounted (no viewport on the server): render neither tree.
@@ -112,6 +111,10 @@ export default function Home() {
   // stays mounted so selections/lots persist across close/open (as before).
   const [showQTPPopup, setShowQTPPopup] = useState(false);
   const [qtpOpenPos, setQtpOpenPos] = useState({ x: 0, y: 0 });
+  // Phase D (audit #17): the ACCOUNT MTM pill always shows the P0 facts (value,
+  // peak, stop, ON/OFF, HALTED); the config form (Target/Trigger/Jump/SL +
+  // SAVE/RESET) is P3 configuration — one click away behind the ⚙ toggle.
+  const [showAccountMtmConfig, setShowAccountMtmConfig] = useState(false);
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -260,15 +263,15 @@ export default function Home() {
       >
         📊 Charts
       </button>
-      <button
-        onClick={() => setActiveTab('history')}
-        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'history'
-            ? 'bg-blue-600 text-white'
-            : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
+      {/* Phase D (audit #19): /trades is the single trades surface — this is a
+          navigation link, not a second in-page history view. */}
+      <a
+        href="/trades"
+        title="Trades — Pine P&L, active/history ledgers and full session history"
+        className="px-3 py-1 text-sm font-medium rounded-md transition-colors text-gray-300 hover:text-white hover:bg-gray-700"
       >
-        🗂 History
-      </button>
+        🗂 Trades
+      </a>
       <button
         onClick={() => setActiveTab('validation')}
         className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
@@ -334,9 +337,14 @@ export default function Home() {
         </span>
       )}
       <span style={{ color: 'var(--line)' }}>|</span>
-      {/* Timeframe Selector */}
-      <div className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold">
-        <span className="text-[10px] opacity-70">TF:</span>
+      {/* Timeframe Selector — destructive control: changing it RESTARTS the engine
+          (Phase D, audit #18: amber warning styling so it no longer reads as a
+          cosmetic dropdown; behavior unchanged — same confirm + restart path). */}
+      <div
+        className="flex items-center gap-1 bg-amber-600/20 text-amber-400 px-2 py-0.5 rounded border border-amber-600/40 font-bold"
+        title="⚠ Changing the timeframe RESTARTS the engine for the selected index. Blocked while trades are active."
+      >
+        <span className="text-[10px] opacity-70">⚠ TF:</span>
         <select
           value={timeframe}
           onChange={(e) => handleTimeframeChange(e.target.value)}
@@ -454,12 +462,21 @@ export default function Home() {
                 >
                   {accountTopCfg.enabled ? '● ON' : '○ OFF'}
                 </button>
+                <button
+                  onClick={() => setShowAccountMtmConfig(v => !v)}
+                  title={showAccountMtmConfig ? 'Hide protection config' : 'Edit protection config (Target / Trigger / Jump / SL)'}
+                  className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                    showAccountMtmConfig ? 'bg-blue-700 text-blue-200' : 'bg-gray-700 text-gray-400 hover:text-gray-200'
+                  }`}
+                >
+                  ⚙ {showAccountMtmConfig ? 'HIDE' : 'CONFIG'}
+                </button>
                 {mtmSummary?.account?.protection?.halted && (
                   <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
                 )}
               </div>
               {/* Row 1.5: saved protection config */}
-              {mtmSummary?.account?.savedConfig && (
+              {showAccountMtmConfig && mtmSummary?.account?.savedConfig && (
                 <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
                   <span className="text-gray-600">Saved:</span>
                   <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
@@ -468,7 +485,8 @@ export default function Home() {
                   <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
                 </div>
               )}
-              {/* Row 2: editable config inputs + save/reset */}
+              {/* Row 2: editable config inputs + save/reset (behind the ⚙ toggle) */}
+              {showAccountMtmConfig && (
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <div className="flex items-center gap-1">
                   <span className="text-gray-500">Target</span>
@@ -513,6 +531,7 @@ export default function Home() {
                   <span className="text-[9px] text-red-400">{saveAccountError}</span>
                 )}
               </div>
+              )}
             </div>
           </div>
 
@@ -642,18 +661,6 @@ export default function Home() {
               {activeTab === 'charts' && (
                 <div className="animate-in fade-in zoom-in-95 duration-500">
                   <TradingChart />
-                </div>
-              )}
-
-              {activeTab === 'history' && (
-                <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-                  <div className="flex justify-end mb-2">
-                    <a href="/trades" className="text-xs text-blue-400 hover:text-blue-300 underline"
-                       title="Full trades view — includes the Pine Script P&L table">
-                      Full trades + Pine P&L →
-                    </a>
-                  </div>
-                  <TradingHistory />
                 </div>
               )}
 
