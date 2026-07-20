@@ -92,15 +92,19 @@ def _wire_cancel(monkeypatch, *, open_orders=()):
     monkeypatch.setattr("app.services.live_execution_service.cancel_live_order", _cancel)
 
 
-def _wire_broker(monkeypatch, *, orders=(_ORDER,), trades=(_TRADE_FILL,)):
+def _wire_broker(monkeypatch, *, orders=(_ORDER,), trades=(_TRADE_FILL,), ok=True):
     """The impl falls back to fetch_kite_orderbook/tradebook (no injectors are passed by the
-    recover loop), so patch those + creds. The real map/convert helpers run on _ORDER shape."""
+    recover loop), so patch those + creds. Real fetch_kite_orderbook/tradebook ALWAYS return
+    the reconciliation contract {"ok", "data", "error"} (see _fetch() in zerodha_readonly.py) —
+    this must match that shape exactly, otherwise the test masks the same production defect
+    (2026-07-20, order 260720220867610: consuming the wrapped dict as the orders list itself
+    iterated its keys as strings and raised AttributeError on the first `.get()` call)."""
     monkeypatch.setattr("app.adapters.zerodha_readonly.get_readonly_zerodha_creds",
                         lambda: ("k", "t"))
     monkeypatch.setattr("app.adapters.zerodha_readonly.fetch_kite_orderbook",
-                        lambda **k: list(orders))
+                        lambda **k: {"ok": ok, "data": list(orders), "error": None})
     monkeypatch.setattr("app.adapters.zerodha_readonly.fetch_kite_tradebook",
-                        lambda **k: list(trades))
+                        lambda **k: {"ok": ok, "data": list(trades), "error": None})
 
 
 def _wire_db(monkeypatch, *, existing_by_symbol, trade_orders, recorder=None):
@@ -349,6 +353,125 @@ async def test_one_bad_adopt_skipped_flow_continues(monkeypatch):
     assert out["adoptedOrders"] == ["Z9"]
     assert out["adoptSkipped"] == [{"brokerOrderId": "ZBAD", "reason": "NO_TRADE_MAPPING"}]
     assert inserts["live_orders"] == 1               # only the good one recorded
+
+
+# ── 2026-07-20 P0 regression: production incident order 260720220867610 ──────
+#
+# Reproduces the exact production case: reconciliation surfaces the SAME broker order
+# as both BROKER_ORDER_DB_MISSING and FILL_MISMATCH (both adoptable). Uses the REAL
+# fetch_kite_orderbook/fetch_kite_tradebook contract shape ({"ok","data","error"}) via
+# _wire_broker — NOT a stubbed-out operator_adopt_broker_order — so this test exercises
+# the actual _operator_adopt_broker_order_impl fetch-unwrap path that crashed with
+# AttributeError in production, plus the dedup fix in the adopt loop itself.
+_PROD_ORDER_ID = "260720220867610"
+
+
+def _r1_duplicate_findings_same_order(order_id=_PROD_ORDER_ID, sym=_SYM):
+    """The exact production shape: one broker order surfaced via BOTH mismatch types."""
+    ms = [
+        {"type": "BROKER_ORDER_DB_MISSING", "severity": "BLOCKING",
+         "brokerOrderId": order_id, "brokerSymbol": sym,
+         "reason": "Broker order exists with no matching DB live_order",
+         "recommendedAction": "Manual: adopt into DB or flatten"},
+        {"type": "FILL_MISMATCH", "severity": "BLOCKING",
+         "brokerOrderId": order_id, "brokerSymbol": sym,
+         "reason": "Broker fill exists with no matching DB fill",
+         "recommendedAction": "Adopt broker fill as truth"},
+    ]
+    return {"ok": True, "blocked": True, "overallStatus": "RECONCILIATION_REQUIRED",
+            "blockingReasons": ["BROKER_ORDER_DB_MISSING", "FILL_MISMATCH"],
+            "recovery": {"broker_orphans": 0, "orphaned_trades": []},
+            "report": {"mismatches": ms}}
+
+
+@pytest.mark.asyncio
+async def test_prod_incident_duplicate_finding_same_order_adopted_exactly_once(monkeypatch):
+    """The 2026-07-20 production shape (order 260720220867610, BROKER_ORDER_DB_MISSING +
+    FILL_MISMATCH for the SAME order) is adopted exactly once — proves the dedup fix.
+    Before the fix this called _operator_adopt_broker_order_impl twice for one order;
+    now the second occurrence is skipped by the seen-order-id guard before any fetch."""
+    order = {**_ORDER, "order_id": _PROD_ORDER_ID}
+    fill = {**_TRADE_FILL, "order_id": _PROD_ORDER_ID}
+    r1 = _r1_duplicate_findings_same_order()
+    calls = _wire_recon(monkeypatch, [r1, _blocked(), _clean()])
+    _wire_cancel(monkeypatch)
+    _wire_broker(monkeypatch, orders=(order,), trades=(fill,))
+    rec = _wire_db(monkeypatch,
+                   existing_by_symbol=[{"broker_order_id": "ENTRY1", "trade_id": "TID"}],
+                   trade_orders=[{"correlation_id": "g_ENTRY_CE",
+                                  "straddle_group_id": "SR_x_ENTRY_y"}])
+    _wire_runner_no_trade(monkeypatch)
+
+    out = await llr.operator_reconcile_and_recover(index="NIFTY")
+
+    # Adopted exactly once, not twice — the core dedup proof.
+    assert out["adoptedOrders"] == [_PROD_ORDER_ID]
+    assert out["adoptSkipped"] == []
+    assert rec["live_orders"] == 1 and rec["fills"] == 1   # one insert, not two
+    assert out["clean"] is True and out["blocked"] is False
+    # r1 + ONE adopt-internal recon + final r2 — proves the impl ran once, not twice.
+    assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+async def test_prod_attributeerror_fixed_real_impl_no_longer_crashes(monkeypatch):
+    """Direct proof the production AttributeError is fixed: calls the REAL
+    _operator_adopt_broker_order_impl (not operator_reconcile_and_recover, not a stub)
+    with fetch_orderbook/fetch_tradebook returning the real wrapped contract shape
+    {"ok","data","error"} — the exact shape fetch_kite_orderbook/tradebook always return.
+    Before the fix, consuming that dict directly as the orders/trades list iterated its
+    keys as strings and raised AttributeError on the first `.get()` call. This must now
+    resolve to a normal ORDER_NOT_FOUND_AT_BROKER / adopted outcome, never an exception."""
+    from app.services.live_lifecycle_runtime import _operator_adopt_broker_order_impl
+
+    monkeypatch.setattr(llr, "is_runtime_reconciliation_enabled", lambda: True)
+    monkeypatch.setattr("app.adapters.zerodha_readonly.get_readonly_zerodha_creds",
+                        lambda: ("k", "t"))
+
+    async def _recon(**kw):
+        return {"ok": True, "blocked": False, "overallStatus": "OK",
+                "report": {"mismatches": []}}
+    monkeypatch.setattr(llr, "run_position_reconciliation", _recon)
+
+    order = {**_ORDER, "order_id": _PROD_ORDER_ID}
+    fill = {**_TRADE_FILL, "order_id": _PROD_ORDER_ID}
+    _wire_db(monkeypatch,
+             existing_by_symbol=[{"broker_order_id": "ENTRY1", "trade_id": "TID"}],
+             trade_orders=[{"correlation_id": "g_ENTRY_CE", "straddle_group_id": "SR_x_ENTRY_y"}])
+    monkeypatch.setattr("app.runtime.registry.get_runner",
+                        lambda idx: types.SimpleNamespace(
+                            state=types.SimpleNamespace(active_trades=[])))
+
+    # This is the production contract shape — a dict, never a bare list.
+    result = await _operator_adopt_broker_order_impl(
+        broker_order_id=_PROD_ORDER_ID, index="NIFTY",
+        fetch_orderbook=lambda **k: {"ok": True, "data": [order], "error": None},
+        fetch_tradebook=lambda **k: {"ok": True, "data": [fill], "error": None})
+
+    assert result["adopted"] is True
+    assert result["reason"] != "ORDER_NOT_FOUND_AT_BROKER"  # would mean iteration broke
+
+
+@pytest.mark.asyncio
+async def test_adopt_fetch_reports_not_ok_stays_blocked_fail_closed(monkeypatch):
+    """A real fetch failure (ok=False in the wrapped contract — e.g. a Kite 5xx/timeout)
+    must fail closed as FETCH_FAILED, never crash and never adopt. Symbol stays BLOCKED
+    at the final reconciliation."""
+    _wire_recon(monkeypatch, [_r1_with_adoptable(order_id=_PROD_ORDER_ID), _blocked(),
+                              _blocked()])
+    _wire_cancel(monkeypatch)
+    _wire_broker(monkeypatch, orders=(), trades=(), ok=False)
+    rec = _wire_db(monkeypatch,
+                   existing_by_symbol=[{"broker_order_id": "ENTRY1", "trade_id": "TID"}],
+                   trade_orders=[{"correlation_id": "g_ENTRY_CE",
+                                  "straddle_group_id": "SR_x_ENTRY_y"}])
+    _wire_runner_no_trade(monkeypatch)
+
+    out = await llr.operator_reconcile_and_recover(index="NIFTY")
+    assert out["adoptedOrders"] == []
+    assert out["adoptSkipped"] == [{"brokerOrderId": _PROD_ORDER_ID, "reason": "FETCH_FAILED"}]
+    assert rec["live_orders"] == 0                # nothing written on a fetch failure
+    assert out["blocked"] is True
 
 
 async def _async_true():

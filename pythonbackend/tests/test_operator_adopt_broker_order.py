@@ -84,7 +84,8 @@ async def test_adopt_happy_path_records_books_and_clean(monkeypatch):
 
     out = await llr.operator_adopt_broker_order(
         broker_order_id="Z9", index="NIFTY",
-        fetch_orderbook=lambda **k: [_ORDER], fetch_tradebook=lambda **k: [_TRADE_FILL],
+        fetch_orderbook=lambda **k: {"ok": True, "data": [_ORDER]},
+        fetch_tradebook=lambda **k: {"ok": True, "data": [_TRADE_FILL]},
         get_runner_fn=lambda: _runner_with_trade("TID"), reconcile_trade_fn=_rc)
     assert out["adopted"] is True
     assert out["tradeId"] == "TID" and out["leg"] == "CE"
@@ -101,8 +102,8 @@ async def test_adopt_conflict_existing_exit_leg_fails_closed(monkeypatch):
               # already has an EXIT CE leg → tangled/phantom → refuse, defer to repair.
               trade_orders=[{"correlation_id": "g_EXIT_CE", "straddle_group_id": "SR_x_EXIT_y"}])
     out = await llr.operator_adopt_broker_order(
-        broker_order_id="Z9", fetch_orderbook=lambda **k: [_ORDER],
-        fetch_tradebook=lambda **k: [_TRADE_FILL])
+        broker_order_id="Z9", fetch_orderbook=lambda **k: {"ok": True, "data": [_ORDER]},
+        fetch_tradebook=lambda **k: {"ok": True, "data": [_TRADE_FILL]})
     assert out["adopted"] is False
     assert out["reason"] == "ADOPT_CONFLICT_EXISTING_EXIT"
     assert out["leg"] == "CE" and out["tradeId"] == "TID"
@@ -112,8 +113,8 @@ async def test_adopt_conflict_existing_exit_leg_fails_closed(monkeypatch):
 async def test_adopt_order_not_found_at_broker(monkeypatch):
     _patch_common(monkeypatch)
     out = await llr.operator_adopt_broker_order(
-        broker_order_id="Z9", fetch_orderbook=lambda **k: [],
-        fetch_tradebook=lambda **k: [])
+        broker_order_id="Z9", fetch_orderbook=lambda **k: {"ok": True, "data": []},
+        fetch_tradebook=lambda **k: {"ok": True, "data": []})
     assert out["adopted"] is False and out["reason"] == "ORDER_NOT_FOUND_AT_BROKER"
 
 
@@ -122,8 +123,8 @@ async def test_adopt_order_not_filled(monkeypatch):
     _patch_common(monkeypatch)
     open_order = {**_ORDER, "status": "OPEN", "filled_quantity": 0}
     out = await llr.operator_adopt_broker_order(
-        broker_order_id="Z9", fetch_orderbook=lambda **k: [open_order],
-        fetch_tradebook=lambda **k: [])
+        broker_order_id="Z9", fetch_orderbook=lambda **k: {"ok": True, "data": [open_order]},
+        fetch_tradebook=lambda **k: {"ok": True, "data": []})
     assert out["adopted"] is False and out["reason"].startswith("ORDER_NOT_FILLED")
 
 
@@ -132,8 +133,8 @@ async def test_adopt_no_trade_mapping(monkeypatch):
     _patch_common(monkeypatch)
     _patch_db(monkeypatch, existing_by_symbol=[], trade_orders=[])
     out = await llr.operator_adopt_broker_order(
-        broker_order_id="Z9", fetch_orderbook=lambda **k: [_ORDER],
-        fetch_tradebook=lambda **k: [_TRADE_FILL])
+        broker_order_id="Z9", fetch_orderbook=lambda **k: {"ok": True, "data": [_ORDER]},
+        fetch_tradebook=lambda **k: {"ok": True, "data": [_TRADE_FILL]})
     assert out["adopted"] is False and out["reason"] == "NO_TRADE_MAPPING"
 
 
@@ -144,8 +145,8 @@ async def test_adopt_already_recorded(monkeypatch):
               existing_by_symbol=[{"broker_order_id": "Z9", "trade_id": "TID"}],
               trade_orders=[])
     out = await llr.operator_adopt_broker_order(
-        broker_order_id="Z9", fetch_orderbook=lambda **k: [_ORDER],
-        fetch_tradebook=lambda **k: [_TRADE_FILL])
+        broker_order_id="Z9", fetch_orderbook=lambda **k: {"ok": True, "data": [_ORDER]},
+        fetch_tradebook=lambda **k: {"ok": True, "data": [_TRADE_FILL]})
     assert out["adopted"] is False and out["reason"] == "ALREADY_RECORDED"
 
 

@@ -830,12 +830,22 @@ async def operator_reconcile_and_recover(
         # the unresolved order simply remains in the final reconciliation → stays BLOCKED
         # for that symbol. Runs under the already-held _recon_run_lock via the lock-free
         # impl (the public wrapper's lock would deadlock — see _operator_adopt_broker_order_impl).
+        #
+        # Deduped by brokerOrderId (2026-07-20 P0): the SAME broker order can appear as
+        # both a BROKER_ORDER_DB_MISSING and a FILL_MISMATCH mismatch (both adoptable) —
+        # without this, the loop drove the adoption impl twice for one order in a single
+        # pass, which is what turned the 260720220867610 AttributeError into two identical
+        # entries in adoptSkipped. Each distinct brokerOrderId is attempted exactly once.
         adopted_orders: list[str] = []
         adopt_skipped: list[dict[str, Any]] = []
+        seen_order_ids: set[str] = set()
         for m in _actionable_mismatches(r1):
             if not m.get("adoptable"):
                 continue
             boid = m.get("brokerOrderId")
+            if boid in seen_order_ids:
+                continue
+            seen_order_ids.add(boid)
             try:
                 ares = await _operator_adopt_broker_order_impl(
                     broker_order_id=boid, broker=broker,
@@ -937,11 +947,24 @@ async def _operator_adopt_broker_order_impl(
     _ob = fetch_orderbook or fetch_kite_orderbook
     _tb = fetch_tradebook or fetch_kite_tradebook
     try:
-        orders = _ob(api_key=api_key, access_token=access_token) or []
-        trades = _tb(api_key=api_key, access_token=access_token) or []
+        ob_result = _ob(api_key=api_key, access_token=access_token) or {}
+        tb_result = _tb(api_key=api_key, access_token=access_token) or {}
     except Exception as exc:  # noqa: BLE001
         logger.warning("ADOPT_FETCH_FAILED | %s", type(exc).__name__)
         return {"adopted": False, "reason": "FETCH_FAILED"}
+    # fetch_kite_orderbook/tradebook (real or injected) always return the reconciliation
+    # contract {"ok", "data", "error"} — same as _safe_fetch in broker_capability_authority
+    # and payloads["orders"]/["fills"] in run_position_reconciliation. Consuming the dict
+    # itself as the orders/trades list (pre-fix behavior) iterated its KEYS as strings and
+    # raised AttributeError on the first `.get()` call — the exact 2026-07-20 production
+    # incident on order 260720220867610. Fail closed if either fetch reports not-ok.
+    if not ob_result.get("ok") or not tb_result.get("ok"):
+        logger.warning("ADOPT_FETCH_FAILED | ob_ok=%s | tb_ok=%s | ob_err=%s | tb_err=%s",
+                       ob_result.get("ok"), tb_result.get("ok"),
+                       ob_result.get("error"), tb_result.get("error"))
+        return {"adopted": False, "reason": "FETCH_FAILED"}
+    orders = ob_result.get("data") or []
+    trades = tb_result.get("data") or []
 
     order = next((o for o in orders
                   if str(o.get("order_id")) == str(broker_order_id)), None)
