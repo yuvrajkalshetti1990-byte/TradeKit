@@ -46,9 +46,13 @@ router = APIRouter(tags=["auto-strikes"])
 
 _IST = ZoneInfo("Asia/Kolkata")
 
-# Supported indices for this preview (mirrors IndexType but kept local to keep
-# this route read-only and decoupled from engine enums where possible).
-_SUPPORTED_INDICES: frozenset[str] = frozenset({"NIFTY", "BANKNIFTY", "SENSEX"})
+# Weekly/monthly classification + supported/monthly-only index sets moved to the
+# expiry_classification leaf service (issue #86 — services must not import the
+# routes layer). Re-imported here; downstream modules that import these names
+# from this route keep working.
+from app.services.expiry_classification import (  # noqa: E402
+    _MONTHLY_ONLY_INDICES, _SUPPORTED_INDICES, _classify_expiries,
+)
 
 # Fyers spot/index symbols used only for LIVE_QUOTE reference price.
 _SPOT_SYMBOL: dict[str, str] = {
@@ -103,29 +107,8 @@ def _ladder_offsets(atm: int) -> list[int]:
     return [-200, -100, 0, 100, 200]
 
 
-# Structurally monthly-only indices (FYERS-confirmed; mirrors the refresh
-# script constant). Missing weeklies here is expected, never staleness.
-_MONTHLY_ONLY_INDICES = {"BANKNIFTY"}
-
 _LABELS = ["S1", "S2", "S3", "S4", "S5"]
 _ROLES = ["ITM2", "ITM1", "ATM", "OTM1", "OTM2"]
-
-
-def _classify_expiries(all_expiries: list[date]) -> tuple[set[date], set[date]]:
-    """Split expiry dates into (weeklies, monthlies).
-
-    Monthly = the latest expiry within its (year, month). All earlier expiries
-    in that month are weeklies. This matches the Fyers monthly convention
-    (last weekly of the month becomes the monthly contract). Classification is
-    done over the full master set (past + future) so labels stay correct even
-    when an earlier expiry in the month has already passed.
-    """
-    by_month: dict[tuple[int, int], list[date]] = {}
-    for d in all_expiries:
-        by_month.setdefault((d.year, d.month), []).append(d)
-    monthlies = {max(group) for group in by_month.values()}
-    weeklies = {d for d in all_expiries if d not in monthlies}
-    return weeklies, monthlies
 
 
 def _err(code: str, message: str, http_status: int = 200, **extra: Any) -> dict[str, Any]:
