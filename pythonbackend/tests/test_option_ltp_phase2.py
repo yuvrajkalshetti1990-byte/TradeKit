@@ -412,8 +412,12 @@ def test_expired_candidate_adapter_reason_is_symbol_expired():
 
 
 def test_valid_future_candidate_still_reaches_providers():
-    from datetime import date, timedelta
-    f = date.today() + timedelta(days=7)
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    # IST date — the same clock the gate uses (option_ltp today_ist), so the
+    # test is stable in any host timezone (issue #88: date.today() is the
+    # host-local date, which lags IST between 18:30 and 24:00 UTC).
+    f = datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=7)
     ready = {
         "status": olp.STATUS_READY, "provider": olp.PROVIDER_FYERS,
         "providerSymbol": "NSE:X", "ltp": 100.0, "fresh": True,
@@ -427,8 +431,13 @@ def test_valid_future_candidate_still_reaches_providers():
 
 
 def test_expiry_day_itself_is_not_expired():
-    from datetime import date
-    t = date.today()
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    # "Today" MUST be the gate's today (IST — option_ltp.py today_ist). With
+    # host-local date.today() this test failed on the UTC server between
+    # 18:30 and 24:00 UTC, when the IST date is already tomorrow and the gate
+    # correctly ruled the candidate EXPIRED (issue #88).
+    t = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     ready = {
         "status": olp.STATUS_READY, "provider": olp.PROVIDER_FYERS,
         "providerSymbol": "NSE:X", "ltp": 100.0, "fresh": True,
