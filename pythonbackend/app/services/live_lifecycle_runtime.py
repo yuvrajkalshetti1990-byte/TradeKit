@@ -738,6 +738,12 @@ async def operator_reconcile_and_recover(
       3. Runtime sync owned by the RUNNER (existing lifecycle owner): remove the resolved
          orphan trades from active_trades + flatten their strikes. Fail closed if it
          fails, or no runner is available.
+      3b. Adopt loop: for every BROKER_ORDER_DB_MISSING that Recon #1 classified adoptable
+         (a manual Zerodha order TradeKit never recorded — e.g. an operator-closed naked
+         leg), drive the EXISTING guarded per-order adoption authority to record broker
+         truth. Reuses operator_adopt_broker_order's checks verbatim; a failed/ambiguous
+         adopt is skipped (never adopted, never aborts) so its symbol stays BLOCKED at the
+         final recon. Never forces CLEAN.
       4. Recon #2 (fresh broker fetch). ONLY this final reconciliation may persist CLEAN
          and naturally unblock entries.
 
@@ -807,18 +813,64 @@ async def operator_reconcile_and_recover(
                 return {"clean": False, "ran": True, "blocked": True,
                         "reason": "RUNTIME_SYNC_FAILED", "recovery": recovery}
 
+        # 3b. Adopt loop (2026-07-20) — reuse the EXISTING guarded per-order adoption
+        # authority for every BROKER_ORDER_DB_MISSING that Recon #1 already classified
+        # adoptable (an order the operator placed/closed MANUALLY at the broker that
+        # TradeKit never recorded — the naked-leg case). Reconciliation deliberately marks
+        # these "never auto-resolve", so before this loop a single Reconcile & Recover
+        # click could never converge them; the operator had to click each per-order Adopt
+        # button by hand. The loop simply drives that same authority for the adoptable set.
+        #
+        # It NEVER forces CLEAN: each adopt records broker truth (fills/exposure) and the
+        # final Recon #2 below is the ONLY step that may persist a CLEAN verdict. Every
+        # in-scope safety gate is preserved because we CALL the unmodified adoption impl —
+        # unrelated / manual / ambiguous orders self-reject (NO_TRADE_MAPPING /
+        # AMBIGUOUS_TRADE_MAPPING / ADOPT_CONFLICT_EXISTING_EXIT / not-flat) and stay
+        # isolated. A failed or ambiguous adopt is SKIPPED (never aborts the whole flow):
+        # the unresolved order simply remains in the final reconciliation → stays BLOCKED
+        # for that symbol. Runs under the already-held _recon_run_lock via the lock-free
+        # impl (the public wrapper's lock would deadlock — see _operator_adopt_broker_order_impl).
+        adopted_orders: list[str] = []
+        adopt_skipped: list[dict[str, Any]] = []
+        for m in _actionable_mismatches(r1):
+            if not m.get("adoptable"):
+                continue
+            boid = m.get("brokerOrderId")
+            try:
+                ares = await _operator_adopt_broker_order_impl(
+                    broker_order_id=boid, broker=broker,
+                    execution_account_id=execution_account_id, index=index)
+            except Exception as exc:  # noqa: BLE001 — one bad adopt never aborts the flow
+                logger.warning("OPERATOR_RECON_ADOPT_ERROR | order=%s | %s",
+                               boid, type(exc).__name__)
+                adopt_skipped.append({"brokerOrderId": boid,
+                                      "reason": f"ERROR:{type(exc).__name__}"})
+                continue
+            if ares.get("adopted"):
+                adopted_orders.append(boid)
+            else:
+                adopt_skipped.append({"brokerOrderId": boid, "reason": ares.get("reason")})
+        if adopted_orders or adopt_skipped:
+            logger.warning("OPERATOR_RECON_ADOPT_LOOP | adopted=%s | skipped=%s",
+                           adopted_orders, adopt_skipped)
+
         # 4. Recon #2 (fresh broker truth) — the ONLY step that may persist CLEAN.
         r2 = await run_position_reconciliation(
             broker=broker, execution_account_id=execution_account_id, persist=True)
         clean = bool(r2.get("ok")) and not r2.get("blocked")
         logger.warning(
-            "OPERATOR_RECON_FINAL | clean=%s | overall=%s | blocking=%s | resolvedOrphans=%s",
-            clean, r2.get("overallStatus"), r2.get("blockingReasons"), sorted(orphaned))
+            "OPERATOR_RECON_FINAL | clean=%s | overall=%s | blocking=%s | resolvedOrphans=%s "
+            "| adoptedOrders=%s | adoptSkipped=%s",
+            clean, r2.get("overallStatus"), r2.get("blockingReasons"), sorted(orphaned),
+            adopted_orders, adopt_skipped)
         return {"clean": clean, "ran": True, "blocked": not clean,
                 "reason": r2.get("overallStatus"),
                 "blockingReasons": r2.get("blockingReasons"),
                 "resolvedOrphans": sorted(orphaned), "recovery": recovery,
                 "cancelledOrders": cancels["cancelled"],
+                # 3b — what the adopt loop resolved / could not resolve, so the operator
+                # sees exactly which manual broker orders were absorbed and which remain.
+                "adoptedOrders": adopted_orders, "adoptSkipped": adopt_skipped,
                 # Stage 3A — surface the exact per-order mismatches from the final
                 # broker-truth reconciliation so the operator sees WHICH orders are
                 # unknown/working and the recommended action (not a bare "blocked").
@@ -848,127 +900,147 @@ async def operator_adopt_broker_order(
     off. Operator-triggered only; serialized by the shared recon lock. Injection seams
     (fetch_*, get_runner_fn, reconcile_trade_fn) keep it fully offline in tests."""
     async with _recon_run_lock:
-        if not is_runtime_reconciliation_enabled():
-            return {"adopted": False, "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
-        if not broker_order_id:
-            return {"adopted": False, "reason": "MISSING_BROKER_ORDER_ID"}
+        return await _operator_adopt_broker_order_impl(
+            broker_order_id=broker_order_id, broker=broker,
+            execution_account_id=execution_account_id, index=index,
+            fetch_orderbook=fetch_orderbook, fetch_tradebook=fetch_tradebook,
+            get_runner_fn=get_runner_fn, reconcile_trade_fn=reconcile_trade_fn)
 
-        # 1. Fresh broker truth for this order + its fills (READ-ONLY).
-        from app.adapters.zerodha_readonly import (
-            get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook,
-            map_kite_order_status, kite_order_to_simulated, kite_trade_to_simulated_fill,
-        )
-        creds = get_readonly_zerodha_creds()
-        if not creds:
-            return {"adopted": False, "reason": "NO_REGISTRY_CREDS"}
-        api_key, access_token = creds
-        _ob = fetch_orderbook or fetch_kite_orderbook
-        _tb = fetch_tradebook or fetch_kite_tradebook
-        try:
-            orders = _ob(api_key=api_key, access_token=access_token) or []
-            trades = _tb(api_key=api_key, access_token=access_token) or []
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("ADOPT_FETCH_FAILED | %s", type(exc).__name__)
-            return {"adopted": False, "reason": "FETCH_FAILED"}
 
-        order = next((o for o in orders
-                      if str(o.get("order_id")) == str(broker_order_id)), None)
-        if order is None:
-            return {"adopted": False, "reason": "ORDER_NOT_FOUND_AT_BROKER"}
-        status = map_kite_order_status(order.get("status"), order.get("filled_quantity"))
-        if status != "FILLED":
-            return {"adopted": False, "reason": f"ORDER_NOT_FILLED:{status}"}
-        order_fills = [t for t in trades if str(t.get("order_id")) == str(broker_order_id)]
-        if not order_fills:
-            return {"adopted": False, "reason": "NO_FILLS_AT_BROKER"}
-        sym = order.get("tradingsymbol")
+async def _operator_adopt_broker_order_impl(
+    *, broker_order_id: str, broker: str = "ZERODHA",
+    execution_account_id: str | None = None, index: str = "NIFTY",
+    fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+    get_runner_fn: Any = None, reconcile_trade_fn: Any = None,
+) -> dict[str, Any]:
+    """Lock-free body of ``operator_adopt_broker_order`` — the caller MUST already hold
+    ``_recon_run_lock``. Two callers do: the public wrapper above, and the adopt loop
+    inside ``operator_reconcile_and_recover`` (which already holds the lock). Split out
+    because ``asyncio.Lock`` is NOT reentrant: re-acquiring it from inside the recover
+    flow would deadlock. Behaviour is byte-identical to the previous inline body — every
+    guard (NO_TRADE_MAPPING / AMBIGUOUS / ADOPT_CONFLICT_EXISTING_EXIT / ALREADY_RECORDED /
+    not-filled / not-found) is preserved exactly; nothing is reimplemented or weakened."""
+    if not is_runtime_reconciliation_enabled():
+        return {"adopted": False, "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
+    if not broker_order_id:
+        return {"adopted": False, "reason": "MISSING_BROKER_ORDER_ID"}
 
-        # 2. It must be the DB-missing order (never already recorded).
-        from db.live_models import (
-            find_live_orders_by_symbol, get_live_orders_for_trade, insert_live_order,
-            insert_broker_fill, set_live_order_trade_id, get_trade_execution_id,
-        )
-        existing = await find_live_orders_by_symbol(sym)
-        if any(str(o.get("broker_order_id")) == str(broker_order_id) for o in existing):
-            return {"adopted": False, "reason": "ALREADY_RECORDED"}
+    # 1. Fresh broker truth for this order + its fills (READ-ONLY).
+    from app.adapters.zerodha_readonly import (
+        get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook,
+        map_kite_order_status, kite_order_to_simulated, kite_trade_to_simulated_fill,
+    )
+    creds = get_readonly_zerodha_creds()
+    if not creds:
+        return {"adopted": False, "reason": "NO_REGISTRY_CREDS"}
+    api_key, access_token = creds
+    _ob = fetch_orderbook or fetch_kite_orderbook
+    _tb = fetch_tradebook or fetch_kite_tradebook
+    try:
+        orders = _ob(api_key=api_key, access_token=access_token) or []
+        trades = _tb(api_key=api_key, access_token=access_token) or []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ADOPT_FETCH_FAILED | %s", type(exc).__name__)
+        return {"adopted": False, "reason": "FETCH_FAILED"}
 
-        # 3. Attribute to the single open trade holding this symbol.
-        trade_ids = sorted({o.get("trade_id") for o in existing if o.get("trade_id")})
-        if len(trade_ids) != 1:
-            return {"adopted": False,
-                    "reason": "NO_TRADE_MAPPING" if not trade_ids else "AMBIGUOUS_TRADE_MAPPING",
-                    "candidateTrades": trade_ids}
-        trade_id = trade_ids[0]
+    order = next((o for o in orders
+                  if str(o.get("order_id")) == str(broker_order_id)), None)
+    if order is None:
+        return {"adopted": False, "reason": "ORDER_NOT_FOUND_AT_BROKER"}
+    status = map_kite_order_status(order.get("status"), order.get("filled_quantity"))
+    if status != "FILLED":
+        return {"adopted": False, "reason": f"ORDER_NOT_FILLED:{status}"}
+    order_fills = [t for t in trades if str(t.get("order_id")) == str(broker_order_id)]
+    if not order_fills:
+        return {"adopted": False, "reason": "NO_FILLS_AT_BROKER"}
+    sym = order.get("tradingsymbol")
 
-        # 4. Conflict guard — refuse a tangled/phantom leg; defer to manual repair.
-        from app.services.live_fill_bridge import reconcile_trade
-        from app.services.live_order_identity import _intent_of, _leg_of
-        leg = "CE" if str(sym).upper().endswith("CE") else "PE"
-        existing_orders = await get_live_orders_for_trade(trade_id)
-        if any(_intent_of(o) == "EXIT" and _leg_of(o) == leg for o in existing_orders):
-            logger.warning("ADOPT_CONFLICT | trade=%s | leg=%s | order=%s — existing EXIT leg; "
-                           "manual repair required", trade_id, leg, broker_order_id)
-            return {"adopted": False, "reason": "ADOPT_CONFLICT_EXISTING_EXIT",
-                    "tradeId": trade_id, "leg": leg}
+    # 2. It must be the DB-missing order (never already recorded).
+    from db.live_models import (
+        find_live_orders_by_symbol, get_live_orders_for_trade, insert_live_order,
+        insert_broker_fill, set_live_order_trade_id, get_trade_execution_id,
+    )
+    existing = await find_live_orders_by_symbol(sym)
+    if any(str(o.get("broker_order_id")) == str(broker_order_id) for o in existing):
+        return {"adopted": False, "reason": "ALREADY_RECORDED"}
 
-        # 5. Record the adopted order + its fills (broker truth, tagged EXIT).
-        execution_id = await get_trade_execution_id(trade_id)
-        sim_order = kite_order_to_simulated(order)
-        group_id = f"SR_ADOPT_EXIT_{leg}_{broker_order_id}"
-        live_order_id = await insert_live_order({
+    # 3. Attribute to the single open trade holding this symbol.
+    trade_ids = sorted({o.get("trade_id") for o in existing if o.get("trade_id")})
+    if len(trade_ids) != 1:
+        return {"adopted": False,
+                "reason": "NO_TRADE_MAPPING" if not trade_ids else "AMBIGUOUS_TRADE_MAPPING",
+                "candidateTrades": trade_ids}
+    trade_id = trade_ids[0]
+
+    # 4. Conflict guard — refuse a tangled/phantom leg; defer to manual repair.
+    from app.services.live_fill_bridge import reconcile_trade
+    from app.services.live_order_identity import _intent_of, _leg_of
+    leg = "CE" if str(sym).upper().endswith("CE") else "PE"
+    existing_orders = await get_live_orders_for_trade(trade_id)
+    if any(_intent_of(o) == "EXIT" and _leg_of(o) == leg for o in existing_orders):
+        logger.warning("ADOPT_CONFLICT | trade=%s | leg=%s | order=%s — existing EXIT leg; "
+                       "manual repair required", trade_id, leg, broker_order_id)
+        return {"adopted": False, "reason": "ADOPT_CONFLICT_EXISTING_EXIT",
+                "tradeId": trade_id, "leg": leg}
+
+    # 5. Record the adopted order + its fills (broker truth, tagged EXIT).
+    execution_id = await get_trade_execution_id(trade_id)
+    sim_order = kite_order_to_simulated(order)
+    group_id = f"SR_ADOPT_EXIT_{leg}_{broker_order_id}"
+    live_order_id = await insert_live_order({
+        "execution_broker": broker, "execution_account_id": execution_account_id,
+        "broker_symbol": sym, "broker_order_id": broker_order_id,
+        "order_side": sim_order.transaction_type, "transaction_type": sim_order.transaction_type,
+        "requested_qty": sim_order.requested_qty, "filled_qty": sim_order.filled_qty,
+        "avg_fill_price": sim_order.avg_fill_price, "status": "FILLED",
+        "straddle_group_id": group_id, "correlation_id": f"{group_id}_{leg}",
+        "execution_id": execution_id, "trade_id": trade_id,
+        "reconciliation_status": "OPERATOR_ADOPTED_MANUAL",
+        "reconciliation_reason": "OPERATOR_ADOPT_BROKER_ORDER",
+    })
+    await set_live_order_trade_id(live_order_id, trade_id)
+    for t in order_fills:
+        f = kite_trade_to_simulated_fill(t)
+        await insert_broker_fill({
+            "trade_id": trade_id, "live_order_id": live_order_id,
             "execution_broker": broker, "execution_account_id": execution_account_id,
-            "broker_symbol": sym, "broker_order_id": broker_order_id,
-            "order_side": sim_order.transaction_type, "transaction_type": sim_order.transaction_type,
-            "requested_qty": sim_order.requested_qty, "filled_qty": sim_order.filled_qty,
-            "avg_fill_price": sim_order.avg_fill_price, "status": "FILLED",
-            "straddle_group_id": group_id, "correlation_id": f"{group_id}_{leg}",
-            "execution_id": execution_id, "trade_id": trade_id,
-            "reconciliation_status": "OPERATOR_ADOPTED_MANUAL",
-            "reconciliation_reason": "OPERATOR_ADOPT_BROKER_ORDER",
+            "broker_order_id": broker_order_id, "broker_fill_id": f.broker_fill_id,
+            "broker_symbol": sym, "transaction_type": f.transaction_type,
+            "fill_qty": f.fill_qty, "fill_price": f.fill_price, "fill_time": f.fill_time,
+            "source": "BROKER", "execution_id": execution_id,
         })
-        await set_live_order_trade_id(live_order_id, trade_id)
-        for t in order_fills:
-            f = kite_trade_to_simulated_fill(t)
-            await insert_broker_fill({
-                "trade_id": trade_id, "live_order_id": live_order_id,
-                "execution_broker": broker, "execution_account_id": execution_account_id,
-                "broker_order_id": broker_order_id, "broker_fill_id": f.broker_fill_id,
-                "broker_symbol": sym, "transaction_type": f.transaction_type,
-                "fill_qty": f.fill_qty, "fill_price": f.fill_price, "fill_time": f.fill_time,
-                "source": "BROKER", "execution_id": execution_id,
-            })
-        logger.warning("ADOPT_RECORDED | trade=%s | leg=%s | order=%s | live_order=%s",
-                       trade_id, leg, broker_order_id, live_order_id)
+    logger.warning("ADOPT_RECORDED | trade=%s | leg=%s | order=%s | live_order=%s",
+                   trade_id, leg, broker_order_id, live_order_id)
 
-        # 6. Book P&L from fills via the existing bridge (books only when BOTH exit legs
-        #    are present; otherwise records truth and waits for the other leg's adoption).
-        booked = None
-        try:
-            if get_runner_fn is not None:
-                runner = get_runner_fn()
-            else:
-                from app.runtime.registry import get_runner
-                from app.strategy.types import IndexType
-                runner = get_runner(IndexType(index))
-            trade = next((t for t in getattr(getattr(runner, "state", None), "active_trades", [])
-                          if getattr(t, "trade_id", None) == trade_id), None)
-            if trade is not None:
-                _rc = reconcile_trade_fn or reconcile_trade
-                booked = await _rc(runner, trade)
-        except Exception as exc:  # noqa: BLE001 — booking never crashes adoption
-            logger.error("ADOPT_BOOK_ERROR | trade=%s | %s", trade_id, type(exc).__name__)
+    # 6. Book P&L from fills via the existing bridge (books only when BOTH exit legs
+    #    are present; otherwise records truth and waits for the other leg's adoption).
+    booked = None
+    try:
+        if get_runner_fn is not None:
+            runner = get_runner_fn()
+        else:
+            from app.runtime.registry import get_runner
+            from app.strategy.types import IndexType
+            runner = get_runner(IndexType(index))
+        trade = next((t for t in getattr(getattr(runner, "state", None), "active_trades", [])
+                      if getattr(t, "trade_id", None) == trade_id), None)
+        if trade is not None:
+            _rc = reconcile_trade_fn or reconcile_trade
+            booked = await _rc(runner, trade)
+    except Exception as exc:  # noqa: BLE001 — booking never crashes adoption
+        logger.error("ADOPT_BOOK_ERROR | trade=%s | %s", trade_id, type(exc).__name__)
 
-        # 7. Re-reconcile against fresh broker truth (records CLEAN only if it agrees).
-        r = await run_position_reconciliation(
-            broker=broker, execution_account_id=execution_account_id, persist=True)
-        clean = bool(r.get("ok")) and not r.get("blocked")
-        logger.warning("ADOPT_FINAL | trade=%s | order=%s | clean=%s | booked=%s",
-                       trade_id, broker_order_id, clean, booked)
-        return {"adopted": True, "tradeId": trade_id, "leg": leg,
-                "liveOrderId": live_order_id, "booked": booked, "clean": clean,
-                "reason": r.get("overallStatus"),
-                "blockingReasons": r.get("blockingReasons"),
-                "mismatches": _actionable_mismatches(r)}
+    # 7. Re-reconcile against fresh broker truth (records CLEAN only if it agrees).
+    r = await run_position_reconciliation(
+        broker=broker, execution_account_id=execution_account_id, persist=True)
+    clean = bool(r.get("ok")) and not r.get("blocked")
+    logger.warning("ADOPT_FINAL | trade=%s | order=%s | clean=%s | booked=%s",
+                   trade_id, broker_order_id, clean, booked)
+    return {"adopted": True, "tradeId": trade_id, "leg": leg,
+            "liveOrderId": live_order_id, "booked": booked, "clean": clean,
+            "reason": r.get("overallStatus"),
+            "blockingReasons": r.get("blockingReasons"),
+            "mismatches": _actionable_mismatches(r)}
 
 
 def validate_readonly_broker_access(

@@ -227,7 +227,8 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
   const [adopting, setAdopting] = useState<string | null>(null);
   const [recoverResult, setRecoverResult] = useState<
     { clean: boolean; reason?: string; blockingReasons?: string[];
-      cancelledOrders?: string[];
+      cancelledOrders?: string[]; adoptedOrders?: string[];
+      adoptSkipped?: { brokerOrderId?: string | null; reason?: string }[];
       mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
                      reason?: string; recommendedAction?: string; adoptable?: boolean }[]
     } | null>(null);
@@ -240,11 +241,13 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
       const json = await res.json();
       const d = (json?.data ?? {}) as {
         clean?: boolean; reason?: string; blockingReasons?: string[];
-        cancelledOrders?: string[];
+        cancelledOrders?: string[]; adoptedOrders?: string[];
+        adoptSkipped?: { brokerOrderId?: string | null; reason?: string }[];
         mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
                        reason?: string; recommendedAction?: string; adoptable?: boolean }[] };
       setRecoverResult({ clean: d.clean === true, reason: d.reason, blockingReasons: d.blockingReasons,
-        cancelledOrders: d.cancelledOrders, mismatches: d.mismatches });
+        cancelledOrders: d.cancelledOrders, adoptedOrders: d.adoptedOrders,
+        adoptSkipped: d.adoptSkipped, mismatches: d.mismatches });
     } catch {
       setRecoverResult({ clean: false, reason: 'REQUEST_FAILED' });
     } finally {
@@ -806,6 +809,21 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
                     <div className="mt-1 text-gray-400">
                       Cancelled {recoverResult.cancelledOrders!.length} working order
                       {recoverResult.cancelledOrders!.length > 1 ? 's' : ''}: {recoverResult.cancelledOrders!.join(', ')}
+                    </div>
+                  )}
+                  {/* 3b — manual broker orders the recover auto-adopted this pass. */}
+                  {(recoverResult.adoptedOrders?.length ?? 0) > 0 && (
+                    <div className="mt-1 text-green-300">
+                      Adopted {recoverResult.adoptedOrders!.length} manual broker order
+                      {recoverResult.adoptedOrders!.length > 1 ? 's' : ''}: {recoverResult.adoptedOrders!.join(', ')}
+                    </div>
+                  )}
+                  {/* 3b — orders the recover could NOT safely adopt (stay unresolved). */}
+                  {(recoverResult.adoptSkipped?.length ?? 0) > 0 && (
+                    <div className="mt-1 text-amber-300">
+                      Unresolved {recoverResult.adoptSkipped!.length} order
+                      {recoverResult.adoptSkipped!.length > 1 ? 's' : ''}: {recoverResult.adoptSkipped!
+                        .map((s) => `${s.brokerOrderId ?? '?'} (${s.reason ?? 'skipped'})`).join(', ')}
                     </div>
                   )}
                   {/* Stage 3A — actionable per-order detail: WHY it is still blocked. */}
