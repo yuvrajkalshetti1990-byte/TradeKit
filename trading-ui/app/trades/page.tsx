@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { useStrategyTrades } from '@/providers/StrategyProvider';
 import MainLayout from '@/components/layout/MainLayout';
 import PinePnLTable from '@/components/PinePnLTable';
+import TradingHistory from '@/components/TradingHistory';
 
 // Phase A (audit H1/H2/H6/H7): this page renders ONLY backend truth.
 // Phase B (audit #9): rows come from StrategyProvider — the single
@@ -30,7 +31,7 @@ interface Trade {
 }
 
 const TradesPage = () => {
-  const [activeTab, setActiveTab] = useState<'pine' | 'active' | 'history'>('pine');
+  const [activeTab, setActiveTab] = useState<'pine' | 'active' | 'history' | 'full'>('pine');
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const allTrades = (useStrategyTrades() ?? []) as any[];
@@ -111,7 +112,7 @@ const TradesPage = () => {
         {/* Tabs */}
         <div className="mb-6">
           <div className="flex space-x-1 bg-gray-800 p-1 rounded-lg w-fit">
-            {(['pine', 'active', 'history'] as const).map((tab) => (
+            {(['pine', 'active', 'history', 'full'] as const).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
@@ -123,7 +124,8 @@ const TradesPage = () => {
               >
                 {tab === 'pine' ? 'Pine P&L' :
                  tab === 'active' ? `Active Ledger (${activeTrades.length})` :
-                 `History Ledger (${tradeHistory.length})`}
+                 tab === 'history' ? `History Ledger (${tradeHistory.length})` :
+                 'Full History'}
               </button>
             ))}
           </div>
@@ -136,8 +138,14 @@ const TradesPage = () => {
           </div>
         )}
 
+        {/* Full session history (moved from the dashboard History tab — Phase D,
+            audit #19: /trades is the single trades surface) */}
+        {activeTab === 'full' && (
+          <TradingHistory />
+        )}
+
         {/* Ledger Trades Table — read-only view of backend trade truth */}
-        {activeTab !== 'pine' && (
+        {(activeTab === 'active' || activeTab === 'history') && (
         <div className="bg-gray-800 rounded-lg border border-gray-700 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full">
