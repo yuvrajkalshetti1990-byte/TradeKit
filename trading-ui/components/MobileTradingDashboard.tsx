@@ -1,16 +1,27 @@
 'use client'
 
 import React, { useState, useEffect } from "react";
-import { useExecutionMode } from '@/providers/StrategyProvider';
+import { useExecutionMode, useMtmSummary, useStrategyStatus } from '@/providers/StrategyProvider';
+import { useSelectedIndex } from '@/providers/MarketProvider';
 import StrikePricesTable from './StrikePricesTable';
 import AccountSummary from './AccountSummary';
+import OngoingTradesTable from './OngoingTradesTable';
+import ValidationDashboard from './ValidationDashboard';
+import SystemHealthPanel from './SystemHealthPanel';
 import TradingChart from './TradingChart';
 
 const MobileTradingDashboard = () => {
   // Selected Mode is routing authority — read from the single /live/execution-mode
   // poller (StrategyProvider), never hardcoded (audit H3). null = not yet loaded.
   const execMode = useExecutionMode() as { selectedMode?: string } | null;
-  const [activeTab, setActiveTab] = useState<'strikes' | 'account' | 'chart'>('strikes');
+  // Phase E (audit #21/#22): mobile gains the Manual PAPER trades table and the
+  // Validation surface — every P1/P2 capability reachable on a phone. Providers
+  // are subscriber-gated, so the added tabs poll only while open.
+  const [activeTab, setActiveTab] = useState<'strikes' | 'account' | 'manual' | 'chart' | 'validation'>('strikes');
+  const { selectedIndex } = useSelectedIndex();
+  const strategyStatus = useStrategyStatus() as { engineRunning?: boolean } | null;
+  const { mtm, refreshMtm } = useMtmSummary();
+  const mtmManual = (mtm as { manual?: unknown } | null)?.manual ?? null;
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mounted, setMounted] = useState(false);
 
@@ -28,36 +39,23 @@ const MobileTradingDashboard = () => {
     <div>
       {/* Mobile Tab Navigation */}
       <div className="flex mb-3 bg-gray-800 rounded-lg p-1">
-        <button
-          onClick={() => setActiveTab('strikes')}
-          className={`flex-1 px-2 py-2 text-sm font-medium rounded-md transition-colors ${
-            activeTab === 'strikes'
-              ? 'bg-blue-600 text-white'
-              : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-        >
-          📊 Strikes
-        </button>
-        <button
-          onClick={() => setActiveTab('account')}
-          className={`flex-1 px-2 py-2 text-sm font-medium rounded-md transition-colors ${
-            activeTab === 'account'
-              ? 'bg-green-600 text-white'
-              : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-        >
-          💼 Account
-        </button>
-        <button
-          onClick={() => setActiveTab('chart')}
-          className={`flex-1 px-2 py-2 text-sm font-medium rounded-md transition-colors ${
-            activeTab === 'chart'
-              ? 'bg-purple-600 text-white'
-              : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-        >
-          📈 Chart
-        </button>
+        {([
+          { id: 'strikes', label: '📊 Strikes', on: 'bg-blue-600' },
+          { id: 'account', label: '💼 Acct', on: 'bg-green-600' },
+          { id: 'manual', label: '📝 Manual', on: 'bg-amber-600' },
+          { id: 'chart', label: '📈 Chart', on: 'bg-purple-600' },
+          { id: 'validation', label: '⚖️ Valid', on: 'bg-red-600' },
+        ] as const).map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setActiveTab(t.id)}
+            className={`flex-1 px-1 py-2 text-xs font-medium rounded-md transition-colors ${
+              activeTab === t.id ? `${t.on} text-white` : 'text-gray-300 hover:text-white hover:bg-gray-700'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
       </div>
 
       {/* Mobile Controls */}
@@ -79,7 +77,7 @@ const MobileTradingDashboard = () => {
         </div>
         
         <div className="text-xs text-gray-400">
-          {activeTab === 'strikes' ? 'Strikes' : activeTab === 'account' ? 'Account' : 'Chart'}
+          {activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}
         </div>
       </div>
 
@@ -106,6 +104,20 @@ const MobileTradingDashboard = () => {
           <StrikePricesTable className="h-full" />
         ) : activeTab === 'account' ? (
           <AccountSummary className="h-full" />
+        ) : activeTab === 'manual' ? (
+          <div className="h-full overflow-y-auto">
+            <OngoingTradesTable
+              engineRunning={strategyStatus?.engineRunning || false}
+              index={selectedIndex}
+              mtmManual={mtmManual as never}
+              refreshMtmSummary={refreshMtm}
+            />
+          </div>
+        ) : activeTab === 'validation' ? (
+          <div className="h-full overflow-y-auto space-y-4">
+            <ValidationDashboard indexName={selectedIndex} />
+            <SystemHealthPanel indexName={selectedIndex} />
+          </div>
         ) : (
           <TradingChart className="h-full" />
         )}
