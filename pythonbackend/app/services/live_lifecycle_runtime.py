@@ -901,7 +901,8 @@ async def operator_adopt_broker_order(
         trade_id = trade_ids[0]
 
         # 4. Conflict guard — refuse a tangled/phantom leg; defer to manual repair.
-        from app.services.live_fill_bridge import _leg_of, _intent_of, reconcile_trade
+        from app.services.live_fill_bridge import reconcile_trade
+        from app.services.live_order_identity import _intent_of, _leg_of
         leg = "CE" if str(sym).upper().endswith("CE") else "PE"
         existing_orders = await get_live_orders_for_trade(trade_id)
         if any(_intent_of(o) == "EXIT" and _leg_of(o) == leg for o in existing_orders):

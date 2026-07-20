@@ -78,7 +78,7 @@ def detect_weekly_staleness() -> dict[str, Any]:
     """
     try:
         import app.models.symbol_master as sm
-        from app.routes.auto_strike_routes import (
+        from app.services.expiry_classification import (
             _classify_expiries, _MONTHLY_ONLY_INDICES, _SUPPORTED_INDICES,
         )
 

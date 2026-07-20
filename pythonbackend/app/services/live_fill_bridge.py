@@ -29,28 +29,9 @@ logger = logging.getLogger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
 
 
-def _leg_of(order: dict[str, Any]) -> str:
-    """CE / PE for a live_orders row (from correlation_id suffix, then broker_symbol)."""
-    corr = str(order.get("correlation_id") or "")
-    if corr.endswith("_CE"):
-        return "CE"
-    if corr.endswith("_PE"):
-        return "PE"
-    sym = str(order.get("broker_symbol") or "").upper()
-    if sym.endswith("CE"):
-        return "CE"
-    if sym.endswith("PE"):
-        return "PE"
-    return order.get("id", "")  # unique fallback so legs never collide
-
-
-def _intent_of(order: dict[str, Any]) -> str:
-    gid = str(order.get("straddle_group_id") or "")
-    if "_EXIT_" in gid:
-        return "EXIT"
-    if "_ENTRY_" in gid:
-        return "ENTRY"
-    return "UNKNOWN"
+# _leg_of/_intent_of moved to the live_order_identity leaf (issue #87 — drops
+# the cross-module SCC edge). Re-imported so existing references keep working.
+from app.services.live_order_identity import _intent_of, _leg_of  # noqa: E402,F401
 
 
 async def _all_filled(orders: list[dict[str, Any]]) -> tuple[bool, dict[str, dict[str, Any]]]:
