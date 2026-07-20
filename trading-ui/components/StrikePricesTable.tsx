@@ -1,8 +1,12 @@
 'use client'
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useMarketHealth, useSelectedIndex, useTableSnapshot } from '@/providers/MarketProvider';
 import { manualTradeEntry, manualTradeExit } from '@/services/strategy';
+import {
+  LOTS_INVALID, TRIGGER_NOT_IMPLEMENTED, TicketFormFields,
+  useDraggablePopup, useManualTicketForm,
+} from '@/components/ManualTradeTicket';
 
 // Manual Trade Popup Component
 interface ManualTradePopupProps {
@@ -37,42 +41,39 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
   peLTP,
   spotPrice
 }) => {
-  const [quantity, setQuantity] = useState('1');
-  const [price, setPrice] = useState('');
-  const [marketPrice, setMarketPrice] = useState(true);
-  const [marketProtection, setMarketProtection] = useState(false);
-  const [triggerEnabled, setTriggerEnabled] = useState(false);
-  const [triggerPrice, setTriggerPrice] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  // Phase C (audit #14): shared ticket core (ManualTradeTicket) owns the form
+  // state, guards and drag behavior. STRADDLE semantics stay HERE (source: 'ROW',
+  // no instrument_type/leg, exit by label+direction) — certified door-specific
+  // payloads, unchanged.
+  const form = useManualTicketForm();
   const [lastResult, setLastResult] = useState<string | null>(null);
 
-  // Draggable state
-  const [position, setPosition] = useState(getPopupStartPosition);
-  const [isDragging, setIsDragging] = useState(false);
-  const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-  const popupRef = useRef<HTMLDivElement>(null);
+  // Stable base for this popup's lifetime; the popup remounts per open, so it
+  // re-centers each open exactly as before.
+  const [basePosition] = useState(getPopupStartPosition);
+  const { position, isDragging, popupRef, handleDragStart } = useDraggablePopup(basePosition);
 
   const executeEntry = async (direction: 'LONG' | 'SHORT') => {
-    if (submitting) return;
-    if (triggerEnabled) {
-      setLastResult('❌ Trigger price PAPER simulation not implemented yet.');
+    if (form.submitting) return;
+    if (form.triggerEnabled) {
+      setLastResult(TRIGGER_NOT_IMPLEMENTED);
       return;
     }
-    const lotsVal = parseInt(quantity);
-    if (!lotsVal || lotsVal <= 0) {
-      setLastResult('❌ Lots must be a positive integer.');
+    const lotsVal = form.parseLots();
+    if (lotsVal === null) {
+      setLastResult(LOTS_INVALID);
       return;
     }
-    setSubmitting(true);
+    form.setSubmitting(true);
     setLastResult(null);
     try {
       const body: Record<string, unknown> = {
         index, label, direction, source: 'ROW',
-        price_mode: marketPrice ? 'MARKET' : 'LIMIT',
-        market_protection: marketProtection,
+        price_mode: form.priceMode(),
+        market_protection: form.marketProtection,
         lots: lotsVal,
       };
-      if (!marketPrice && price) body.price = parseFloat(price);
+      form.withLimitPrice(body);
       const res = await manualTradeEntry(body);
       const data = await res.json();
       if (data.status === 'success') {
@@ -84,25 +85,25 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
     } catch {
       setLastResult('❌ Network error — backend unreachable');
     } finally {
-      setSubmitting(false);
+      form.setSubmitting(false);
     }
   };
 
   const executeExit = async (direction: 'LONG' | 'SHORT') => {
-    if (submitting) return;
-    if (triggerEnabled) {
-      setLastResult('❌ Trigger price PAPER simulation not implemented yet.');
+    if (form.submitting) return;
+    if (form.triggerEnabled) {
+      setLastResult(TRIGGER_NOT_IMPLEMENTED);
       return;
     }
-    setSubmitting(true);
+    form.setSubmitting(true);
     setLastResult(null);
     try {
       const body: Record<string, unknown> = {
         index, label, direction, source: 'ROW',
-        price_mode: marketPrice ? 'MARKET' : 'LIMIT',
-        market_protection: marketProtection,
+        price_mode: form.priceMode(),
+        market_protection: form.marketProtection,
       };
-      if (!marketPrice && price) body.price = parseFloat(price);
+      form.withLimitPrice(body);
       const res = await manualTradeExit(body);
       const data = await res.json();
       if (data.status === 'success') {
@@ -117,46 +118,9 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
     } catch {
       setLastResult('❌ Network error — backend unreachable');
     } finally {
-      setSubmitting(false);
+      form.setSubmitting(false);
     }
   };
-
-  // Draggable handlers
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (popupRef.current) {
-      const rect = popupRef.current.getBoundingClientRect();
-      setDragOffset({
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top
-      });
-      setIsDragging(true);
-    }
-  };
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (isDragging) {
-        setPosition({
-          x: e.clientX - dragOffset.x,
-          y: e.clientY - dragOffset.y
-        });
-      }
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    if (isDragging) {
-      document.addEventListener('mousemove', handleMouseMove);
-      document.addEventListener('mouseup', handleMouseUp);
-    }
-
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [isDragging, dragOffset]);
 
   if (!isOpen) return null;
 
@@ -175,7 +139,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
         {/* Header - Draggable */}
         <div
           className="flex justify-between items-center px-4 py-3 border-b border-gray-600 cursor-grab active:cursor-grabbing bg-gray-700 rounded-t-lg"
-          onMouseDown={handleMouseDown}
+          onMouseDown={handleDragStart}
         >
           <h3 className="text-white font-bold text-sm">🎯 Manual Trade - {strike}</h3>
           <button
@@ -203,7 +167,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => executeEntry('LONG')}
-              disabled={submitting}
+              disabled={form.submitting}
               title="Creates a PAPER manual long entry. No broker order is placed."
               className="px-3 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
@@ -211,7 +175,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
             </button>
             <button
               onClick={() => executeExit('LONG')}
-              disabled={submitting}
+              disabled={form.submitting}
               title="Closes active PAPER long trade at current backend LTP. No broker order is placed."
               className="px-3 py-2 bg-green-700/60 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
@@ -219,7 +183,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
             </button>
             <button
               onClick={() => executeEntry('SHORT')}
-              disabled={submitting}
+              disabled={form.submitting}
               title="Creates a PAPER manual short entry. No broker order is placed."
               className="px-3 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
@@ -227,7 +191,7 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
             </button>
             <button
               onClick={() => executeExit('SHORT')}
-              disabled={submitting}
+              disabled={form.submitting}
               title="Closes active PAPER short trade at current backend LTP. No broker order is placed."
               className="px-3 py-2 bg-red-700/60 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold rounded transition-colors"
             >
@@ -235,75 +199,8 @@ const ManualTradePopup: React.FC<ManualTradePopupProps> = ({
             </button>
           </div>
 
-          {/* Qty and Price Fields */}
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-gray-300 mb-1 font-bold">Lots</label>
-              <input
-                type="number"
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
-                min="1"
-                className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-400"
-                placeholder="Lots"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-gray-300 mb-1 font-bold">Price</label>
-              <input
-                type="number"
-                value={price}
-                onChange={(e) => setPrice(e.target.value)}
-                disabled={marketPrice}
-                className={`w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-400 ${marketPrice ? 'opacity-50 cursor-not-allowed' : ''}`}
-                placeholder="Enter price"
-              />
-            </div>
-          </div>
-
-          {/* Market Price & Market Protection Checkboxes */}
-          <div className="flex flex-col gap-2">
-            <label className="flex items-center space-x-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={marketPrice}
-                onChange={(e) => setMarketPrice(e.target.checked)}
-                className="w-4 h-4 accent-blue-500"
-              />
-              <span className="text-sm text-gray-300">Market Price</span>
-            </label>
-            <label className="flex items-center space-x-2 cursor-pointer" title="Paper-only flag. Broker market protection applies only in future LIVE mode.">
-              <input
-                type="checkbox"
-                checked={marketProtection}
-                onChange={(e) => setMarketProtection(e.target.checked)}
-                className="w-4 h-4 accent-blue-500"
-              />
-              <span className="text-sm text-gray-300">Market Protection</span>
-            </label>
-          </div>
-
-          {/* Trigger Price Checkbox and Input */}
-          <div>
-            <label className="flex items-center space-x-2 cursor-pointer mb-2">
-              <input
-                type="checkbox"
-                checked={triggerEnabled}
-                onChange={(e) => setTriggerEnabled(e.target.checked)}
-                className="w-4 h-4 accent-blue-500"
-              />
-              <span className="text-sm text-gray-300 font-bold">Trigger Price</span>
-            </label>
-            {triggerEnabled && (
-              <input
-                type="number"
-                value={triggerPrice}
-                onChange={(e) => setTriggerPrice(e.target.value)}
-                className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-400"
-                placeholder="Enter trigger price"
-              />
-            )}
-          </div>
+          {/* Lots / Price / Market / Protection / Trigger — shared ticket fields */}
+          <TicketFormFields form={form} variant="row" />
 
           {/* Price Info */}
           <div className="bg-gray-700 rounded p-3 space-y-1 text-xs">
