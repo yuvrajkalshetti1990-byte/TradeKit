@@ -129,6 +129,19 @@ export default function AutoStrikePreviewSection({
   const [sessionElig, setSessionElig] = useState<SessionEligibility | null>(null);
   const [appliedMsg, setAppliedMsg] = useState<string | null>(null);
 
+  // Honest labeling when a weekly and the monthly resolve to the same contract
+  // (the last weekly of the month IS the monthly contract on NSE). Without this,
+  // the dropdown shows two options with the same date as if they were different
+  // instruments. Read-only, display-only — does not change resolution.
+  const expiryOptionLabel = (
+    name: string,
+    dateStr: string | null | undefined,
+    alsoMonthly: boolean
+  ): string => {
+    if (!dateStr) return name;
+    return `${alsoMonthly ? `${name} / Monthly` : name} — ${dateStr}`;
+  };
+
   /* ===== Auto Strike Preview (S3): load expiry list on open / index change ===== */
   // Read-only. Failure here NEVER blocks the modal or the existing Save flow.
   useEffect(() => {
@@ -296,10 +309,18 @@ export default function AutoStrikePreviewSection({
                 className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] min-w-[200px]"
               >
                 <option value="CURRENT_WEEKLY">
-                  Current Weekly{expiriesData?.currentWeekly ? ` — ${expiriesData.currentWeekly}` : ''}
+                  {expiryOptionLabel(
+                    'Current Weekly',
+                    expiriesData?.currentWeekly,
+                    !!expiriesData?.currentWeekly && expiriesData.currentWeekly === expiriesData?.monthly
+                  )}
                 </option>
                 <option value="NEXT_WEEKLY">
-                  Next Weekly{expiriesData?.nextWeekly ? ` — ${expiriesData.nextWeekly}` : ''}
+                  {expiryOptionLabel(
+                    'Next Weekly',
+                    expiriesData?.nextWeekly,
+                    !!expiriesData?.nextWeekly && expiriesData.nextWeekly === expiriesData?.monthly
+                  )}
                 </option>
                 <option value="MONTHLY">
                   Monthly{expiriesData?.monthly ? ` — ${expiriesData.monthly}` : ''}
