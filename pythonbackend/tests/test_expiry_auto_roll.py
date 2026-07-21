@@ -70,6 +70,31 @@ def test_next_weekly_is_second_nearest_across_monthly_boundary(monkeypatch):
     assert err is None and d == date(2026, 8, 4)
 
 
+def test_next_weekly_skips_a_monthly_that_is_the_calendar_second_nearest(monkeypatch):
+    """Reported bug: from Jul 21 (a genuine weekly, one week before the
+    monthly), the old logic took the 2nd-nearest CALENDAR date (Jul 28, the
+    monthly) as "Next Weekly" — showing the same contract as Monthly under a
+    different label. Next Weekly must skip any monthly-classified date and
+    resolve to the next genuine weekly: Aug 4."""
+    d, err = _resolve(monkeypatch, date(2026, 7, 21), "NEXT_WEEKLY")
+    assert err is None and d == date(2026, 8, 4)
+    # Current Weekly and Monthly must NOT collide with this Next Weekly value.
+    cw, _ = _resolve(monkeypatch, date(2026, 7, 21), "CURRENT_WEEKLY")
+    mo, _ = _resolve(monkeypatch, date(2026, 7, 21), "MONTHLY")
+    assert cw == date(2026, 7, 21)
+    assert mo == date(2026, 7, 28)
+    assert d not in (cw, mo)
+
+
+def test_next_weekly_falls_back_to_next_monthly_for_monthly_only_index(monkeypatch):
+    """BANKNIFTY-style master: no date is ever classified as a genuine weekly,
+    so Next Weekly has no weekly candidate. Falls back to the next monthly
+    after Current Weekly (operator-chosen behavior) instead of erroring."""
+    monthlies_only = [date(2026, 7, 28), date(2026, 8, 25), date(2026, 9, 29)]
+    d, err = _resolve(monkeypatch, date(2026, 7, 8), "NEXT_WEEKLY", expiries=monthlies_only)
+    assert err is None and d == date(2026, 8, 25)
+
+
 def test_monthly_only_index_resolves_instead_of_erroring(monkeypatch):
     """BANKNIFTY has no weeklies — CURRENT_WEEKLY must resolve to the nearest
     monthly (previously NO_EXPIRY_AVAILABLE)."""
