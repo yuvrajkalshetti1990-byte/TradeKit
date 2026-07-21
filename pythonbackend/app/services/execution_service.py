@@ -707,9 +707,25 @@ class ExecutionService:
         if not accepted:
             # No leg opened a position (all blocked / rejected / unknown). Nothing to
             # flatten — fail-closed with the per-leg reasons.
+            def _leg_summary(r: dict) -> str:
+                # A gate block (kill switch / capability / rate-limit / submit-gate)
+                # never reaches the adapter — submit_live_order() returns the real
+                # reason directly in `reason` (e.g. "KILL_SWITCH:..."), no "result".
+                # Once the adapter IS reached, submit_live_order() ALWAYS returns
+                # reason="SENT" regardless of outcome — that shadowed the real
+                # terminal result for every ENTRY_REJECTED_BY_ADAPTER line before this
+                # fix (2026-07-21: 58 real broker rejections all logged as "CE:SENT;
+                # PE:SENT"). Only in that reason=="SENT" case do we need `status` (the
+                # actual persisted terminal status) + `result['reason']` (the adapter's
+                # own detail, e.g. "BROKER_REJECT:InputException") instead.
+                reason = r.get("reason")
+                if reason and reason != "SENT":
+                    return f"{r['leg']}:{reason}"
+                status = r.get("status") or "UNKNOWN"
+                detail = (r.get("result") or {}).get("reason")
+                return f"{r['leg']}:{status}:{detail}" if detail else f"{r['leg']}:{status}"
             return self._result(False, "LIVE_SEND_BLOCKED",
-                                "; ".join(f"{r['leg']}:{r.get('reason') or r.get('status')}"
-                                          for r in results),
+                                "; ".join(_leg_summary(r) for r in results),
                                 {"legs": results})
         if failed:
             # One leg acknowledged, the other failed → naked-leg risk → fail-closed

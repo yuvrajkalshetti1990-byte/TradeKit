@@ -136,6 +136,36 @@ async def test_both_market_legs_rejected_no_naked_leg(monkeypatch):
     assert res.error_code == "LIVE_SEND_BLOCKED"               # nothing opened → nothing to flatten
 
 
+@pytest.mark.asyncio
+async def test_rejected_legs_summary_shows_real_reason_not_sent(monkeypatch):
+    """2026-07-21 P0: submit_live_order() ALWAYS returns reason="SENT" once the adapter
+    is merely called — the real per-leg outcome lives nested in result.reason. Before
+    this fix the ENTRY_REJECTED_BY_ADAPTER-style summary showed "CE:SENT; PE:SENT" for
+    58 real broker rejections that day. Reproduces the REAL submit_live_order() nesting
+    (top-level reason="SENT", detail nested under result) to prove the summary now
+    surfaces the actual broker rejection detail."""
+    svc = _svc(monkeypatch, _make_runner(is_long=False))
+
+    async def _ok(is_forced_entry: bool = False):
+        return True, []
+    monkeypatch.setattr(svc, "_readiness_ok", _ok)
+
+    async def _fake_submit(leg):
+        # Mirrors submit_live_order()'s REAL shape exactly: sent=True/reason="SENT"
+        # at top level regardless of outcome; the true result nested under "result".
+        return {"sent": True, "reason": "SENT", "leg": leg["leg"], "status": "REJECTED",
+                "result": {"accepted": False, "status": "REJECTED", "method": "place_order",
+                           "reason": f"BROKER_REJECT:InputException: {leg['leg']} rejected"}}
+    monkeypatch.setattr(svc, "_submit_leg", _fake_submit)
+
+    res = await svc._live_entry(label="S3", current_time="T")
+    assert res.accepted is False
+    assert res.error_code == "LIVE_SEND_BLOCKED"
+    assert "SENT" not in res.message           # the shadowing bug is gone
+    assert "CE:REJECTED:BROKER_REJECT:InputException: CE rejected" in res.message
+    assert "PE:REJECTED:BROKER_REJECT:InputException: PE rejected" in res.message
+
+
 # ── duplicate-submit foundation: one straddle group, unique per-leg correlation ─
 def test_leg_group_and_correlation_ids(monkeypatch):
     # The submit gate is straddle-group-aware (blocks a duplicate straddle) and the

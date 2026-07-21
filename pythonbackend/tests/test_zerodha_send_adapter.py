@@ -90,6 +90,37 @@ async def test_place_broker_reject(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_place_broker_reject_combines_error_type_and_message(monkeypatch, caplog):
+    """2026-07-21 P0: error_type alone ('InputException') was all TradeKit ever
+    persisted for 58 real rejections that day, because `error_type or message`
+    discarded the detail whenever a category was present. Both fields, when Kite
+    sends both, must now appear in the persisted reason — and the rejection must
+    be logged at the point it happens (nothing logged it before this fix)."""
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, poster=lambda u, h, d: (
+        400, {"status": "error", "error_type": "InputException",
+              "message": "Not enough margin for order"}))
+    with caplog.at_level("WARNING"):
+        r = await a.place_order(_ORDER)
+    assert r["status"] == "REJECTED"
+    assert r["reason"] == "BROKER_REJECT:InputException: Not enough margin for order"
+    assert any("ZERODHA_PLACE_ORDER_REJECTED" in m for m in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_place_broker_reject_error_type_only_unchanged(monkeypatch):
+    """The exact 2026-07-21 production shape (category only, no detail from Kite) —
+    must still resolve to just the category, matching what was actually persisted
+    that day (BROKER_REJECT:InputException), not silently swallowed or altered."""
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, poster=lambda u, h, d: (
+        400, {"status": "error", "error_type": "InputException"}))
+    r = await a.place_order(_ORDER)
+    assert r["status"] == "REJECTED"
+    assert r["reason"] == "BROKER_REJECT:InputException"
+
+
+@pytest.mark.asyncio
 async def test_place_bad_shape_no_http(monkeypatch):
     _open_gates(monkeypatch)
     calls = []
@@ -151,6 +182,20 @@ async def test_cancel_ambiguous_unknown(monkeypatch):
     a = _adapter(monkeypatch, deleter=lambda u, h: (503, {}))
     r = await a.cancel_order("O1")
     assert r["status"] == "UNKNOWN"
+
+
+@pytest.mark.asyncio
+async def test_cancel_broker_reject_combines_error_type_and_message(monkeypatch, caplog):
+    """Same fix as place_order, applied to cancel_order's rejection path."""
+    _open_gates(monkeypatch)
+    a = _adapter(monkeypatch, deleter=lambda u, h: (
+        400, {"status": "error", "error_type": "InputException",
+              "message": "Order not cancellable"}))
+    with caplog.at_level("WARNING"):
+        r = await a.cancel_order("O1")
+    assert r["status"] == "REJECTED"
+    assert r["reason"] == "BROKER_REJECT:InputException: Order not cancellable"
+    assert any("ZERODHA_CANCEL_ORDER_REJECTED" in m for m in caplog.messages)
 
 
 # ── modify_order ─────────────────────────────────────────────────────────────

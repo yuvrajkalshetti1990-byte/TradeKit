@@ -384,6 +384,21 @@ def is_live_send_capability_available(*, kill_switch_disengaged: bool | None = N
     return bool(kill_switch_disengaged)
 
 
+def _format_broker_error(body: dict[str, Any] | None) -> str:
+    """Combine Kite's error category (``error_type``, e.g. InputException) with its
+    human-readable detail (``message``) so a rejection reason is never silently reduced
+    to just the category. 2026-07-21: 58 LIVE order rejections that day only ever
+    persisted "BROKER_REJECT:InputException" because ``error_type or message`` always
+    picked the category over the (more useful, sometimes present) detail — the literal
+    Kite message was discarded at the source and unrecoverable afterward (rejected
+    orders never get a broker_order_id, so there is nothing to query after the fact)."""
+    err_type = (body or {}).get("error_type")
+    err_detail = (body or {}).get("message")
+    if err_type and err_detail:
+        return f"{err_type}: {err_detail}"
+    return err_type or err_detail or "broker_error"
+
+
 class ZerodhaSendCapableAdapter:
     """Send-capable Zerodha execution adapter skeleton — HARD-DISABLED (LIVE-6A).
 
@@ -515,7 +530,9 @@ class ZerodhaSendCapableAdapter:
                     "brokerOrderId": oid, "method": "place_order", "filled": False,
                     "correlationId": corr}
         if sc in (400, 403) or (body or {}).get("status") == "error":
-            msg = (body or {}).get("error_type") or (body or {}).get("message") or "broker_error"
+            msg = _format_broker_error(body)
+            logger.warning("ZERODHA_PLACE_ORDER_REJECTED | symbol=%s | %s",
+                           request.get("broker_symbol"), msg)
             return self._reject("place_order", f"BROKER_REJECT:{msg}")
         return self._unknown("place_order", f"AMBIGUOUS_HTTP_{sc}")
 
@@ -539,7 +556,9 @@ class ZerodhaSendCapableAdapter:
             return {"accepted": True, "status": "CANCEL_REQUESTED", "sendOrder": True,
                     "brokerOrderId": broker_order_id, "method": "cancel_order"}
         if sc in (400, 403) or (body or {}).get("status") == "error":
-            msg = (body or {}).get("error_type") or (body or {}).get("message") or "broker_error"
+            msg = _format_broker_error(body)
+            logger.warning("ZERODHA_CANCEL_ORDER_REJECTED | brokerOrderId=%s | %s",
+                           broker_order_id, msg)
             return self._reject("cancel_order", f"BROKER_REJECT:{msg}",
                                 brokerOrderId=broker_order_id)
         return self._unknown("cancel_order", f"AMBIGUOUS_HTTP_{sc}")
