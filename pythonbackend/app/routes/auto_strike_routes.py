@@ -165,15 +165,21 @@ async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
     future = sorted(d for d in all_expiries if d >= today)
     warnings: list[str] = []
 
-    # currentWeekly: nearest expiry >= today (trading-expiry semantics, EXP-ROLL).
-    # In the monthly-expiry week this is the monthly contract itself — consistent
-    # with _resolve_expiry so the preview and this display can never disagree.
-    current_weekly = future[0] if future else None
-    next_weekly = future[1] if len(future) > 1 else None
+    # Single-authority resolution (expiry_classification.resolve_expiry_trio) —
+    # shared with _resolve_expiry so the preview and this display can never
+    # disagree. currentWeekly: nearest expiry >= today (trading-expiry
+    # semantics, EXP-ROLL) — in the monthly-expiry week this is the monthly
+    # contract itself. nextWeekly: nearest genuine weekly-classified expiry
+    # after currentWeekly — never silently equal to monthly.
+    from app.services.expiry_classification import resolve_expiry_trio
+    trio = resolve_expiry_trio(all_expiries, today)
+    current_weekly = trio["currentWeekly"]
+    next_weekly = trio["nextWeekly"]
+    monthly = trio["monthly"]
     if current_weekly is None:
         warnings.append("NO_FUTURE_WEEKLY: no expiry >= today in master.")
     elif next_weekly is None:
-        warnings.append("NO_NEXT_WEEKLY: only one future expiry available.")
+        warnings.append("NO_NEXT_WEEKLY: no further expiry (weekly or monthly) available after currentWeekly.")
     # Stale-master guard (EXP-ROLL follow-up): with nearest-expiry semantics a
     # stale master (all weeklies expired, monthlies surviving) would silently
     # serve a far monthly as "current weekly". Surface it loudly instead.
@@ -192,13 +198,12 @@ async def broker_expiries(index: str = "NIFTY") -> dict[str, Any]:
         from app.services.symbol_master_autorefresh import kick_background_refresh
         kick_background_refresh("EXPIRIES_ENDPOINT")
 
-    # monthly: current-month monthly if not passed, else next available monthly.
+    # monthly warnings (resolution itself now comes from resolve_expiry_trio above).
     future_monthlies = sorted(d for d in monthlies_all if d >= today)
     current_month_monthly = next(
         (d for d in future_monthlies if d.year == today.year and d.month == today.month),
         None,
     )
-    monthly = current_month_monthly or (future_monthlies[0] if future_monthlies else None)
     if monthly is None:
         warnings.append("NO_FUTURE_MONTHLY: monthly expiry could not be inferred (returned null).")
     elif current_month_monthly is None:
@@ -337,35 +342,33 @@ def _resolve_expiry(
         return None, _err("NO_EXPIRY_AVAILABLE", f"No option expiries in symbol master for {idx}.")
 
     today = _ist_today()
-    _, monthlies_all = _classify_expiries(all_expiries)
-    future_monthlies = sorted(d for d in monthlies_all if d >= today)
+    # Single-authority resolution (expiry_classification.resolve_expiry_trio) —
+    # shared with /api/v1/broker/expiries so the two can never disagree.
     # Trading-expiry semantics (EXP-ROLL, 2026-07-08): CURRENT_WEEKLY means "the
     # expiry an intraday weekly trader trades TODAY" = the NEAREST future expiry.
     # In the monthly-expiry week the nearest expiry IS the monthly contract (NSE
-    # lists no separate weekly that week), so the monthly is auto-selected —
-    # previously this skipped ahead to next month's first weekly. Also fixes
-    # monthly-only indices (BANKNIFTY), which previously errored here.
-    future_all = sorted(d for d in all_expiries if d >= today)
+    # lists no separate weekly that week), so the monthly is auto-selected.
+    # NEXT_WEEKLY is the nearest genuine weekly-classified expiry after
+    # currentWeekly — it never silently resolves to the same contract as
+    # MONTHLY (falls back to the next monthly only when no weekly remains at
+    # all, e.g. monthly-only indices like BANKNIFTY).
+    from app.services.expiry_classification import resolve_expiry_trio
+    trio = resolve_expiry_trio(all_expiries, today)
 
     if mode == "CURRENT_WEEKLY":
-        if not future_all:
+        if trio["currentWeekly"] is None:
             return None, _err("NO_EXPIRY_AVAILABLE", f"No expiry >= today for {idx}.")
-        return future_all[0], None
+        return trio["currentWeekly"], None
 
     if mode == "NEXT_WEEKLY":
-        if len(future_all) < 2:
+        if trio["nextWeekly"] is None:
             return None, _err("NO_EXPIRY_AVAILABLE", f"No next expiry available for {idx}.")
-        return future_all[1], None
+        return trio["nextWeekly"], None
 
     # MONTHLY
-    current_month_monthly = next(
-        (d for d in future_monthlies if d.year == today.year and d.month == today.month),
-        None,
-    )
-    monthly = current_month_monthly or (future_monthlies[0] if future_monthlies else None)
-    if monthly is None:
+    if trio["monthly"] is None:
         return None, _err("NO_EXPIRY_AVAILABLE", f"No monthly expiry could be inferred for {idx}.")
-    return monthly, None
+    return trio["monthly"], None
 
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -39,3 +39,50 @@ def _classify_expiries(all_expiries: list[date]) -> tuple[set[date], set[date]]:
     monthlies = {max(group) for group in by_month.values()}
     weeklies = {d for d in all_expiries if d not in monthlies}
     return weeklies, monthlies
+
+
+def resolve_expiry_trio(all_expiries: list[date], today: date) -> dict[str, date | None]:
+    """Single-authority resolver for CURRENT_WEEKLY / NEXT_WEEKLY / MONTHLY.
+
+    Both /api/v1/broker/expiries (display labels) and the auto-strikes preview
+    resolver (/api/v1/strategy/auto-strikes/preview, the path Preview -> Apply
+    to Settings -> Save actually persists) call this so the two can never
+    disagree (Architecture Law #2 — no dual pipelines).
+
+    currentWeekly: nearest future expiry regardless of classification
+    (trading-expiry semantics, EXP-ROLL 2026-07-08) — in the monthly-expiry
+    week this legitimately IS the monthly contract. Unchanged by this function
+    relative to prior behavior.
+
+    monthly: current-month monthly if not yet passed, else the next monthly.
+    Unchanged.
+
+    nextWeekly: the nearest date classified as a genuine WEEKLY (never a
+    monthly-classified date) strictly after currentWeekly — so Next Weekly can
+    never silently collide with Monthly. When no genuine weekly remains after
+    currentWeekly (structurally monthly-only indices such as BANKNIFTY, or a
+    master temporarily short on upcoming weeklies), falls back to the next
+    monthly after currentWeekly rather than erroring — preserving the old
+    "next distinct expiry on the calendar" behavior for that case.
+    """
+    weeklies, monthlies = _classify_expiries(all_expiries)
+    future_all = sorted(d for d in all_expiries if d >= today)
+    current_weekly = future_all[0] if future_all else None
+
+    future_monthlies = sorted(d for d in monthlies if d >= today)
+    current_month_monthly = next(
+        (d for d in future_monthlies if d.year == today.year and d.month == today.month), None
+    )
+    monthly = current_month_monthly or (future_monthlies[0] if future_monthlies else None)
+
+    next_weekly: date | None = None
+    if current_weekly is not None:
+        weekly_candidates = sorted(d for d in weeklies if d > current_weekly)
+        if weekly_candidates:
+            next_weekly = weekly_candidates[0]
+        else:
+            monthly_candidates = sorted(d for d in monthlies if d > current_weekly)
+            if monthly_candidates:
+                next_weekly = monthly_candidates[0]
+
+    return {"currentWeekly": current_weekly, "nextWeekly": next_weekly, "monthly": monthly}

@@ -129,43 +129,6 @@ export default function AutoStrikePreviewSection({
   const [sessionElig, setSessionElig] = useState<SessionEligibility | null>(null);
   const [appliedMsg, setAppliedMsg] = useState<string | null>(null);
 
-  // Honest labeling when a weekly and the monthly resolve to the same contract
-  // (the last weekly of the month IS the monthly contract on NSE). Without this,
-  // the dropdown shows two options with the same date as if they were different
-  // instruments. Read-only, display-only — does not change resolution.
-  const expiryOptionLabel = (
-    name: string,
-    dateStr: string | null | undefined,
-    alsoMonthly: boolean
-  ): string => {
-    if (!dateStr) return name;
-    return `${alsoMonthly ? `${name} / Monthly` : name} — ${dateStr}`;
-  };
-
-  // Which weekly option (if any) the Monthly contract has merged into for the
-  // currently loaded expiries. null when Monthly is its own distinct date (or
-  // dates aren't loaded yet) — in that case Monthly renders as its own option
-  // below. currentWeekly/nextWeekly are always distinct dates from each other,
-  // so at most one of them can equal monthly.
-  const monthlyMergedInto: 'CURRENT_WEEKLY' | 'NEXT_WEEKLY' | null = (() => {
-    const monthly = expiriesData?.monthly;
-    if (!monthly) return null;
-    if (expiriesData?.currentWeekly && expiriesData.currentWeekly === monthly) return 'CURRENT_WEEKLY';
-    if (expiriesData?.nextWeekly && expiriesData.nextWeekly === monthly) return 'NEXT_WEEKLY';
-    return null;
-  })();
-
-  // Defensive: if the user had explicitly picked "Monthly" and a subsequent
-  // index/expiry refresh causes Monthly to merge into a weekly (hiding the
-  // MONTHLY option), keep the visible selection in sync with the hidden state.
-  // The merged weekly mode resolves to the exact same expiry date server-side,
-  // so this never changes what gets previewed/applied.
-  useEffect(() => {
-    if (monthlyMergedInto && expiryMode === 'MONTHLY') {
-      setExpiryMode(monthlyMergedInto);
-    }
-  }, [monthlyMergedInto, expiryMode]);
-
   /* ===== Auto Strike Preview (S3): load expiry list on open / index change ===== */
   // Read-only. Failure here NEVER blocks the modal or the existing Save flow.
   useEffect(() => {
@@ -333,29 +296,14 @@ export default function AutoStrikePreviewSection({
                 className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] min-w-[200px]"
               >
                 <option value="CURRENT_WEEKLY">
-                  {expiryOptionLabel(
-                    'Current Weekly',
-                    expiriesData?.currentWeekly,
-                    !!expiriesData?.currentWeekly && expiriesData.currentWeekly === expiriesData?.monthly
-                  )}
+                  Current Weekly{expiriesData?.currentWeekly ? ` — ${expiriesData.currentWeekly}` : ''}
                 </option>
                 <option value="NEXT_WEEKLY">
-                  {expiryOptionLabel(
-                    'Next Weekly',
-                    expiriesData?.nextWeekly,
-                    !!expiriesData?.nextWeekly && expiriesData.nextWeekly === expiriesData?.monthly
-                  )}
+                  Next Weekly{expiriesData?.nextWeekly ? ` — ${expiriesData.nextWeekly}` : ''}
                 </option>
-                {/* Omitted when Monthly coincides with Current/Next Weekly — that
-                    case is already represented by the merged weekly option above
-                    (expiryOptionLabel appends "/ Monthly"), so showing a second,
-                    separate "Monthly — <same date>" option would duplicate the
-                    same contract in the list. */}
-                {monthlyMergedInto === null && (
-                  <option value="MONTHLY">
-                    Monthly{expiriesData?.monthly ? ` — ${expiriesData.monthly}` : ''}
-                  </option>
-                )}
+                <option value="MONTHLY">
+                  Monthly{expiriesData?.monthly ? ` — ${expiriesData.monthly}` : ''}
+                </option>
                 <option value="CUSTOM">Custom</option>
               </select>
             </div>
