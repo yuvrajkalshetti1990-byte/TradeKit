@@ -7,7 +7,9 @@ and injects the lifecycle at import time (dependency inversion).
 """
 from __future__ import annotations
 
+import asyncio
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,3 +86,107 @@ async def test_lifecycle_injected_by_strategy_runner_import():
         assert sr.get_all_runners()["TESTIDX3"] is sentinel
     finally:
         registry.pop("TESTIDX3")
+
+
+def test_get_lock_is_per_index_and_stable():
+    """Same index key must always return the SAME Lock object (so concurrent
+    callers actually serialize against each other); different keys must not
+    share a lock (so one index's lifecycle never blocks another's)."""
+    from app.runtime import registry
+
+    lock_a1 = registry.get_lock("NIFTY")
+    lock_a2 = registry.get_lock("NIFTY")
+    lock_b = registry.get_lock("BANKNIFTY")
+    assert lock_a1 is lock_a2
+    assert lock_a1 is not lock_b
+    assert isinstance(lock_a1, asyncio.Lock)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_start_no_orphaned_runner():
+    """2026-07-21 P0 (issue #106) — reproduces the exact production race: two
+    callers invoke start_runner() for the SAME index at (almost) the same
+    time while a runner is ALREADY registered (e.g. a runner left over from
+    an earlier degraded start while the Fyers token was expired — auto_schedule
+    .py's pre-market job then races the token-triggered auto-start the moment a
+    fresh token lands, both seeing that same stale runner as `existing`).
+
+    Before the fix, _start_runner_impl had no lock around read-existing/stop/
+    create/register/start. `await existing.stop()` is the yield point: both
+    callers read the SAME existing runner, both await its .stop(), and then
+    each independently constructs + registers + starts their OWN new
+    StrategyRunner — the loser's registration is silently overwritten,
+    leaving its fully-started runner (own WS, own tick loop, own fresh
+    StrikeState objects incl. forced_entry_used=False for every strike) as an
+    orphan that get_runner()/stop_runner() can never reach again. That orphan
+    is exactly what independently armed MarketOpenEntryService and fired a
+    second forced-entry ENTER at market open on 2026-07-21.
+
+    After the fix, the per-index lock in app.runtime.registry serializes the
+    whole sequence: the second call only proceeds once the first has fully
+    registered + started its runner, sees THAT as `existing`, and stops it
+    before starting its own. Either way the invariant must hold: every
+    runner that was ever registered and is not the final survivor must have
+    had .stop() called on it — i.e. no orphans."""
+    import app.strategy.strategy_runner as sr
+    from app.runtime import registry
+
+    created: list["FakeRunner"] = []
+    key = "RACEIDX"
+
+    class FakeRunner:
+        def __init__(self, config):
+            self.config = config
+            self.started = False
+            self.stopped = False
+            created.append(self)
+
+        async def start(self):
+            # Widen the race window artificially — without the lock this is
+            # exactly the gap the second caller would slip through.
+            await asyncio.sleep(0.01)
+            self.started = True
+
+        async def stop(self, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP"):
+            await asyncio.sleep(0.01)
+            self.stopped = True
+
+    class FakeConfig:
+        index = SimpleNamespace(value=key)
+
+    import app.runtime.registry as registry_module
+    original_start_impl = registry_module._start_impl
+    monkey_target = sr.StrategyRunner
+    sr.StrategyRunner = FakeRunner  # type: ignore[assignment]
+    try:
+        # Seed a stale "already registered" runner — the realistic pre-condition
+        # both racing callers observe as `existing`.
+        stale = FakeRunner(FakeConfig())
+        stale.started = True
+        registry.register(key, stale)
+
+        await asyncio.gather(
+            sr._start_runner_impl(FakeConfig()),
+            sr._start_runner_impl(FakeConfig()),
+        )
+
+        assert len(created) == 3, "stale seed + both racing callers must each construct a runner"
+        survivor = registry.get_runner(key)
+        assert survivor is not None
+        assert survivor in created
+
+        for r in created:
+            if r is survivor:
+                assert r.started is True
+                assert r.stopped is False, "the surviving runner must not have been stopped"
+            else:
+                assert r.stopped is True, (
+                    "every non-surviving runner (incl. the stale seed) must have "
+                    "been stopped — an unstopped non-survivor that was STARTED is "
+                    "exactly the orphan that caused #106"
+                )
+    finally:
+        sr.StrategyRunner = monkey_target  # type: ignore[assignment]
+        registry.pop(key)
+        registry_module._locks.pop(key, None)
+        assert registry_module._start_impl is original_start_impl
