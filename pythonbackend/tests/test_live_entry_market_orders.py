@@ -54,6 +54,10 @@ def test_signal_short_straddle_legs_are_market(monkeypatch):
         assert by[leg]["order_type"] == "MARKET"
         assert by[leg]["limit_price"] is None
         assert by[leg]["side"] == "SELL"          # short straddle = SELL both legs
+        # 2026-07-21 P0: Kite rejects an API MARKET order with no explicit
+        # market_protection ("Market orders without market protection are not
+        # allowed via API..."). -1 = Zerodha's own automatic protection band.
+        assert by[leg]["market_protection"] == -1
 
 
 def test_long_straddle_legs_are_market(monkeypatch):
@@ -62,24 +66,30 @@ def test_long_straddle_legs_are_market(monkeypatch):
         assert by[leg]["order_type"] == "MARKET"
         assert by[leg]["limit_price"] is None
         assert by[leg]["side"] == "BUY"           # long straddle = BUY both legs
+        assert by[leg]["market_protection"] == -1
 
 
 def test_forced_entry_leg_shape_identical_to_signal(monkeypatch):
     # Forced (ignore_logic) vs signal entries differ ONLY in the readiness gate, never in
-    # the order shape — both build the same concurrent MARKET legs.
+    # the order shape — both build the same concurrent MARKET legs, both carry
+    # market_protection (the gate that rejected forced AND signal entries identically
+    # on 2026-07-21 — this is not a forced-entry-only fix).
     svc = _svc(monkeypatch, _make_runner(is_long=False))
     legs = svc._build_live_legs(label="S3", is_long=False, intent="ENTRY", time_tag="T")
-    assert all(l["order_type"] == "MARKET" and l["limit_price"] is None for l in legs)
+    assert all(l["order_type"] == "MARKET" and l["limit_price"] is None
+               and l["market_protection"] == -1 for l in legs)
     assert {l["leg"] for l in legs} == {"CE", "PE"}     # both legs, one straddle group
     assert len({l["straddle_group_id"] for l in legs}) == 1
 
 
 def test_exit_still_limit_not_market(monkeypatch):
-    # Guardrail: the entry→MARKET change must NOT touch the EXIT path.
+    # Guardrail: the entry→MARKET change (and this market_protection fix) must NOT
+    # touch the EXIT path. market_protection is a MARKET-only concept — None on exits.
     svc = _svc(monkeypatch, _make_runner(is_long=False))
     legs = svc._build_live_legs(label="S3", is_long=False, intent="EXIT", time_tag="T",
                                 exit_qty_by_leg={"CE": 130, "PE": 130})
-    assert all(l["order_type"] == "LIMIT" and l["limit_price"] is not None for l in legs)
+    assert all(l["order_type"] == "LIMIT" and l["limit_price"] is not None
+               and l["market_protection"] is None for l in legs)
 
 
 # ── end-to-end: concurrent submit, and fail-closed on an asymmetric MARKET leg ─
@@ -110,6 +120,7 @@ async def test_both_market_legs_ack_submits_concurrently(monkeypatch):
     assert res.accepted is True
     assert {c["leg"] for c in calls} == {"CE", "PE"}            # BOTH legs submitted
     assert all(c["order_type"] == "MARKET" for c in calls)     # …as MARKET orders
+    assert all(c["market_protection"] == -1 for c in calls)    # …reaching _submit_leg
 
 
 @pytest.mark.asyncio
