@@ -1979,39 +1979,52 @@ def get_runner(index: IndexType) -> StrategyRunner | None:
 
 async def _start_runner_impl(config: StrategyConfig) -> StrategyRunner:
     key = config.index.value
-    existing = runtime_registry.get_runner(key)
-    if existing:
-        await existing.stop()
-    runner = StrategyRunner(config)
-    runtime_registry.register(key, runner)
-    try:
-        await runner.start()
-    except BaseException:
-        # Startup failed (e.g. auth/RuntimeError). Tear down any partially-started
-        # resources and drop the bad runner from the registry so it cannot linger
-        # as a phantom "running" instance. No square-off: a failed startup never
-        # opened positions through this runner. Re-raise the ORIGINAL error so the
-        # route response is unchanged.
+    # 2026-07-21 P0 (issue #106) — serialize the whole read-existing/stop/
+    # create/register/start sequence per index. Without this lock, two
+    # concurrent start_runner() callers (e.g. auto_schedule.py's pre-market
+    # job racing the token-triggered auto-start) can each stop the same
+    # "existing" runner, each construct + register + start their OWN new
+    # StrategyRunner, and the loser's registration is silently overwritten —
+    # leaving its fully-started runner (own WS, own tick loop, own fresh
+    # StrikeState objects) as an orphan invisible to get_runner()/stop_runner().
+    async with runtime_registry.get_lock(key):
+        existing = runtime_registry.get_runner(key)
+        if existing:
+            await existing.stop()
+        runner = StrategyRunner(config)
+        runtime_registry.register(key, runner)
         try:
-            runner._stop_event.set()
-            runner._stop_ws()
-            if runner._tick_task is not None and runner._tick_task is not asyncio.current_task():
-                runner._tick_task.cancel()
-                runner._tick_task = None
-            if runner._task is not None and runner._task is not asyncio.current_task():
-                runner._task.cancel()
-                runner._task = None
-        except Exception as _ce:
-            logger.warning("start_runner cleanup error (non-fatal): %s", _ce)
-        _cleanup_runner_registry(key, runner, "STARTUP_FAILED")
-        raise
-    return runner
+            await runner.start()
+        except BaseException:
+            # Startup failed (e.g. auth/RuntimeError). Tear down any partially-started
+            # resources and drop the bad runner from the registry so it cannot linger
+            # as a phantom "running" instance. No square-off: a failed startup never
+            # opened positions through this runner. Re-raise the ORIGINAL error so the
+            # route response is unchanged.
+            try:
+                runner._stop_event.set()
+                runner._stop_ws()
+                if runner._tick_task is not None and runner._tick_task is not asyncio.current_task():
+                    runner._tick_task.cancel()
+                    runner._tick_task = None
+                if runner._task is not None and runner._task is not asyncio.current_task():
+                    runner._task.cancel()
+                    runner._task = None
+            except Exception as _ce:
+                logger.warning("start_runner cleanup error (non-fatal): %s", _ce)
+            _cleanup_runner_registry(key, runner, "STARTUP_FAILED")
+            raise
+        return runner
 
 
 async def _stop_runner_impl(index: IndexType, square_off: bool = True, shutdown_reason: str = "CLEAN_STOP") -> None:
-    runner = runtime_registry.pop(index)
-    if runner:
-        await runner.stop(square_off=square_off, shutdown_reason=shutdown_reason)
+    # 2026-07-21 P0 (issue #106) — same per-index lock as start, so a stop can
+    # never interleave with a concurrent start's stop-old/create-new/register
+    # sequence for the same index.
+    async with runtime_registry.get_lock(index):
+        runner = runtime_registry.pop(index)
+        if runner:
+            await runner.stop(square_off=square_off, shutdown_reason=shutdown_reason)
 
 
 async def start_runner(config: StrategyConfig) -> StrategyRunner:

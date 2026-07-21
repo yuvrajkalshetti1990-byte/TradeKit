@@ -17,6 +17,7 @@ do not add behavior here.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -25,6 +26,21 @@ logger = logging.getLogger(__name__)
 # index key (e.g. "NIFTY") -> StrategyRunner (typed Any: leaf must not import it)
 _active_runners: dict[str, Any] = {}
 
+# 2026-07-21 P0 (issue #106) — per-index lifecycle lock. Without this, two
+# concurrent start_runner() callers for the same index (observed in production:
+# auto_schedule.py's pre-market job racing the token-triggered auto-start, both
+# firing the moment a fresh Fyers token landed) can each read the same
+# "existing" runner, each stop it, each construct a NEW StrategyRunner, and
+# each register+start it — the loser's register() call is silently overwritten,
+# leaving its fully-started runner (own WS, own tick loop, own fresh
+# StrikeState objects) as an invisible ORPHAN never reachable via get_runner()
+# or /strategy/stop. That ghost independently armed and fired
+# MarketOpenEntryService, producing a second forced-entry ENTER decision at
+# market open. One lock per index key serializes the whole
+# read-existing/stop/create/register/start sequence so only one lifecycle
+# transition can be in flight at a time.
+_locks: dict[str, asyncio.Lock] = {}
+
 _start_impl: Callable[..., Awaitable[Any]] | None = None
 _stop_impl: Callable[..., Awaitable[None]] | None = None
 
@@ -32,6 +48,17 @@ _stop_impl: Callable[..., Awaitable[None]] | None = None
 def _index_key(index: Any) -> str:
     """Accept an IndexType enum or a plain string key."""
     return getattr(index, "value", index)
+
+
+def get_lock(index: Any) -> asyncio.Lock:
+    """Per-index lifecycle lock — created on first use. Callers must hold this
+    for the full read-existing/stop/create/register/start (or stop) sequence."""
+    key = _index_key(index)
+    lock = _locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _locks[key] = lock
+    return lock
 
 
 def get_runner(index: Any) -> Any | None:
