@@ -25,6 +25,8 @@ trading-ui/build/
 trading-ui/.vercel/
 trading-ui/*.tsbuildinfo
 trading-ui/next-env.d.ts
+trading-ui/.npmcache/
+trading-ui/.pw-browsers/
 
 # ── Python backend ────────────────────────────────────────────
 __pycache__/
