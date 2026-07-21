@@ -142,6 +142,30 @@ export default function AutoStrikePreviewSection({
     return `${alsoMonthly ? `${name} / Monthly` : name} — ${dateStr}`;
   };
 
+  // Which weekly option (if any) the Monthly contract has merged into for the
+  // currently loaded expiries. null when Monthly is its own distinct date (or
+  // dates aren't loaded yet) — in that case Monthly renders as its own option
+  // below. currentWeekly/nextWeekly are always distinct dates from each other,
+  // so at most one of them can equal monthly.
+  const monthlyMergedInto: 'CURRENT_WEEKLY' | 'NEXT_WEEKLY' | null = (() => {
+    const monthly = expiriesData?.monthly;
+    if (!monthly) return null;
+    if (expiriesData?.currentWeekly && expiriesData.currentWeekly === monthly) return 'CURRENT_WEEKLY';
+    if (expiriesData?.nextWeekly && expiriesData.nextWeekly === monthly) return 'NEXT_WEEKLY';
+    return null;
+  })();
+
+  // Defensive: if the user had explicitly picked "Monthly" and a subsequent
+  // index/expiry refresh causes Monthly to merge into a weekly (hiding the
+  // MONTHLY option), keep the visible selection in sync with the hidden state.
+  // The merged weekly mode resolves to the exact same expiry date server-side,
+  // so this never changes what gets previewed/applied.
+  useEffect(() => {
+    if (monthlyMergedInto && expiryMode === 'MONTHLY') {
+      setExpiryMode(monthlyMergedInto);
+    }
+  }, [monthlyMergedInto, expiryMode]);
+
   /* ===== Auto Strike Preview (S3): load expiry list on open / index change ===== */
   // Read-only. Failure here NEVER blocks the modal or the existing Save flow.
   useEffect(() => {
@@ -322,9 +346,16 @@ export default function AutoStrikePreviewSection({
                     !!expiriesData?.nextWeekly && expiriesData.nextWeekly === expiriesData?.monthly
                   )}
                 </option>
-                <option value="MONTHLY">
-                  Monthly{expiriesData?.monthly ? ` — ${expiriesData.monthly}` : ''}
-                </option>
+                {/* Omitted when Monthly coincides with Current/Next Weekly — that
+                    case is already represented by the merged weekly option above
+                    (expiryOptionLabel appends "/ Monthly"), so showing a second,
+                    separate "Monthly — <same date>" option would duplicate the
+                    same contract in the list. */}
+                {monthlyMergedInto === null && (
+                  <option value="MONTHLY">
+                    Monthly{expiriesData?.monthly ? ` — ${expiriesData.monthly}` : ''}
+                  </option>
+                )}
                 <option value="CUSTOM">Custom</option>
               </select>
             </div>
