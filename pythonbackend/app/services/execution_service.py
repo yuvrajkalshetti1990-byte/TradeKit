@@ -37,6 +37,14 @@ _EXIT_MARKETABLE_PCT = 0.03        # cross at least 3% of LTP …
 _EXIT_MARKETABLE_MIN_TICKS = 15    # … or 15 ticks, whichever is deeper
 _DEFAULT_TICK = 0.05               # NSE options tick
 
+# Kite Connect rejects a MARKET order sent via the API with no explicit
+# market_protection value ("Market orders without market protection are not
+# allowed via API..." — 2026-07-21 P0, 154/154 LIVE MARKET entries rejected
+# all day). -1 = Zerodha's own automatic protection band applied per their
+# current guidelines (kiteconnect 5.2.0 KiteConnect.place_order docstring),
+# not a percentage we would have to pick and keep in sync with their policy.
+_MARKET_PROTECTION_AUTO = -1
+
 # Bounded automatic exit lifecycle (2026-07-17 S3 RC — layer 2: prevent(#83) →
 # auto-recover(here) → operator(#84)). A stuck exit leg (still working past the
 # timeout — the timeout lives in live_fill_bridge, the DETECTOR) is cancelled,
@@ -533,12 +541,17 @@ class ExecutionService:
             if is_exit:
                 order_type = "LIMIT"
                 limit_price = price
+                market_protection = None
                 if price is not None:
                     tick = float(getattr(ref, "tick_size", 0) or _DEFAULT_TICK)
                     limit_price = _marketable_exit_price(price, side, tick)
             else:
                 order_type = "MARKET"
                 limit_price = None
+                # Required by Kite for API-submitted MARKET orders (see
+                # _MARKET_PROTECTION_AUTO above) — carried explicitly on the leg,
+                # same as limit_price, rather than left as an adapter-only default.
+                market_protection = _MARKET_PROTECTION_AUTO
             if is_exit and exit_qty_by_leg and int(exit_qty_by_leg.get(leg, 0)) > 0:
                 # EXIT closes EXACTLY the opened quantity (broker-fill truth of what this
                 # position holds) — never a recompute. This is the invariant that keeps
@@ -560,7 +573,8 @@ class ExecutionService:
             legs.append({
                 "broker_symbol": ref.tradingsymbol,
                 "side": side, "qty": qty, "product": "MIS", "order_type": order_type,
-                "limit_price": limit_price, "leg": leg, "intent": intent,
+                "limit_price": limit_price, "market_protection": market_protection,
+                "leg": leg, "intent": intent,
                 "lots": lots,
                 "straddle_group_id": group_id,
                 # LIVE-24 (24B): the ONE execution_id shared by both legs of this

@@ -515,6 +515,15 @@ class ZerodhaSendCapableAdapter:
         }
         if is_limit:
             payload["price"] = str(request["limit_price"])
+        else:
+            # Broker rejects an API-submitted MARKET order with no explicit
+            # market_protection ("Market orders without market protection are
+            # not allowed via API..." — 2026-07-21 P0, 154/154 LIVE MARKET
+            # entries rejected all day). -1 = the broker's own automatic
+            # protection band applied per its current guidelines. Defaults
+            # here too (not just at the _build_live_legs call site) so any
+            # other MARKET-order caller can never hit the same gap.
+            payload["market_protection"] = str(request.get("market_protection", -1))
         poster = self._http_post if self._http_post is not None else _default_kite_post
         try:
             sc, body = poster(_KITE_PLACE_ORDER_URL, self._hdrs(api_key, access_token), payload)

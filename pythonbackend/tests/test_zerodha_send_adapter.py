@@ -20,6 +20,14 @@ _ORDER = {"broker_symbol": "NIFTY2660923300CE", "side": "BUY", "qty": 65,
           "product": "MIS", "order_type": "LIMIT", "limit_price": 70.0,
           "correlation_id": "SR-S3-abc", "exchange": "NFO", "validity": "DAY"}
 
+# 2026-07-21 P0: the real _build_live_legs() MARKET-entry leg shape — limit_price
+# is None, market_protection is -1 (Zerodha's automatic protection band; see
+# execution_service._MARKET_PROTECTION_AUTO).
+_MARKET_ORDER = {"broker_symbol": "NIFTY2660923300CE", "side": "SELL", "qty": 65,
+                 "product": "MIS", "order_type": "MARKET", "limit_price": None,
+                 "market_protection": -1,
+                 "correlation_id": "SR-S3-abc", "exchange": "NFO", "validity": "DAY"}
+
 
 def _adapter(monkeypatch, *, poster=None, deleter=None, getter=None):
     return zla.ZerodhaSendCapableAdapter(
@@ -59,6 +67,64 @@ async def test_place_payload_exact_and_ack_only(monkeypatch):
     assert r["brokerOrderId"] == "Z123" and r["filled"] is False
     # no credential keys leaked into the returned result
     assert not any(k in r for k in ("access_token", "api_key", "Authorization"))
+
+
+@pytest.mark.asyncio
+async def test_place_market_payload_has_protection_not_price(monkeypatch):
+    """2026-07-21 P0: Kite rejected every LIVE MARKET entry today with 'Market
+    orders without market protection are not allowed via API.' — proves the
+    fixed adapter sends market_protection and omits price for a MARKET order."""
+    _open_gates(monkeypatch)
+    captured = {}
+
+    def _post(url, headers, form):
+        captured["form"] = form
+        return 200, {"status": "success", "data": {"order_id": "Z124"}}
+
+    a = _adapter(monkeypatch, poster=_post)
+    r = await a.place_order(_MARKET_ORDER)
+    f = captured["form"]
+    assert f["order_type"] == "MARKET"
+    assert f["market_protection"] == "-1"
+    assert "price" not in f                       # MARKET must never send price
+    assert r["accepted"] is True and r["status"] == "ACKNOWLEDGED"
+
+
+@pytest.mark.asyncio
+async def test_place_market_protection_defaults_when_leg_omits_it(monkeypatch):
+    """Defense in depth: even if a caller builds a MARKET leg without setting
+    market_protection explicitly, the adapter still applies Zerodha's automatic
+    band rather than reproducing the original gap."""
+    _open_gates(monkeypatch)
+    order = {k: v for k, v in _MARKET_ORDER.items() if k != "market_protection"}
+    captured = {}
+
+    def _post(url, headers, form):
+        captured["form"] = form
+        return 200, {"status": "success", "data": {"order_id": "Z125"}}
+
+    a = _adapter(monkeypatch, poster=_post)
+    await a.place_order(order)
+    assert captured["form"]["market_protection"] == "-1"
+
+
+@pytest.mark.asyncio
+async def test_place_market_still_fails_closed_on_broker_reject(monkeypatch):
+    """A MARKET order now carries market_protection (this fix) but Kite can still
+    reject it for other reasons (e.g. a restricted/deep-ITM contract, per PR #97's
+    own documented Zerodha policy) — proves place_order still fails closed with
+    the real detail (PR #103's _format_broker_error), unweakened by this change.
+    The exact literal message here is the one captured from the 2026-07-21
+    incident, reproduced as the hypothetical "still rejected for some other
+    reason" case, not the market_protection gap itself (which is now closed)."""
+    _open_gates(monkeypatch)
+    msg = ("Market orders without market protection are not allowed via API. "
+           "Please set market protection or use a Limit order.")
+    a = _adapter(monkeypatch, poster=lambda u, h, d: (
+        400, {"status": "error", "error_type": "InputException", "message": msg}))
+    r = await a.place_order(_MARKET_ORDER)
+    assert r["status"] == "REJECTED"
+    assert r["reason"] == f"BROKER_REJECT:InputException: {msg}"
 
 
 @pytest.mark.asyncio
