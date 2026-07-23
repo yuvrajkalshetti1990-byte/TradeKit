@@ -129,6 +129,24 @@ export default function AutoStrikePreviewSection({
   const [sessionElig, setSessionElig] = useState<SessionEligibility | null>(null);
   const [appliedMsg, setAppliedMsg] = useState<string | null>(null);
 
+  // Current Weekly legitimately equals Monthly during the monthly-expiry week
+  // (EXP-ROLL trading-expiry semantics — the nearest future expiry IS the
+  // monthly contract that week, there's no separate weekly). Showing both
+  // options with the same date would duplicate one contract under two labels.
+  // Next Weekly can never coincide with either (see #110) so it's excluded here.
+  const currentWeeklyIsMonthly =
+    !!expiriesData?.currentWeekly && expiriesData.currentWeekly === expiriesData?.monthly;
+
+  // Defensive: if the selection was 'CURRENT_WEEKLY' and a subsequent
+  // index/expiry refresh causes it to merge into Monthly (hiding the option),
+  // keep the visible selection in sync. Both resolve to the identical expiry
+  // date server-side, so this never changes what gets previewed/applied.
+  useEffect(() => {
+    if (currentWeeklyIsMonthly && expiryMode === 'CURRENT_WEEKLY') {
+      setExpiryMode('MONTHLY');
+    }
+  }, [currentWeeklyIsMonthly, expiryMode]);
+
   /* ===== Auto Strike Preview (S3): load expiry list on open / index change ===== */
   // Read-only. Failure here NEVER blocks the modal or the existing Save flow.
   useEffect(() => {
@@ -295,9 +313,14 @@ export default function AutoStrikePreviewSection({
                 onChange={(e) => setExpiryMode(e.target.value as ExpiryMode)}
                 className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] min-w-[200px]"
               >
-                <option value="CURRENT_WEEKLY">
-                  Current Weekly{expiriesData?.currentWeekly ? ` — ${expiriesData.currentWeekly}` : ''}
-                </option>
+                {/* Omitted when Current Weekly coincides with Monthly (the
+                    monthly-expiry week) — same contract, shown once below as
+                    "Monthly" rather than duplicated under two labels. */}
+                {!currentWeeklyIsMonthly && (
+                  <option value="CURRENT_WEEKLY">
+                    Current Weekly{expiriesData?.currentWeekly ? ` — ${expiriesData.currentWeekly}` : ''}
+                  </option>
+                )}
                 <option value="NEXT_WEEKLY">
                   Next Weekly{expiriesData?.nextWeekly ? ` — ${expiriesData.nextWeekly}` : ''}
                 </option>

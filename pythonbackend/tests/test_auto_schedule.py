@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -228,6 +229,81 @@ async def test_auto_selection_applies_s1_s5_to_strategy_config(
     assert saved.short.lots == 11
 
 
+# ── Auto Strike Selection / Auto Start Engine independence (2026-07-23) ──────
+
+@pytest.mark.asyncio
+async def test_auto_start_disabled_still_applies_strikes_to_config(
+    db_ready, temp_strategy_config_paths, monkeypatch
+):
+    """A successful auto selection must apply strikes/expiry to StrategyConfig
+    even when Auto Start Engine is off -- that toggle only governs starting a
+    STOPPED engine, it must never suppress the config application itself."""
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    cfg.execution_mode = "LIVE"
+    cfg.short.lots = 11
+    cfg.save_to_disk()
+
+    monkeypatch.setattr(sch.au, "load_settings", lambda: {
+        **_SETTINGS, "autoStartEngineEnabled": False})
+    monkeypatch.setattr(sm, "run_auto_strike_preview", _aresult(_PREVIEW_FRESH_S1_S5))
+    monkeypatch.setattr(registry, "get_runner", lambda idx: None)
+
+    def _boom(*a, **k):
+        raise AssertionError("start_runner must NOT be called when autoStartEngineEnabled=False")
+    monkeypatch.setattr(registry, "start_runner", _boom)
+
+    result = await sch.run_tick(_at(9, 8))
+    assert "select" in result["actions"]
+
+    current = await sm.get_current("NIFTY", "2026-06-18")
+    assert current["source"] == sm.SOURCE_AUTO
+    assert current["applied_to_strategy_config"] is True  # config WAS applied
+
+    saved = StrategyConfig.load_from_disk(IndexType.NIFTY)
+    assert [int(s.price) for s in saved.strikes] == [s["strike"] for s in _S1_S5_SELECTION]
+    assert saved.execution_mode == "PAPER"
+    assert saved.short.lots == 11
+    assert sch._state.warmup_status == "APPLIED_NO_ENGINE"
+
+
+@pytest.mark.asyncio
+async def test_auto_start_disabled_still_hot_reloads_already_running_engine(
+    db_ready, temp_strategy_config_paths, monkeypatch
+):
+    """An already-running engine must stay synchronized with the freshly
+    auto-selected strikes even when Auto Start Engine is off, so the running
+    engine and the persisted config can never silently diverge."""
+    from app.strategy.config import StrategyConfig
+    from app.strategy.types import IndexType
+
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    cfg.save_to_disk()
+
+    fake_runner = _FakeRunningRunner()
+    monkeypatch.setattr(sch.au, "load_settings", lambda: {
+        **_SETTINGS, "autoStartEngineEnabled": False})
+    monkeypatch.setattr(sm, "run_auto_strike_preview", _aresult(_PREVIEW_FRESH_S1_S5))
+    monkeypatch.setattr(registry, "get_runner", lambda idx: fake_runner)
+
+    def _boom(*a, **k):
+        raise AssertionError("start_runner must NOT be called for an already-running engine")
+    monkeypatch.setattr(registry, "start_runner", _boom)
+
+    result = await sch.run_tick(_at(9, 8))
+    assert "select" in result["actions"]
+
+    assert len(fake_runner.hot_reload_calls) == 1
+    reloaded_config, reason = fake_runner.hot_reload_calls[0]
+    assert reason == "AUTO_0908_STRIKE_APPLY"
+    assert [int(s.price) for s in reloaded_config.strikes] == [s["strike"] for s in _S1_S5_SELECTION]
+
+    saved = StrategyConfig.load_from_disk(reloaded_config.index)
+    assert [int(s.price) for s in saved.strikes] == [s["strike"] for s in _S1_S5_SELECTION]
+
+
 @pytest.mark.asyncio
 async def test_apply_updates_only_requested_index(db_ready, temp_strategy_config_paths, monkeypatch):
     from app.strategy.config import StrategyConfig
@@ -372,6 +448,20 @@ def _raises(message: str):
     async def _f(*a, **k):
         raise AssertionError(message)
     return _f
+
+
+class _FakeRunningRunner:
+    """A minimal already-running runner: engine_running=True, no active
+    trades, is_warming_up=False, and a hot_reload_config that records calls
+    instead of touching a real StrategyRunner."""
+
+    def __init__(self):
+        self.state = SimpleNamespace(engine_running=True, active_trades=[], is_warming_up=False)
+        self.hot_reload_calls: list[tuple[Any, str]] = []
+
+    async def hot_reload_config(self, config: Any, reason: str) -> dict[str, Any]:
+        self.hot_reload_calls.append((config, reason))
+        return {"ok": True}
 
 
 class _recorder:
