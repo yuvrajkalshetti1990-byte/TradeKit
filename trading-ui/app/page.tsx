@@ -121,6 +121,16 @@ export default function Home() {
     setMounted(true);
   }, []);
 
+  // Phase 3: cross-navigation from the Broker Routing readiness gate's Reconciliation
+  // blocker → the Validation tab's Reconcile & Recover action. The settings modal
+  // (owned by MainLayout) dispatches `tk:open-validation`; here we switch to the
+  // Validation tab. Desktop-only surface — the mobile tree has no tab system.
+  useEffect(() => {
+    const open = () => setActiveTab('validation');
+    window.addEventListener('tk:open-validation', open);
+    return () => window.removeEventListener('tk:open-validation', open);
+  }, []);
+
   // Phase 3: the selected index is a Market fact, owned by MarketProvider — not by
   // this page (Law 3). The providers key their polls off the same value, so status,
   // MTM and trades all follow the selector from one place.
