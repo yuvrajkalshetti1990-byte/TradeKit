@@ -43,7 +43,7 @@ class _SchedulerState:
         self.last_prepare: str | None = None
         self.last_select: str | None = None
         self.last_start: str | None = None
-        self.warmup_status: str = "PENDING"   # PENDING | READY | FAILED | SKIPPED
+        self.warmup_status: str = "PENDING"   # PENDING | READY | FAILED | SKIPPED | APPLIED_NO_ENGINE
         self.last_select_result: str | None = None
 
     def roll_date(self, today: str) -> None:
@@ -140,18 +140,31 @@ async def _resolve_selection(index: str, today: str, settings: dict[str, Any]) -
     return (selection, sm.SOURCE_AUTO)
 
 
-async def _apply_and_start(index: str, selection: dict[str, Any], today: str) -> None:
-    """Apply final strikes to the PAPER config, then start or hot-reload the PAPER
-    engine. Fail-closed if a running engine has an ACTIVE trade."""
+async def _apply_and_start(index: str, selection: dict[str, Any], today: str,
+                            *, auto_start_enabled: bool = True) -> None:
+    """Apply final strikes to the PAPER config — ALWAYS, once a selection is
+    valid and the active-trade guard passes. Then either hot-reload an
+    already-running engine (unconditional — an already-running engine must
+    never be left trading yesterday's strikes while the persisted config says
+    otherwise) or start a stopped engine (only when auto_start_enabled).
+
+    2026-07-23: Auto Strike Selection and Auto Start Engine are independent
+    controls. auto_start_enabled=False means "do not START a currently
+    stopped engine" — it must never mean "do not apply the new strikes/expiry"
+    or "do not keep an already-running engine synchronized with them".
+
+    Fail-closed if a running engine has an ACTIVE trade (unrelated to either
+    toggle — protects strikes on a live-trading strike)."""
     from app.strategy.config import StrategyConfig
     from app.strategy.types import IndexType
     from app.runtime.registry import get_runner, start_runner
 
     idx = IndexType(index)
     runner = get_runner(idx)
+    runner_running = runner is not None and getattr(runner.state, "engine_running", False)
 
     # Running engine with an active trade → do NOT change strikes (rule 3).
-    if runner is not None and getattr(runner.state, "engine_running", False):
+    if runner_running:
         active = any(getattr(t, "is_active", False) for t in runner.state.active_trades)
         if active:
             logger.warning(
@@ -195,14 +208,27 @@ async def _apply_and_start(index: str, selection: dict[str, Any], today: str) ->
     except Exception as exc:  # noqa: BLE001 — never break the auto-start path
         logger.warning(f"AUTO_PRE_OPEN_RECONCILIATION_ERROR | {type(exc).__name__}: {exc}")
 
-    if runner is not None and getattr(runner.state, "engine_running", False):
+    if runner_running:
+        # Keep an already-running engine synchronized regardless of
+        # auto_start_enabled — that toggle governs STARTING a stopped engine,
+        # not whether a running one may drift from the persisted config.
         logger.info(f"AUTO_PAPER_ENGINE_HOT_RELOAD | index={index} | strikesApplied={applied}")
         logger.info(f"AUTO_WARMUP_STARTED | index={index}")
         await runner.hot_reload_config(config, reason="AUTO_0908_STRIKE_APPLY")
-    else:
+    elif auto_start_enabled:
         logger.info(f"AUTO_PAPER_ENGINE_START_TRIGGERED | index={index} | strikesApplied={applied}")
         logger.info(f"AUTO_WARMUP_STARTED | index={index}")
         runner = await start_runner(config)
+    else:
+        logger.info(
+            f"AUTO_STRIKE_APPLIED_ENGINE_NOT_STARTED | index={index} | strikesApplied={applied} "
+            f"| autoStartEngineEnabled=False | config updated on disk, no engine running, "
+            f"left stopped — start manually or enable Auto Start Engine"
+        )
+        _state.last_start = _now().isoformat()
+        await sm.mark_applied(index, today)
+        _state.warmup_status = "APPLIED_NO_ENGINE"
+        return
 
     _state.last_start = _now().isoformat()
     await sm.mark_applied(index, today)
@@ -226,11 +252,15 @@ async def _fire_select(index: str, now: datetime, today: str, settings: dict[str
         logger.warning(f"AUTO_SELECT_FAILED_CLOSED | index={index} | reason={source} | engine NOT started")
         _state.warmup_status = "FAILED"
         return
-    if not settings.get("autoStartEngineEnabled"):
-        logger.info(f"AUTO_START_DISABLED | index={index} | strikes saved, engine not auto-started")
-        _state.warmup_status = "SKIPPED"
-        return
-    await _apply_and_start(index, selection, today)
+    # 2026-07-23: Auto Strike Selection and Auto Start Engine are independent
+    # controls. A successful selection is ALWAYS applied to StrategyConfig;
+    # autoStartEngineEnabled only gates whether a STOPPED engine gets started
+    # (an already-running engine is always hot-reloaded to stay in sync — see
+    # _apply_and_start).
+    await _apply_and_start(
+        index, selection, today,
+        auto_start_enabled=bool(settings.get("autoStartEngineEnabled")),
+    )
 
 
 # ── tick + reconstruction ─────────────────────────────────────────────────────
