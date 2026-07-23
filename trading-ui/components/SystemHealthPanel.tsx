@@ -422,11 +422,13 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
     return { text: 'WAITING', tone: 'warn' as Tone, detail: 'Awaiting tick / risk gates' };
   })();
 
-  // Merge warnings (de-duped, preserving order)
+  // Merge warnings (de-duped, preserving order). Phase 3: liveReadiness.warnings are
+  // folded in here so the signal survives the removal of the duplicated LIVE Readiness
+  // gate block below (they used to render inside that section).
   const warnings: string[] = (() => {
     const out: string[] = [];
     const seen = new Set<string>();
-    for (const w of [...(health?.warnings || []), ...(readiness?.warnings || [])]) {
+    for (const w of [...(health?.warnings || []), ...(readiness?.warnings || []), ...(liveReadiness?.warnings || [])]) {
       if (!seen.has(w)) { out.push(w); seen.add(w); }
     }
     return out;
@@ -670,35 +672,11 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
         <div className="mb-3">
           <BrokerAuthCapabilities />
         </div>
-        {/* LIVE-26 — key runtime facts, verbatim from GET /api/v1/live/readiness
-            evidence (the same facts the LIVE submit gate evaluates). */}
-        {(() => {
-          const ev = (liveReadiness?.evidence || {}) as Record<string, unknown>;
-          const fact = (v: unknown): { text: string; tone: Tone } =>
-            v === true ? { text: 'READY', tone: 'ok' }
-            : v === false ? { text: 'NOT READY', tone: 'bad' }
-            : { text: 'UNKNOWN', tone: 'grey' };
-          const rows: Array<{ label: string; v: unknown }> = [
-            { label: 'Broker Connected', v: ev.brokerSessionReady },
-            { label: 'Token Valid', v: ev.tokenValid },
-            { label: 'Instrument Master Fresh', v: ev.instrumentMasterReady },
-            { label: 'Static IP Ready', v: ev.staticIpv4Ok },
-            { label: 'Order Placement Ready', v: liveReadiness?.liveReady },
-          ];
-          return (
-            <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs mb-3">
-              {rows.map((r) => {
-                const f = fact(r.v);
-                return (
-                  <div key={r.label} className="bg-gray-900 border border-gray-700 rounded p-2">
-                    <div className="text-[10px] uppercase tracking-wide text-gray-500">{r.label}</div>
-                    <Badge text={f.text} tone={f.tone} />
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })()}
+        {/* Phase 3: the 5 LIVE-readiness evidence chips (Broker Connected / Token Valid /
+            Instrument Master / Static IP / Order Placement Ready) were REMOVED here —
+            they duplicated the Broker Routing deployment checklist (the single LIVE
+            readiness gate). The raw /api/v1/broker/readiness KV evidence below stays;
+            it is lower-level diagnostic detail, not the gate verdict. */}
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
           <KV k="overallStatus" v={readiness?.overallStatus} />
           <KV k="tokenPresent" v={fmtBool(readiness?.auth?.tokenPresent)} />
@@ -726,52 +704,25 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
 
       </section>
 
-      {/* LIVE Readiness — read-only observability. Backend GET /api/v1/live/readiness
-          is the sole authority; default NO-GO. Execution mode is controlled from
-          the StartupOrchestrator panel (PAPER/LIVE selector + Emergency Stop).
-          No enable/arm/authorization buttons here. */}
+      {/* Reconciliation & Recovery — Phase 3.
+          The duplicated LIVE-readiness verdict badge, the strategyRunnerLiveAllowed/…
+          KV grid, and the blockers list that used to live here were REMOVED: Settings →
+          Broker Routing is the single LIVE readiness gate (verdict + 11-row checklist +
+          remediation), and SystemDiagnostics carries the aggregated evidence row. What
+          stays is the UNIQUE recovery action — the app's only reconciliation recovery
+          surface. After a MANUAL Zerodha close it converges TradeKit to fresh broker
+          truth and unblocks entries ONLY IF broker truth agrees; it can never force a
+          block open. liveReadiness.warnings are folded into the merged Warnings below. */}
       <section className="bg-gray-800 border border-gray-700 rounded-md p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-semibold">LIVE Readiness</h3>
-          {liveReadiness?.liveReady ? (
-            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-600/25 text-red-300 border border-red-600/40" title="Backend reports LIVE ready">
-              LIVE READY
-            </span>
-          ) : (
-            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-gray-600/20 text-gray-400 border border-gray-600/35" title="LIVE execution is blocked by backend gates">
-              LIVE BLOCKED
-            </span>
-          )}
+        <h3 className="text-sm font-semibold mb-2">Reconciliation &amp; Recovery</h3>
+        <div className="mb-3 text-[11px] text-blue-300">
+          ⓘ LIVE readiness verdict &amp; checklist live in Settings → Broker Routing.
         </div>
-        {liveReadiness === null ? (
-          <div className="text-xs text-gray-500">No readiness data.</div>
-        ) : (
-          <>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
-              <KV k="strategyRunnerLiveAllowed" v={fmtBool(liveReadiness.strategyRunnerLiveAllowed)} />
-              <KV k="manualCliAllowed" v={fmtBool(liveReadiness.manualCliAllowed)} />
-              <KV k="capabilityImplemented" v={fmtBool(liveReadiness.capabilityImplemented)} />
-              <KV k="operatorCapabilityEnabled" v={fmtBool(liveReadiness.operatorCapabilityEnabled)}
-                  tone={liveReadiness.operatorCapabilityEnabled ? 'bad' : undefined} />
-              <KV k="liveEnvEnabled" v={fmtBool(liveReadiness.liveEnvEnabled)} />
-              <KV k="killSwitchEngaged" v={fmtBool(liveReadiness.killSwitchEngaged)} />
-              <KV k="liveReady" v={fmtBool(liveReadiness.liveReady)} />
-            </div>
-            <div className="mt-3">
-              <div className="text-[11px] text-gray-400 mb-1">Blockers ({liveReadiness.blockers?.length ?? 0})</div>
-              {(liveReadiness.blockers?.length ?? 0) === 0 ? (
-                <div className="text-xs text-gray-500">None.</div>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {liveReadiness.blockers!.map((b) => <Badge key={b} text={b} tone="bad" />)}
-                </div>
-              )}
-            </div>
-
-            {/* Operator on-demand recovery. After a MANUAL Zerodha close, this converges
-                TradeKit to fresh broker truth and unblocks entries ONLY IF broker truth
-                agrees. It cannot force a block open — the verdict below is the backend's. */}
-            <div className="mt-4 pt-3 border-t border-gray-700/60">
+        {/* Operator on-demand recovery. After a MANUAL Zerodha close, this converges
+            TradeKit to fresh broker truth and unblocks entries ONLY IF broker truth
+            agrees. It cannot force a block open — the verdict is the backend's. */}
+        <div className="pt-1">
+          <div>
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <div className="text-xs font-semibold text-gray-200">Reconcile &amp; Recover</div>
@@ -849,16 +800,7 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
                 </div>
               )}
             </div>
-            {(liveReadiness.warnings?.length ?? 0) > 0 && (
-              <div className="mt-3">
-                <div className="text-[11px] text-gray-400 mb-1">Warnings ({liveReadiness.warnings!.length})</div>
-                <div className="flex flex-wrap gap-2">
-                  {liveReadiness.warnings!.map((w) => <Badge key={w} text={w} tone="warn" />)}
-                </div>
-              </div>
-            )}
-          </>
-        )}
+          </div>
       </section>
 
       {/* Warnings (merged) */}

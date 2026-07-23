@@ -42,6 +42,15 @@ const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => 
     }
   }, []);
 
+  // Phase 3: when the Broker Routing readiness gate links to the Validation tab's
+  // recovery action, close this settings modal so the tab underneath is visible.
+  // The page component handles the actual tab switch on the same event.
+  useEffect(() => {
+    const close = () => setIsSettingsOpen(false);
+    window.addEventListener('tk:open-validation', close);
+    return () => window.removeEventListener('tk:open-validation', close);
+  }, []);
+
   const handleLogin = (userData: User) => {
     setUser(userData);
     localStorage.setItem('tradingUser', JSON.stringify(userData));

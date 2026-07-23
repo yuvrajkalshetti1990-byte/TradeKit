@@ -213,6 +213,18 @@ export default function BrokerReadinessSection({
               <li key={r.label} className="text-xs">
                 <span className="text-red-300">• {r.label}</span>
                 <span className="text-gray-400"> — {r.remediation}</span>
+                {/* Phase 3: the Reconciliation blocker's recovery action lives on the
+                    Validation tab (Reconcile & Recover). Link there — desktop only, since
+                    the Validation tab is not rendered on mobile. */}
+                {r.label === 'Reconciliation' && (
+                  <button
+                    type="button"
+                    onClick={() => window.dispatchEvent(new CustomEvent('tk:open-validation'))}
+                    className="hidden sm:inline ml-1 text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                  >
+                    Open recovery →
+                  </button>
+                )}
               </li>
             ))}
           </ul>
