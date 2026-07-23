@@ -2,6 +2,7 @@
 
 import { usePolling } from '@/hooks/usePolling';
 import { useAuthRefresh } from '@/providers/AuthProvider';
+import { useExecutionMode } from '@/providers/StrategyProvider';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   deleteBrokerAccount, getBrokerAccountsRaw, getBrokerRoutingRaw, getExecutionArmRaw,
@@ -12,7 +13,7 @@ import {
 import {
   chipCls, emptyAccountForm, errMsg, STATUS_STYLE,
   type Account, type AccountForm, type ExecutionArm, type LiveReadinessVerdict,
-  type Mode, type OperatorCapability, type Readiness, type Routing, type SystemInfo,
+  type Mode, type OperatorCapability, type PrepStep, type Readiness, type Routing, type SystemInfo,
 } from './broker-routing/shared';
 import { DataProvidersSection, QtpManualExecutionSection } from './broker-routing/BrokerRoutingSection';
 import BrokerReadinessSection from './broker-routing/BrokerReadinessSection';
@@ -36,6 +37,12 @@ const BrokerRoutingSettings = () => {
   // Refresh /auth/status immediately after a Zerodha token exchange so the connection
   // status reflects at once instead of on the next auth poll.
   const refreshAuth = useAuthRefresh();
+  // Phase 2a: preparation[] diagnostics moved here from the dashboard. Sourced from
+  // the app-wide execution-mode poll (StrategyProvider) — calling the hook subscribes
+  // to that existing poll while this settings tree is mounted; NO new poller is added.
+  // Read-only; passed straight to BrokerReadinessSection for display.
+  const execModeState = useExecutionMode() as { preparation?: PrepStep[] } | null;
+  const preparation = execModeState?.preparation ?? null;
   const [routing, setRouting] = useState<Routing | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
@@ -424,6 +431,7 @@ const BrokerRoutingSettings = () => {
           lastChecked={lastChecked}
           refreshMs={REFRESH_MS}
           onOrchestrateMode={orchestrateMode}
+          preparation={preparation}
         />
       )}
 
