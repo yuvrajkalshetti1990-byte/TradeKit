@@ -4,8 +4,17 @@ import React from 'react';
 import {
   chipCls, fmtCapIso, ReadinessChips,
   type ExecutionArm, type LiveReadinessVerdict, type Mode, type OperatorCapability,
-  type ReadinessRow, type Readiness, type Routing, type SystemInfo,
+  type PrepStep, type ReadinessRow, type Readiness, type Routing, type SystemInfo,
 } from './shared';
+
+// Preparation-step glyph/colour helpers (Phase 2a). Mirrors the semantics the
+// dashboard ExecutionModePanel used before the display moved here: ✓ ready,
+// ⏳ recoverable-pending, ✗ hard-blocked, ○ unknown. Display-only.
+const prepGlyph = (s: PrepStep): string =>
+  s.ok === true ? '✓' : s.ok === false && s.recoverable ? '⏳' : s.ok === false ? '✗' : '○';
+const prepGlyphColor = (s: PrepStep): string =>
+  s.ok === true ? 'text-green-400' : s.ok === false && s.recoverable ? 'text-amber-400'
+    : s.ok === false ? 'text-red-400' : 'text-gray-500';
 
 /**
  * Phase F decomposition — the "Readiness" responsibility (Strategy Execution
@@ -66,12 +75,15 @@ interface Props {
   lastChecked: Date | null;
   refreshMs: number;
   onOrchestrateMode: (mode: Mode) => void;
+  /** Preparation steps from /api/v1/live/execution-mode → preparation[] (Phase 2a).
+   *  Display-only; moved here from the dashboard. null when no exec-mode data yet. */
+  preparation: PrepStep[] | null;
 }
 
 export default function BrokerReadinessSection({
   routing, readiness, capability, arm, liveRdy, sysInfo, syncSteps,
   showLiveConfirm, onOpenLiveConfirm, onCancelLiveConfirm, liveSwitchBusy, lastChecked, refreshMs,
-  onOrchestrateMode,
+  onOrchestrateMode, preparation,
 }: Props) {
   const rows = buildChecklist(liveRdy);
   const liveReady = liveRdy?.liveReady === true;
@@ -231,6 +243,23 @@ export default function BrokerReadinessSection({
         <div><span className="text-gray-500">Git Commit: </span><span className="text-gray-300 font-mono">{sysInfo?.gitCommit || '—'}</span></div>
         <div><span className="text-gray-500">Started At: </span><span className="text-gray-300">{fmtCapIso(sysInfo?.startedAt)}</span></div>
       </div>
+
+      {/* Preparation steps (Phase 2a) — moved from the dashboard ExecutionModePanel.
+          Backend-owned diagnostic detail (execution-mode preparation[]); the dashboard
+          now shows only a one-line blocker count that points here. Display-only. */}
+      {preparation && preparation.length > 0 && (
+        <div className="mt-2 p-3 bg-[#111827] border border-gray-700 rounded-md">
+          <div className="text-sm font-medium text-white mb-2">Preparation Steps</div>
+          <div className="flex flex-col gap-1">
+            {preparation.map((s, i) => (
+              <div key={i} className="flex items-start gap-2 text-xs">
+                <span className={`font-bold w-3 shrink-0 ${prepGlyphColor(s)}`}>{prepGlyph(s)}</span>
+                <span className="text-gray-300">{s.message}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Blocking reason + remediation (only when not READY) */}
       {liveRdy !== null && !liveReady && blocked.length > 0 && (

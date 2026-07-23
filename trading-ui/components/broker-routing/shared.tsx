@@ -150,6 +150,18 @@ export interface LiveReadinessVerdict {
   evidence?: Record<string, unknown>;
 }
 
+// One preparation step from GET /api/v1/live/execution-mode → preparation[]. Phase 2a
+// moved the display of these from the dashboard ExecutionModePanel into the Broker
+// Routing readiness gate (the single home for LIVE readiness detail). Data ownership is
+// unchanged — StrategyProvider's useExecutionMode() poll supplies them; this is a type
+// for the display-only move (no new fetch, no mutation).
+export interface PrepStep {
+  step: string;
+  ok: boolean | null;
+  recoverable: boolean;
+  message: string;
+}
+
 // One readiness row: label + value chip + ok flag + remediation action (shown only when
 // not ok). The OK/NOT-OK condition comes 100% from backend evidence; the remediation
 // label is a fixed UI hint per condition (no readiness logic computed in the frontend).

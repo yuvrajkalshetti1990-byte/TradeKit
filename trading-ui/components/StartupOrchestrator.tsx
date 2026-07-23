@@ -416,24 +416,14 @@ const StartupOrchestrator = ({
     t === 'ready' ? 'text-green-300' : t === 'blocked' ? 'text-red-300'
       : t === 'paper' ? 'text-gray-300' : 'text-blue-300';
 
-  const prepIcon = (step: PrepStep): string => {
-    if (step.ok === true) return '✓';
-    if (step.ok === false && step.recoverable) return '⏳';
-    if (step.ok === false && !step.recoverable) return '✗';
-    return '○';
-  };
-
-  const prepIconColor = (step: PrepStep): string => {
-    if (step.ok === true) return 'text-green-400';
-    if (step.ok === false && step.recoverable) return 'text-amber-400';
-    if (step.ok === false && !step.recoverable) return 'text-red-400';
-    return 'text-gray-500';
-  };
-
   // ── Execution Mode panel (reused in both compact and full renders) ─────
   const ExecutionModePanel = () => {
     if (!execMode) return null;
-    const hasPrep = execMode.preparation && execMode.preparation.length > 0;
+    // Phase 2a: the full preparation checklist moved to Settings → Broker Routing
+    // (the single home for LIVE readiness detail). The dashboard keeps only a
+    // one-line count of not-ready steps that points there. execBlockers() (the
+    // hard-blocker list inside the Execution Status box) is unchanged.
+    const notReadyCount = (execMode.preparation || []).filter((s) => s.ok === false).length;
     const hasWarnings = execMode.warnings && execMode.warnings.length > 0;
 
     return (
@@ -537,18 +527,15 @@ const StartupOrchestrator = ({
           })()}
         </div>
 
-        {/* Preparation checklist */}
-        {hasPrep && (
-          <div className="flex flex-col gap-1">
-            <div className="text-[9px] font-bold uppercase tracking-widest text-gray-500">Preparation (diagnostics)</div>
-            <div className="flex flex-col gap-1">
-              {execMode.preparation.map((step, i) => (
-                <div key={i} className="flex items-start gap-2 text-[11px]">
-                  <span className={`font-bold w-3 shrink-0 ${prepIconColor(step)}`}>{prepIcon(step)}</span>
-                  <span className="text-gray-300">{step.message}</span>
-                </div>
-              ))}
-            </div>
+        {/* Preparation summary (Phase 2a) — one line, not the full checklist. The
+            per-step diagnostic list lives in Settings → Broker Routing. Shown only
+            when there is at least one not-ready step. */}
+        {notReadyCount > 0 && (
+          <div className="text-[11px] text-blue-300 flex items-center gap-1.5">
+            <span aria-hidden="true">ⓘ</span>
+            <span>
+              {notReadyCount} {notReadyCount === 1 ? 'blocker' : 'blockers'} — details in Settings → Broker Routing
+            </span>
           </div>
         )}
 
