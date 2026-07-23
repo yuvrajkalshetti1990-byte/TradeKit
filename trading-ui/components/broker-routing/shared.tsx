@@ -183,6 +183,36 @@ export const STATUS_STYLE: Record<string, { label: string; cls: string }> = {
 
 export const chipCls = 'inline-block text-xs px-2 py-0.5 rounded border';
 
+// Deployment-checklist rows from backend evidence ONLY (no FE evaluation). Moved here
+// in Phase 2b so BOTH the Broker Routing readiness gate and the dashboard PAPER→LIVE
+// confirmation modal render the SAME 11 rows from one derivation — the operator sees an
+// identical checklist wherever it appears. Each row's OK condition is backend truth
+// (GET /api/v1/live/readiness → evidence); the remediation label is a fixed UI hint.
+export function buildChecklist(liveRdy: LiveReadinessVerdict | null): ReadinessRow[] {
+  const ev = (liveRdy?.evidence || {}) as Record<string, unknown>;
+  const b = (k: string): boolean | null => {
+    const v = ev[k];
+    return v === true ? true : v === false ? false : null;
+  };
+  const yn = (v: boolean | null) => (v === true ? '✅ Ready' : '❌ Not Ready');
+  const ksEngaged = liveRdy?.killSwitchEngaged === true;
+  const techCap = liveRdy?.capabilityImplemented === true;
+  const auth = liveRdy?.operatorCapabilityEnabled === true;
+  return [
+    { label: 'Operator Authorization', display: auth ? '✅ Ready' : '❌ Not Ready', ok: auth, remediation: 'Enable LIVE Authorization (Broker Routing)' },
+    { label: 'Technical Capability', display: techCap ? '✅ Ready' : '❌ Not Ready', ok: techCap, remediation: 'Execution pipeline unavailable — check backend health/build' },
+    { label: 'Server Armed', display: yn(b('executionArmed')), ok: b('executionArmed') === true, remediation: 'Arm this host for LIVE execution (Broker Routing)' },
+    { label: 'Kill Switch', display: ksEngaged ? '❌ Not Ready' : '✅ Ready', ok: !ksEngaged, remediation: 'Disengage the Kill Switch' },
+    { label: 'Broker Session', display: yn(b('brokerSessionReady')), ok: b('brokerSessionReady') === true, remediation: 'Validate Zerodha account (Broker Accounts → Validate)' },
+    { label: 'Instrument Master', display: yn(b('instrumentMasterReady')), ok: b('instrumentMasterReady') === true, remediation: 'Refresh instruments master (instruments.csv)' },
+    { label: 'Static IP', display: yn(b('staticIpv4Ok')), ok: b('staticIpv4Ok') === true, remediation: 'Whitelist the current egress IP with the broker' },
+    { label: 'Risk Configuration', display: yn(b('riskLimitsConfigured')), ok: b('riskLimitsConfigured') === true, remediation: 'Configure Risk Limits (Risk settings)' },
+    { label: 'Market Data', display: yn(b('marketDataFresh')), ok: b('marketDataFresh') === true, remediation: 'Start the engine / wait for fresh ticks' },
+    { label: 'Day Open', display: yn(b('dayOpenOk')), ok: b('dayOpenOk') === true, remediation: 'Wait for 09:15 day-open capture' },
+    { label: 'Reconciliation', display: yn(b('reconLoopHealthyOrOff')), ok: b('reconLoopHealthyOrOff') === true, remediation: 'Resolve in-flight/UNKNOWN live orders; recon loop must be healthy' },
+  ];
+}
+
 export const ReadinessChips = ({ r, isExec }: { r?: RoleReadiness; isExec: boolean }) => {
   if (!r) return null;
   const st = STATUS_STYLE[r.status] || STATUS_STYLE.UNKNOWN;

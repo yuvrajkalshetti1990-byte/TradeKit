@@ -7,7 +7,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   deleteBrokerAccount, getBrokerAccountsRaw, getBrokerRoutingRaw, getExecutionArmRaw,
   getLiveCapabilityRaw, getLiveReadinessRaw, getRoutingReadinessRaw, getSystemInfoRaw,
-  getZerodhaLoginUrlRaw, saveBrokerAccount, saveBrokerRouting, setExecutionMode,
+  getZerodhaLoginUrlRaw, saveBrokerAccount, saveBrokerRouting,
   validateBrokerAccount, zerodhaExchangeToken,
 } from '@/services/broker';
 import {
@@ -41,8 +41,12 @@ const BrokerRoutingSettings = () => {
   // the app-wide execution-mode poll (StrategyProvider) — calling the hook subscribes
   // to that existing poll while this settings tree is mounted; NO new poller is added.
   // Read-only; passed straight to BrokerReadinessSection for display.
-  const execModeState = useExecutionMode() as { preparation?: PrepStep[] } | null;
+  const execModeState = useExecutionMode() as { preparation?: PrepStep[]; selectedMode?: string } | null;
   const preparation = execModeState?.preparation ?? null;
+  // Phase 2b: read-only current mode for the (now non-mutable) Strategy Execution
+  // display. Sourced from the execution-orchestrator selectedMode — the SAME authority
+  // the dashboard control mutates — so it reflects a dashboard change within one poll.
+  const currentMode: Mode = execModeState?.selectedMode === 'LIVE' ? 'LIVE' : 'PAPER';
   const [routing, setRouting] = useState<Routing | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
@@ -62,9 +66,6 @@ const BrokerRoutingSettings = () => {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [arm, setArm] = useState<ExecutionArm | null>(null);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
-  const [showLiveConfirm, setShowLiveConfirm] = useState(false);   // PAPER→LIVE checkpoint
-  const [liveSwitchBusy, setLiveSwitchBusy] = useState(false);
-  const [syncSteps, setSyncSteps] = useState<{ step: string; ok: boolean; error?: string }[] | null>(null);
   const REFRESH_MS = 5000;
 
   const loadAll = useCallback(async () => {
@@ -245,42 +246,12 @@ const BrokerRoutingSettings = () => {
     }
   };
 
-  // Execution Mode orchestrator (LIVE-12 revision) — the SINGLE operator control.
-  // The backend auto-synchronizes every software-controlled gate (authorization, arm,
-  // persist) then runs readiness. Mode is NEVER silently reverted; blockers are shown.
-  // Switching to LIVE is allowed even when not ready (operator then fixes blockers).
-  const orchestrateMode = async (mode: Mode) => {
-    const operator = sysInfo?.operatorIdentity;
-    if (!operator) { setRoutingMsg('❌ No operator identity configured. Mode change blocked.'); return; }
-    setLiveSwitchBusy(true);
-    setRoutingMsg(null);
-    try {
-      const res = await setExecutionMode({ mode, reason: `Operator set execution mode ${mode}`, updatedBy: operator });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.detail || 'Mode change failed');
-      const d = json.data;
-      // Orchestrator returns its state (selectedMode/status/...). Tolerate the
-      // older {mode,readiness,syncSteps} shape too.
-      const sel: Mode = (d.selectedMode || d.mode || mode) as Mode;
-      setRouting((prev) => (prev ? { ...prev, strategyExecutionMode: sel } : prev));
-      if (d.readiness) setLiveRdy(d.readiness);
-      if (d.syncSteps) setSyncSteps(d.syncSteps);
-      setRoutingMsg(
-        sel === 'LIVE' ? '⚠️ LIVE — mode stays LIVE; resolve any blockers below'
-        : '✅ Switched to PAPER');
-      setShowLiveConfirm(false);
-      refreshLive();
-    } catch (e) {
-      setRoutingMsg(`❌ ${errMsg(e, 'Mode change failed')}`);
-    } finally {
-      setLiveSwitchBusy(false);
-    }
-  };
-
-  const openLiveConfirm = () => {
-    setSyncSteps(null);
-    setShowLiveConfirm(true);
-  };
+  // Phase 2b: execution-mode MUTATION removed from this surface. The single mutable
+  // PAPER/LIVE control (confirmation modal, operator-identity gate, real-identity
+  // audit, rejection handling, E-STOP lockout) now lives on the dashboard. Here the
+  // mode is read-only; this component still owns the read-only readiness/capability/
+  // arm/sysInfo polling that the gate displays. `routing.strategyExecutionMode`
+  // refreshes from `refreshLive()`/`loadAll()` (which reload routing) on the 5s poll.
 
   // ── Account form helpers ────────────────────────────────────────────────
   const startNew = () => {
@@ -417,20 +388,14 @@ const BrokerRoutingSettings = () => {
 
       {routing && (
         <BrokerReadinessSection
-          routing={routing}
+          currentMode={currentMode}
           readiness={readiness}
           capability={capability}
           arm={arm}
           liveRdy={liveRdy}
           sysInfo={sysInfo}
-          syncSteps={syncSteps}
-          showLiveConfirm={showLiveConfirm}
-          onOpenLiveConfirm={openLiveConfirm}
-          onCancelLiveConfirm={() => setShowLiveConfirm(false)}
-          liveSwitchBusy={liveSwitchBusy}
           lastChecked={lastChecked}
           refreshMs={REFRESH_MS}
-          onOrchestrateMode={orchestrateMode}
           preparation={preparation}
         />
       )}

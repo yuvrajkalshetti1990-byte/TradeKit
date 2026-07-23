@@ -5,12 +5,16 @@ import { usePolling } from '@/hooks/usePolling';
 import { useExecutionMode, useStrategyStatus } from '@/providers/StrategyProvider';
 import { useAuthRefresh } from '@/providers/AuthProvider';
 import {
-  getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw,
-  setEmergencyStop as apiSetEmergencyStop, setExecutionMode, setFyersToken,
+  getExecutionModeRaw, getFyersAuthUrlRaw, getFyersTokenStatusRaw, getLiveReadinessRaw,
+  getSystemInfoRaw, setEmergencyStop as apiSetEmergencyStop, setExecutionMode, setFyersToken,
 } from '@/services/broker';
 import {
   getStrategyStatusRaw, startEngine as apiStartEngine, stopEngine as apiStopEngine,
 } from '@/services/strategy';
+import LiveConfirmModal from '@/components/broker-routing/LiveConfirmModal';
+import {
+  buildChecklist, type LiveReadinessVerdict, type ReadinessRow,
+} from '@/components/broker-routing/shared';
 import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
   Key, ExternalLink, ShieldCheck, ChevronDown, ChevronUp,
@@ -75,6 +79,19 @@ const StartupOrchestrator = ({
   const [modeChanging, setModeChanging] = useState(false);
   const [modeError, setModeError] = useState<string | null>(null);
   const [emergencyChanging, setEmergencyChanging] = useState(false);
+
+  // Phase 2b: this dashboard control is the SINGLE mutable PAPER/LIVE control.
+  // PAPER→LIVE goes through a confirmation modal that shows a freshly-fetched
+  // readiness checklist and gates on a configured operator identity; the mutation
+  // records that real identity (never the hardcoded 'OPERATOR'). LIVE→PAPER stays
+  // one-click. The Broker Routing selector is now read-only.
+  const [showLiveConfirm, setShowLiveConfirm] = useState(false);
+  const [confirmOpening, setConfirmOpening] = useState(false);   // one-shot readiness fetch in flight
+  const [confirmBusy, setConfirmBusy] = useState(false);         // LIVE mutation in flight
+  const [liveRows, setLiveRows] = useState<ReadinessRow[]>([]);
+  const [operatorIdentity, setOperatorIdentity] = useState<string | null>(null);
+  const [confirmSyncSteps, setConfirmSyncSteps] = useState<{ step: string; ok: boolean; error?: string }[] | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   // ── Fetch execution mode from backend (read-only) ───────────────────────
   const fetchExecMode = useCallback(async () => {
@@ -261,13 +278,42 @@ const StartupOrchestrator = ({
     }
   };
 
-  // ── Select execution mode (PAPER / LIVE) ─────────────────────────────
+  // ── Resolve the authoritative operator identity (one-shot, no poller) ───
+  // Returns the cached identity if the LIVE modal already fetched it this session,
+  // otherwise does a single GET /api/v1/system/info. Returns null when identity is
+  // unconfigured or unreachable — callers FAIL CLOSED (never fall back to 'OPERATOR').
+  const resolveOperatorIdentity = async (): Promise<string | null> => {
+    if (operatorIdentity) return operatorIdentity;
+    try {
+      const res = await getSystemInfoRaw();
+      if (res.ok) {
+        const ident = ((await res.json())?.data?.operatorIdentity ?? null) as string | null;
+        if (ident) setOperatorIdentity(ident);
+        return ident;
+      }
+    } catch {
+      // fall through to null — fail closed
+    }
+    return null;
+  };
+
+  // ── Select PAPER (LIVE→PAPER, one-click, no modal) ───────────────────
+  // Records the REAL operator identity in selectedBy — resolved via a one-shot
+  // system-info fetch, never the hardcoded 'OPERATOR'. If identity cannot be
+  // obtained, FAIL CLOSED: surface an explicit error and do NOT POST. The routing
+  // invariant can still REJECT the switch (open LIVE exposure) → the backend reason
+  // is surfaced and the mode is never silently reverted.
   const selectMode = async (mode: 'PAPER' | 'LIVE') => {
     if (modeChanging) return;
     setModeChanging(true);
     setModeError(null);
     try {
-      const res = await setExecutionMode({ mode, updatedBy: 'OPERATOR' });
+      const operator = await resolveOperatorIdentity();
+      if (!operator) {
+        setModeError('No operator identity configured — mode change blocked.');
+        return; // fail closed — no POST
+      }
+      const res = await setExecutionMode({ mode, reason: `Operator set execution mode ${mode}`, updatedBy: operator });
       const json = await res.json();
       if (json?.status === 'success' && json?.data) {
         setExecMode(json.data as ExecutionModeState);
@@ -283,6 +329,64 @@ const StartupOrchestrator = ({
       await fetchExecMode();
     } finally {
       setModeChanging(false);
+    }
+  };
+
+  // ── Open the PAPER→LIVE confirmation (one-shot fresh readiness + identity) ──
+  // Fetches the LIVE readiness verdict and the configured operator identity at the
+  // decision moment (no poller), builds the same 11-row checklist the Broker Routing
+  // gate shows, then opens the modal. Confirm stays disabled without an identity.
+  const openLiveConfirm = async () => {
+    if (confirmOpening || confirmBusy) return;
+    setConfirmOpening(true);
+    setConfirmError(null);
+    setConfirmSyncSteps(null);
+    try {
+      const [rRes, sRes] = await Promise.all([getLiveReadinessRaw(), getSystemInfoRaw()]);
+      let verdict: LiveReadinessVerdict | null = null;
+      if (rRes.ok) verdict = ((await rRes.json())?.data ?? null) as LiveReadinessVerdict | null;
+      setLiveRows(buildChecklist(verdict));
+      let ident: string | null = null;
+      if (sRes.ok) ident = ((await sRes.json())?.data?.operatorIdentity ?? null) as string | null;
+      setOperatorIdentity(ident);
+    } catch {
+      setLiveRows(buildChecklist(null));
+      setOperatorIdentity(null);
+    } finally {
+      setConfirmOpening(false);
+      setShowLiveConfirm(true);
+    }
+  };
+
+  // ── Confirm switch to LIVE (records the REAL operator identity) ──────────
+  const confirmLive = async () => {
+    if (confirmBusy) return;
+    const operator = operatorIdentity;
+    if (!operator) { setConfirmError('No operator identity configured — LIVE change blocked.'); return; }
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      const res = await setExecutionMode({ mode: 'LIVE', reason: 'Operator set execution mode LIVE', updatedBy: operator });
+      const json = await res.json();
+      if (json?.status === 'success' && json?.data) {
+        setExecMode(json.data as ExecutionModeState);
+        // Tolerate an older {syncSteps} response shape; the current endpoint returns
+        // execution-mode state, so blockers surface via the dashboard status box.
+        const steps = (json.data as { syncSteps?: { step: string; ok: boolean; error?: string }[] }).syncSteps;
+        if (steps) setConfirmSyncSteps(steps);
+        setShowLiveConfirm(false);
+      } else if (json?.status === 'rejected') {
+        setConfirmError(json?.message || 'Mode change rejected.');
+        if (json?.data) setExecMode(json.data as ExecutionModeState);
+      } else {
+        await fetchExecMode();
+        setShowLiveConfirm(false);
+      }
+    } catch {
+      setConfirmError('Mode change failed — network error.');
+      await fetchExecMode();
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
@@ -439,9 +543,9 @@ const StartupOrchestrator = ({
           <div className="flex items-center gap-2">
             <div className="flex rounded-lg overflow-hidden border border-gray-700 bg-gray-900">
               <button
-                onClick={() => selectMode('PAPER')}
-                disabled={modeChanging || execMode.emergencyStop}
-                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select PAPER mode'}
+                onClick={() => { if (execMode.selectedMode !== 'PAPER') selectMode('PAPER'); }}
+                disabled={modeChanging || confirmOpening || execMode.emergencyStop}
+                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Switch to PAPER'}
                 className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${execMode.selectedMode === 'PAPER'
                     ? 'bg-amber-600/30 text-amber-300 border-r border-amber-600/30'
                     : 'text-gray-400 hover:text-gray-200 border-r border-gray-700 hover:bg-gray-800 disabled:opacity-50'
@@ -450,15 +554,15 @@ const StartupOrchestrator = ({
                 PAPER
               </button>
               <button
-                onClick={() => selectMode('LIVE')}
-                disabled={modeChanging || execMode.emergencyStop}
-                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Select LIVE — execution is prepared automatically before market open; the next valid signal places a real Zerodha order'}
+                onClick={() => { if (execMode.selectedMode !== 'LIVE') openLiveConfirm(); }}
+                disabled={modeChanging || confirmOpening || execMode.emergencyStop}
+                title={execMode.emergencyStop ? 'Disengage emergency stop before changing mode' : 'Switch to LIVE — opens a confirmation with the readiness checklist; requires a configured operator identity'}
                 className={`px-4 py-1.5 text-xs font-bold transition-all disabled:cursor-not-allowed ${execMode.selectedMode === 'LIVE'
                     ? 'bg-green-600/25 text-green-300'
                     : 'text-gray-400 hover:text-gray-200 hover:bg-gray-800 disabled:opacity-50'
                   }`}
               >
-                {modeChanging ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
+                {confirmOpening ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
                 LIVE
               </button>
             </div>
@@ -582,6 +686,20 @@ const StartupOrchestrator = ({
             </button>
           )}
         </div>
+
+        {/* PAPER→LIVE confirmation — the single mutable mode control's safety gate.
+            Fresh readiness checklist + operator-identity gate; confirm records the
+            real identity. Rendered position:fixed, so placement here is cosmetic. */}
+        <LiveConfirmModal
+          open={showLiveConfirm}
+          rows={liveRows}
+          operatorIdentity={operatorIdentity}
+          busy={confirmBusy}
+          syncSteps={confirmSyncSteps}
+          errorMsg={confirmError}
+          onConfirm={confirmLive}
+          onCancel={() => setShowLiveConfirm(false)}
+        />
       </div>
     );
   };

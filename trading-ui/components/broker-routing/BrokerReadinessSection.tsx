@@ -2,9 +2,9 @@
 
 import React from 'react';
 import {
-  chipCls, fmtCapIso, ReadinessChips,
+  buildChecklist, chipCls, fmtCapIso, ReadinessChips,
   type ExecutionArm, type LiveReadinessVerdict, type Mode, type OperatorCapability,
-  type PrepStep, type ReadinessRow, type Readiness, type Routing, type SystemInfo,
+  type PrepStep, type Readiness, type SystemInfo,
 } from './shared';
 
 // Preparation-step glyph/colour helpers (Phase 2a). Mirrors the semantics the
@@ -17,73 +17,37 @@ const prepGlyphColor = (s: PrepStep): string =>
     : s.ok === false ? 'text-red-400' : 'text-gray-500';
 
 /**
- * Phase F decomposition — the "Readiness" responsibility (Strategy Execution
- * mode orchestration + LIVE Authorization + Server Arm + Deployment Checklist
- * + Overall status + the PAPER→LIVE confirmation modal). Pure presentational;
- * `orchestrateMode`, the mount-scoped `usePolling(refreshLive, ...)`, and all
- * the readiness/capability/arm/sysInfo state stay owned by the parent
- * BrokerRoutingSettings — this component only renders what it's given and
- * raises the operator's mode-change intent via `onOrchestrateMode`.
+ * The "Readiness" responsibility — LIVE Authorization + Server Arm + Deployment
+ * Checklist + Preparation steps + Overall status. Pure presentational; all
+ * readiness/capability/arm/sysInfo state stays owned by the parent
+ * BrokerRoutingSettings.
  *
- * `buildChecklist()` is a pure derivation from the `liveRdy` prop and is only
- * ever rendered here, so it moved down with the section rather than staying
- * duplicated/exported from the parent.
+ * Phase 2b: this section NO LONGER mutates execution mode. The single mutable
+ * PAPER/LIVE control (with its confirmation modal + operator-identity gate) lives
+ * on the dashboard. Here the mode is shown READ-ONLY, with a pointer to the
+ * dashboard control. `buildChecklist()` is shared (broker-routing/shared) so the
+ * dashboard confirm modal and this gate render the identical 11 rows.
  */
 
-// Deployment checklist rows from backend evidence ONLY (no FE evaluation). Order
-// matches the deployment-checklist spec; each row's OK condition is backend truth,
-// the remediation label is a fixed UI hint.
-function buildChecklist(liveRdy: LiveReadinessVerdict | null): ReadinessRow[] {
-  const ev = (liveRdy?.evidence || {}) as Record<string, unknown>;
-  const b = (k: string): boolean | null => {
-    const v = ev[k];
-    return v === true ? true : v === false ? false : null;
-  };
-  const yn = (v: boolean | null) => (v === true ? '✅ Ready' : '❌ Not Ready');
-  const ksEngaged = liveRdy?.killSwitchEngaged === true;
-  const techCap = liveRdy?.capabilityImplemented === true;
-  const auth = liveRdy?.operatorCapabilityEnabled === true;
-  return [
-    { label: 'Operator Authorization', display: auth ? '✅ Ready' : '❌ Not Ready', ok: auth, remediation: 'Enable LIVE Authorization above' },
-    { label: 'Technical Capability', display: techCap ? '✅ Ready' : '❌ Not Ready', ok: techCap, remediation: 'Execution pipeline unavailable — check backend health/build' },
-    { label: 'Server Armed', display: yn(b('executionArmed')), ok: b('executionArmed') === true, remediation: 'Arm this host for LIVE execution (control below)' },
-    { label: 'Kill Switch', display: ksEngaged ? '❌ Not Ready' : '✅ Ready', ok: !ksEngaged, remediation: 'Disengage the Kill Switch' },
-    { label: 'Broker Session', display: yn(b('brokerSessionReady')), ok: b('brokerSessionReady') === true, remediation: 'Validate Zerodha account (Broker Accounts → Validate)' },
-    { label: 'Instrument Master', display: yn(b('instrumentMasterReady')), ok: b('instrumentMasterReady') === true, remediation: 'Refresh instruments master (instruments.csv)' },
-    { label: 'Static IP', display: yn(b('staticIpv4Ok')), ok: b('staticIpv4Ok') === true, remediation: 'Whitelist the current egress IP with the broker' },
-    { label: 'Risk Configuration', display: yn(b('riskLimitsConfigured')), ok: b('riskLimitsConfigured') === true, remediation: 'Configure Risk Limits (Risk settings)' },
-    { label: 'Market Data', display: yn(b('marketDataFresh')), ok: b('marketDataFresh') === true, remediation: 'Start the engine / wait for fresh ticks' },
-    { label: 'Day Open', display: yn(b('dayOpenOk')), ok: b('dayOpenOk') === true, remediation: 'Wait for 09:15 day-open capture' },
-    { label: 'Reconciliation', display: yn(b('reconLoopHealthyOrOff')), ok: b('reconLoopHealthyOrOff') === true, remediation: 'Resolve in-flight/UNKNOWN live orders; recon loop must be healthy' },
-  ];
-}
-
 interface Props {
-  routing: Routing;
+  /** Current execution-orchestrator selected mode (GET /api/v1/live/execution-mode →
+   *  selectedMode) — the SAME authority the dashboard mutates. Read-only here; updates
+   *  within one poll tick after a dashboard mode change. */
+  currentMode: Mode;
   readiness: Readiness | null;
   capability: OperatorCapability | null;
   arm: ExecutionArm | null;
   liveRdy: LiveReadinessVerdict | null;
   sysInfo: SystemInfo | null;
-  syncSteps: { step: string; ok: boolean; error?: string }[] | null;
-  showLiveConfirm: boolean;
-  /** Opens the PAPER→LIVE confirm modal. Also clears stale syncSteps from a
-   *  prior switch, exactly like the original inline handler. */
-  onOpenLiveConfirm: () => void;
-  onCancelLiveConfirm: () => void;
-  liveSwitchBusy: boolean;
   lastChecked: Date | null;
   refreshMs: number;
-  onOrchestrateMode: (mode: Mode) => void;
   /** Preparation steps from /api/v1/live/execution-mode → preparation[] (Phase 2a).
    *  Display-only; moved here from the dashboard. null when no exec-mode data yet. */
   preparation: PrepStep[] | null;
 }
 
 export default function BrokerReadinessSection({
-  routing, readiness, capability, arm, liveRdy, sysInfo, syncSteps,
-  showLiveConfirm, onOpenLiveConfirm, onCancelLiveConfirm, liveSwitchBusy, lastChecked, refreshMs,
-  onOrchestrateMode, preparation,
+  currentMode, readiness, capability, arm, liveRdy, sysInfo, lastChecked, refreshMs, preparation,
 }: Props) {
   const rows = buildChecklist(liveRdy);
   const liveReady = liveRdy?.liveReady === true;
@@ -102,41 +66,20 @@ export default function BrokerReadinessSection({
         </div>
         <div>
           <label className="block text-sm text-gray-400 mb-1">Execution Mode</label>
-          {/* The SINGLE operator control (LIVE-12 revision). Selecting a mode
-              orchestrates every software-controlled gate on the backend. */}
-          <div className="flex gap-2 p-1 bg-gray-800 rounded-lg w-fit">
-            <button
-              type="button"
-              onClick={() => routing.strategyExecutionMode !== 'PAPER' && !liveSwitchBusy && onOrchestrateMode('PAPER')}
-              disabled={liveSwitchBusy}
-              className={`px-4 py-1.5 text-sm font-medium rounded-md ${
-                routing.strategyExecutionMode === 'PAPER' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'
-              }`}
-            >
-              📝 PAPER
-            </button>
-            <button
-              type="button"
-              onClick={() => { if (routing.strategyExecutionMode !== 'LIVE' && !liveSwitchBusy) { onOpenLiveConfirm(); } }}
-              disabled={liveSwitchBusy || !sysInfo?.operatorIdentity}
-              title={!sysInfo?.operatorIdentity ? 'No operator identity configured' : 'Switch to LIVE (auto-synchronizes all gates)'}
-              className={`px-4 py-1.5 text-sm font-medium rounded-md ${
-                routing.strategyExecutionMode === 'LIVE' ? 'bg-red-600 text-white' : 'text-gray-400 hover:text-white'
-              } disabled:opacity-40 disabled:cursor-not-allowed`}
-            >
-              {liveSwitchBusy ? '⏳ Syncing…' : '🔴 LIVE'}
-            </button>
+          {/* Phase 2b: READ-ONLY here. The single mutable PAPER/LIVE control (with its
+              confirmation modal + operator-identity gate) lives on the dashboard. This
+              shows the current routing mode and points there. */}
+          <div className="flex items-center gap-2">
+            {currentMode === 'LIVE' ? (
+              <span className={`${chipCls} bg-red-900/40 text-red-300 border-red-700`}>🔴 LIVE</span>
+            ) : (
+              <span className={`${chipCls} bg-amber-900/40 text-amber-300 border-amber-700`}>📝 PAPER</span>
+            )}
+            <span className="text-xs text-gray-500">read-only</span>
           </div>
-          {syncSteps && (
-            <div className="mt-2 text-[11px] space-y-0.5">
-              <div className="text-gray-400">Automatic synchronization:</div>
-              {syncSteps.map((s) => (
-                <div key={s.step} className={s.ok ? 'text-green-300' : 'text-red-300'}>
-                  {s.ok ? '✓' : '✗'} {s.step}{s.error ? ` — ${s.error}` : ''}
-                </div>
-              ))}
-            </div>
-          )}
+          <p className="text-[11px] text-gray-500 mt-1">
+            Change the mode from the dashboard <span className="text-gray-300">Execution Mode</span> control.
+          </p>
         </div>
       </div>
       <ReadinessChips r={readiness?.roles?.strategyExecution} isExec={true} />
@@ -276,7 +219,7 @@ export default function BrokerReadinessSection({
         </div>
       )}
 
-      {/* Overall LIVE status + final PAPER→LIVE switch trigger */}
+      {/* Overall LIVE status (read-only verdict) */}
       <div className="mt-2 flex items-center justify-between gap-2 p-3 bg-[#111827] border border-gray-700 rounded-md">
         <span className="text-sm font-medium text-white">Overall</span>
         {liveRdy === null ? (
@@ -288,39 +231,6 @@ export default function BrokerReadinessSection({
         )}
       </div>
 
-      {/* Final LIVE confirmation (triggered by the Execution Mode selector).
-          Switching to LIVE auto-synchronizes capability + arm, then evaluates
-          readiness. Mode stays LIVE even if not ready — blockers are shown, never
-          silently reverted. Backend runtime gates are never bypassed. */}
-      {showLiveConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="bg-gray-900 border border-red-700/50 rounded-lg p-5 max-w-lg w-full max-h-[90vh] overflow-y-auto">
-            <h3 className="text-base font-bold text-red-300 mb-1">⚠ Enable LIVE Strategy Execution</h3>
-            <p className="text-xs text-gray-400 mb-3">You are about to enable LIVE Strategy Execution. The backend will automatically enable authorization + arm this host, then evaluate readiness. The mode stays LIVE even if a prerequisite is not yet satisfied — you then resolve the blocker. No order is placed by this action.</p>
-            <div className="grid grid-cols-1 gap-y-1 mb-3">
-              {rows.map((r) => (
-                <div key={r.label} className="flex items-center justify-between text-xs">
-                  <span className="text-gray-400">{r.label}</span>
-                  <span className={r.ok ? 'text-green-300' : 'text-red-300'}>{r.display}</span>
-                </div>
-              ))}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button onClick={onCancelLiveConfirm}
-                className="px-3 py-1.5 text-xs rounded border border-gray-600 text-gray-300 hover:bg-gray-800">
-                Cancel
-              </button>
-              <button
-                onClick={() => onOrchestrateMode('LIVE')}
-                disabled={liveSwitchBusy}
-                className="px-3 py-1.5 text-xs font-bold rounded border bg-red-600/30 text-red-200 border-red-600/50 hover:bg-red-600/40 disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {liveSwitchBusy ? 'Synchronizing…' : 'Confirm — Switch to LIVE'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
