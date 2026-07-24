@@ -155,6 +155,10 @@ class OrderRequest:
     client_order_id: str | None = None       # idempotency / correlation id
     correlation_id: str | None = None
     tag: str | None = None
+    # Project B (B1, observational): logical strategy side (SHORT|LONG) this order
+    # leg belongs to, sourced from the trade's direction. Carried write-path only —
+    # reconciliation does not read it yet (stays account-scoped). No behavior change.
+    strategy_side: str | None = None
 
 
 @dataclass(frozen=True)

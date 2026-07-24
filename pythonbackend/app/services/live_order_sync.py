@@ -149,6 +149,10 @@ async def sync_order_status_from_broker(
                                  or t.get("exchange_timestamp") or ""),
                 "source": "BROKER",
                 "raw_fill_json": json.dumps(t, default=str),
+                # Project B (B1, observational): inherit the logical strategy side
+                # from the parent live_orders row (written at order creation). Write-
+                # path only — reconciliation stays account-scoped. No behavior change.
+                "strategy_side": order.get("strategy_side"),
             })
             fills_inserted += 1
 

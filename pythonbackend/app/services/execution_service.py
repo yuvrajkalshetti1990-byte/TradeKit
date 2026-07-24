@@ -608,6 +608,11 @@ class ExecutionService:
                 # action, carried onto the leg → submit → live_orders row.
                 "execution_id": execution_id,
                 "correlation_id": f"{group_id}_{leg}",
+                # Project B (B1, observational): logical strategy side (SHORT|LONG),
+                # carried leg → submit → live_orders/broker_fills row. Write-path only —
+                # reconciliation stays account-scoped in B1. No behavior change. The side
+                # is ALSO already broker-visible via the group_id prefix (SR_<direction>_).
+                "strategy_side": direction,
             })
         return legs
 

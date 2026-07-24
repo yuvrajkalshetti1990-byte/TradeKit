@@ -128,8 +128,8 @@ async def insert_broker_fill(fill: dict[str, Any]) -> str:
                 execution_account_id, broker_order_id, broker_fill_id, broker_trade_id,
                 broker_symbol, canonical_instrument_json, side, transaction_type,
                 fill_qty, fill_price, fill_time, brokerage, taxes, source,
-                raw_payload_json, raw_fill_json, execution_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                raw_payload_json, raw_fill_json, execution_id, strategy_side, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 row_id,
                 fill.get("trade_id"),
@@ -153,6 +153,7 @@ async def insert_broker_fill(fill: dict[str, Any]) -> str:
                 raw_fill,
                 raw_fill,
                 fill.get("execution_id"),
+                fill.get("strategy_side"),
                 fill.get("created_at") or _now_iso(),
             ),
         )
@@ -298,8 +299,9 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                 product_type, validity, requested_qty, filled_qty, pending_qty,
                 avg_fill_price, last_fill_price, status, broker_status,
                 broker_rejection_reason, submitted_at, acknowledged_at, filled_at,
-                cancelled_at, created_at, updated_at, raw_request_json, raw_response_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                cancelled_at, created_at, updated_at, raw_request_json, raw_response_json,
+                strategy_side)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 row_id,
                 order.get("trade_id"),
@@ -335,6 +337,7 @@ async def insert_live_order(order: dict[str, Any]) -> str:
                 order.get("updated_at") or now,
                 order.get("raw_request_json"),
                 order.get("raw_response_json"),
+                order.get("strategy_side"),
             ),
         )
         await db.commit()
