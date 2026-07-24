@@ -890,6 +890,7 @@ async def operator_reconcile_and_recover(
 async def operator_adopt_broker_order(
     *, broker_order_id: str, broker: str = "ZERODHA",
     execution_account_id: str | None = None, index: str = "NIFTY",
+    strategy_side: str | None = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
     get_runner_fn: Any = None, reconcile_trade_fn: Any = None,
 ) -> dict[str, Any]:
@@ -913,6 +914,7 @@ async def operator_adopt_broker_order(
         return await _operator_adopt_broker_order_impl(
             broker_order_id=broker_order_id, broker=broker,
             execution_account_id=execution_account_id, index=index,
+            strategy_side=strategy_side,
             fetch_orderbook=fetch_orderbook, fetch_tradebook=fetch_tradebook,
             get_runner_fn=get_runner_fn, reconcile_trade_fn=reconcile_trade_fn)
 
@@ -920,6 +922,7 @@ async def operator_adopt_broker_order(
 async def _operator_adopt_broker_order_impl(
     *, broker_order_id: str, broker: str = "ZERODHA",
     execution_account_id: str | None = None, index: str = "NIFTY",
+    strategy_side: str | None = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
     get_runner_fn: Any = None, reconcile_trade_fn: Any = None,
 ) -> dict[str, Any]:
@@ -1006,6 +1009,24 @@ async def _operator_adopt_broker_order_impl(
         return {"adopted": False, "reason": "ADOPT_CONFLICT_EXISTING_EXIT",
                 "tradeId": trade_id, "leg": leg}
 
+    # 4b. Project B3B — side attribution for the adopted leg (after all structural
+    # refusals, before recording). The adopted order belongs to exactly ONE existing
+    # trade (guaranteed at step 3), so that trade's direction is the authoritative
+    # DB-linkage side (precedence #1). If the trade's direction is UNKNOWN (e.g. a
+    # broker-truth-recovered row), we NEVER guess — the operator must pass an explicit
+    # strategy_side. adopt_side is stamped onto the adopted order + fills so the
+    # re-reconciliation (step 7) attributes them and clears the correct side's verdict.
+    from db.live_models import get_trade_direction
+    _trade_dir = (await get_trade_direction(trade_id) or "").upper()
+    _op_side = (strategy_side or "").upper()
+    adopt_side = _trade_dir if _trade_dir in ("SHORT", "LONG") else (
+        _op_side if _op_side in ("SHORT", "LONG") else None)
+    if adopt_side is None:
+        logger.warning("ADOPT_SIDE_REQUIRED | trade=%s | order=%s — trade direction UNKNOWN; "
+                       "operator must pass strategy_side=SHORT|LONG", trade_id, broker_order_id)
+        return {"adopted": False, "reason": "ADOPT_SIDE_REQUIRED", "tradeId": trade_id,
+                "detail": "trade direction is UNKNOWN; pass strategy_side=SHORT|LONG to adopt"}
+
     # 5. Record the adopted order + its fills (broker truth, tagged EXIT).
     execution_id = await get_trade_execution_id(trade_id)
     sim_order = kite_order_to_simulated(order)
@@ -1018,6 +1039,7 @@ async def _operator_adopt_broker_order_impl(
         "avg_fill_price": sim_order.avg_fill_price, "status": "FILLED",
         "straddle_group_id": group_id, "correlation_id": f"{group_id}_{leg}",
         "execution_id": execution_id, "trade_id": trade_id,
+        "strategy_side": adopt_side,
         "reconciliation_status": "OPERATOR_ADOPTED_MANUAL",
         "reconciliation_reason": "OPERATOR_ADOPT_BROKER_ORDER",
     })
@@ -1031,6 +1053,7 @@ async def _operator_adopt_broker_order_impl(
             "broker_symbol": sym, "transaction_type": f.transaction_type,
             "fill_qty": f.fill_qty, "fill_price": f.fill_price, "fill_time": f.fill_time,
             "source": "BROKER", "execution_id": execution_id,
+            "strategy_side": adopt_side,
         })
     logger.warning("ADOPT_RECORDED | trade=%s | leg=%s | order=%s | live_order=%s",
                    trade_id, leg, broker_order_id, live_order_id)
