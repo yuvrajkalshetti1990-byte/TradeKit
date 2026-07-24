@@ -327,7 +327,14 @@ async def get_config(index: str = "NIFTY") -> dict[str, Any]:
 
     # Try loading from disk first
     config = StrategyConfig.load_from_disk(idx)
-    return {"status": "success", "data": config.to_dict()}
+    resp: dict[str, Any] = {"status": "success", "data": config.to_dict()}
+    # Project A1: existing configs that violate the independent-sides assumption LOAD
+    # unchanged (never auto-corrected, engine keeps running) but are surfaced as a
+    # NON-BLOCKING warning so the operator knows the next SAVE will be blocked.
+    _ok, _code, _detail = config.validate_independent_sides()
+    if not _ok:
+        resp["warnings"] = [{"code": _code, **_detail}]
+    return resp
 
 
 @router.put("/config")
@@ -382,6 +389,30 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
     owned_payload = {k: v for k, v in request.config.items() if k in _STRATEGY_OWNED_KEYS}
     merged_cfg = _deep_merge(existing_cfg.to_dict(), owned_payload)
     new_config = StrategyConfig.from_dict(merged_cfg)
+
+    # ── Project A1: independent LONG/SHORT strike assumption ─────────────────
+    # When BOTH sides are enabled they must have explicit, non-empty, DISJOINT
+    # restricted scopes (PLAN §3.1 / A1). Reject-explicitly: config NOT saved, runner
+    # NOT touched, nothing auto-corrected — the operator resolves it. Existing saved
+    # overlapping configs keep running; only this SAVE is blocked.
+    _ind_ok, _ind_code, _ind_detail = new_config.validate_independent_sides()
+    if not _ind_ok:
+        if _ind_code == "SIDE_STRIKE_OVERLAP":
+            _shared = _ind_detail.get("sharedStrikes", [])
+            _msg = (f"SHORT and LONG select the same strike(s): {', '.join(_shared)}. "
+                    "Each side must select different strikes. Change one side and save again.")
+        elif _ind_code == "RESTRICT_SCOPE_REQUIRED":
+            _sides = _ind_detail.get("sides", [])
+            _msg = (f"Restrict Scope must be enabled for {', '.join(_sides)} when both "
+                    "SHORT and LONG are enabled (independent strategies require explicit strikes).")
+        else:  # EMPTY_STRIKE_SELECTION
+            _sides = _ind_detail.get("sides", [])
+            _msg = f"{', '.join(_sides)} must select at least one strike."
+        logger.warning(
+            f"{_ind_code} | index={index_str} | detail={_ind_detail} | "
+            f"config NOT saved, runner NOT touched"
+        )
+        return {"status": "error", "code": _ind_code, "message": _msg, **_ind_detail}
 
     runner = get_runner(idx)
     runner_running = bool(runner and runner.state.engine_running)
