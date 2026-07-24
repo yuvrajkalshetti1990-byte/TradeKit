@@ -138,6 +138,18 @@ class MarketOpenEntryService:
         owned here.
         """
         # One-shot / position guards (cheap, every tick).
+        #
+        # forced_entry_used semantics (Project A2 documentation — no behavior change):
+        # this flag is ONE-SHOT PER STRIKE PER SESSION and SIDE-AGNOSTIC. It is set
+        # True the moment a market-open (ignore_logic) entry ENTERs, EXPIREs, or is
+        # BLOCKED_TIME_EXIT for this strike — and each of those outcomes emits a
+        # MARKET_OPEN_ENTRY_DECISION line carrying forced_entry_used. Consequence
+        # (PLAN §4.4): if SHORT force-enters strike A, exits, and LONG later selects
+        # A intraday, LONG's forced entry on A is suppressed here because the flag is
+        # already consumed. That suppression is intentional and fail-safe (it can only
+        # skip an entry, never duplicate one); it is explainable from the EARLIER
+        # decision line that recorded the flag's consumption for this strike. Kept
+        # singular in Project A by decision — a per-side flag is deferred (PLAN §4.4).
         if not strike.is_flat or strike.forced_entry_used:
             return
         if not (is_in_session(now) and is_trading_session(now)):
