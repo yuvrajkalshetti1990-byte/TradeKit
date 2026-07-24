@@ -76,6 +76,9 @@ class _Runner:
         self.strikes = {StrikeLabel.S3: _Strike()}
         self.execution_service = _ExecSvc()
         self._raise = raise_in_metadata
+        # Only needs to EXIST — is_label_allowed_for_direction is monkeypatched to
+        # ignore it (this fake is not exercising real scope logic).
+        self.config = object()
 
     def _calc_mode_str(self, indicators):
         if self._raise:
