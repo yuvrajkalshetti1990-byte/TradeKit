@@ -274,7 +274,7 @@ async def scan_in_flight_live_orders() -> dict[str, Any]:
 
 async def is_new_live_submit_blocked(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
-    straddle_group_id: str | None = None,
+    straddle_group_id: str | None = None, strategy_side: str | None = None,
 ) -> dict[str, Any]:
     """The single gate for a FUTURE live submit. Returns
     {"blocked": bool, "reasons": [...]} — blocked when any in-flight / UNKNOWN /
@@ -285,7 +285,13 @@ async def is_new_live_submit_blocked(
     ``straddle_group_id`` as the submission in progress (i.e. the sibling leg of the
     same straddle action) does NOT count as a concurrent order, so both legs of one
     straddle pass. UNKNOWN and reconciliation-required orders ALWAYS block,
-    regardless of group (ambiguity must never be waived)."""
+    regardless of group (ambiguity must never be waived).
+
+    Project B3D — ``strategy_side`` (SHORT|LONG) selects the PER-SIDE reconciliation
+    verdict, so an independent LONG and SHORT entry are gated by their own side's verdict
+    (a block on one side no longer blocks the other). ``None`` reads the account-level
+    verdict — byte-identical to pre-B3D — which is the fail-safe default for any caller
+    that does not carry a side (e.g. cancel/modify)."""
     reasons: list[str] = []
     summary = await scan_in_flight_live_orders()
     if summary["unknown_count"] > 0:
@@ -307,7 +313,8 @@ async def is_new_live_submit_blocked(
         reasons.append(f"ACTIVE_ORDER_PRESENT:{other_active}")
     try:
         from app.adapters.live_reconciliation import is_live_entry_blocked_by_reconciliation
-        if await is_live_entry_blocked_by_reconciliation(broker, execution_account_id):
+        if await is_live_entry_blocked_by_reconciliation(
+                broker, execution_account_id, strategy_side):
             reasons.append("RECONCILIATION_STATE_BLOCKING")
     except Exception as exc:  # fail-closed
         reasons.append(f"RECON_STATE_CHECK_ERROR:{type(exc).__name__}")
