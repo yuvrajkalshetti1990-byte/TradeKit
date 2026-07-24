@@ -293,6 +293,46 @@ class StrategyConfig:
         """Return only strikes that are enabled."""
         return [s for s in self.strikes if s.enabled]
 
+    # ── Independent LONG/SHORT — Project A assumption (A1) ──────────────────────
+    # OPERATOR DECISION: independent LONG/SHORT execution REQUIRES explicit, disjoint,
+    # non-empty RESTRICTED strike scopes for both sides. Each strategy owns only the
+    # strikes selected in its Restrict Scope config; overlapping restricted strikes are
+    # invalid and block config SAVE. This is a deliberate, dynamic (per-save) assumption
+    # — NOT permanent ownership — the execution architecture relies on. The runtime
+    # per-strike mutex still independently prevents a shared strike; this assumption
+    # makes each side's ownership EXPLICIT at config time. See
+    # PLAN-independent-long-short-architecture.md §3.1 / A1. All methods pure.
+    def effective_strikes(self, leg: Any) -> set[str]:
+        """Enabled strike labels a leg may trade. Disabled leg → empty. Unrestricted
+        leg → all enabled strikes; restricted leg → enabled strikes in its scope."""
+        if not getattr(leg, "enabled", False):
+            return set()
+        enabled = {str(s.label) for s in self.get_enabled_strikes()}
+        if not getattr(leg, "restrict_scope", True):
+            return set(enabled)
+        return {lab for lab in enabled if leg.scope.is_in_scope(lab)}
+
+    def validate_independent_sides(self) -> tuple[bool, str, dict[str, Any]]:
+        """(ok, code, detail). Enforced ONLY when BOTH legs are enabled (the domain of
+        independent both-side operation); a single enabled side cannot collide.
+        Codes: RESTRICT_SCOPE_REQUIRED · EMPTY_STRIKE_SELECTION · SIDE_STRIKE_OVERLAP.
+        ok=True → ("", {}). Fail-closed reject basis for config save."""
+        if not (getattr(self.short, "enabled", False) and getattr(self.long, "enabled", False)):
+            return True, "", {}
+        unrestricted = [name for name, leg in (("SHORT", self.short), ("LONG", self.long))
+                        if not getattr(leg, "restrict_scope", False)]
+        if unrestricted:
+            return False, "RESTRICT_SCOPE_REQUIRED", {"sides": unrestricted}
+        short_set = self.effective_strikes(self.short)
+        long_set = self.effective_strikes(self.long)
+        empty = [name for name, st in (("SHORT", short_set), ("LONG", long_set)) if not st]
+        if empty:
+            return False, "EMPTY_STRIKE_SELECTION", {"sides": empty}
+        shared = sorted(short_set & long_set)
+        if shared:
+            return False, "SIDE_STRIKE_OVERLAP", {"sharedStrikes": shared}
+        return True, "", {}
+
     def scope_fingerprint(self) -> dict[str, Any]:
         """Normalized, ENTRY-SCOPE-CRITICAL fingerprint for runtime/persisted sync
         validation (used to fail closed if runtime scope drifts from saved scope).
