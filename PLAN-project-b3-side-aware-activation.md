@@ -61,22 +61,26 @@ No production gate, adoption, recovery, UI, or A6 behavior changed in this step.
 Each is its own PR + review + certification, in this order. The **reversibility gate**
 sits before step D.
 
-- **B3-A — Side-aware recovery (reversible; env-gated OFF).**
-  `execution_truth_recovery.recover_from_reconciliation` attributes each
-  `BROKER_ORPHAN` / adopted position to a side via `resolve_strategy_side` and stamps the
-  recovered `trades.direction` / `strategy_side` accordingly. Stays behind
-  `LIVE_TRUTH_RECOVERY_ENABLED` (default off). *Certify:* per-side recovery attribution;
-  existing recovery tests unchanged.
+- **B3-A — Side-aware recovery (reversible; env-gated OFF). ✅ LANDED.**
+  `execution_truth_recovery` builds the attribution index from today's DB and stamps
+  `strategy_side` on the recovery `live_orders` row via `resolve_strategy_side` ONLY when
+  one definite side results; ambiguous/unattributable → NULL (never guessed). Still behind
+  `LIVE_TRUTH_RECOVERY_ENABLED` (default off). Certified: attribution + NULL-when-ambiguous;
+  existing recovery tests unchanged. Tests: `test_b3a_side_aware_recovery.py`.
 
-- **B3-B — Side-aware adoption (reversible; operator-gated).**
-  `operator_adopt_broker_order` reads the side from the resolver (DB linkage / fill /
-  symbol); if unattributable → **requires an explicit operator side selection** (never
-  guessed), and clears **only that side's** verdict. No auto-adopt. *Certify:* adopt →
-  side-scoped verdict clear; unattributable → operator-side-required.
+- **B3-B — Side-aware adoption (reversible; operator-gated). ✅ LANDED.**
+  `operator_adopt_broker_order` stamps `strategy_side` (the mapped trade's `direction` —
+  DB-linkage side, precedence #1) on the adopted order + fills; if the direction is UNKNOWN
+  it **requires an explicit operator `strategy_side`** (`ADOPT_SIDE_REQUIRED`, never
+  guessed). The re-reconciliation then clears the correct side's verdict. Certified:
+  stamps trade side; refuses on UNKNOWN; uses operator side. Tests:
+  `test_b3b_side_aware_adoption.py`.
 
-- **B3-C — Per-side readiness evidence (reversible; additive).**
-  `live_preparation._check_reconciliation` surfaces both sides' verdicts additively; the
-  account-level block decision is unchanged until step D. Backend evidence only.
+- **B3-C — Per-side readiness evidence (reversible; additive). ✅ LANDED.**
+  `live_preparation.assess()` adds `reconciliation_per_side` from the fail-closed per-side
+  gate — surfaced ALONGSIDE, NOT part of the technical-steps decision, so single-side
+  readiness is unchanged. Backend evidence only (no UI). Tests:
+  `test_b3c_per_side_readiness_evidence.py`.
 
 - **── REVERSIBILITY GATE — explicit "proceed" required before D & E ──**
 
