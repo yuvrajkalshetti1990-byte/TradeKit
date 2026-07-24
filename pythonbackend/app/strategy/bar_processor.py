@@ -294,15 +294,29 @@ class BarProcessor:
                         _forced_before = strike.forced_entry_used
                         if reason == "short_entry_ignore_logic":
                             strike.forced_entry_used = True
-                        await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
-                        if reason == "short_entry_ignore_logic":
-                            logger.info(
-                                f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
-                                f"strike={label.value} | trade_id={strike.current_trade_id} | "
-                                f"reason={reason} | "
-                                f"forced_entry_used_before={_forced_before} | "
-                                f"forced_entry_used_after={strike.forced_entry_used}"
+                        # A3 per-dispatch isolation: call / log / continue. A failure
+                        # dispatching THIS entry must not abort the remaining strikes on
+                        # this bar. _execute_entry is atomic-or-rolled-back (the strike is
+                        # reset to flat before the exception surfaces), so nothing partial
+                        # is left for later dispatches. Happy path unchanged (the success
+                        # log runs in the else-branch exactly as before).
+                        try:
+                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                        except Exception as _disp_exc:
+                            logger.error(
+                                f"ENTRY_DISPATCH_FAILED | side=SHORT | strike={label.value} | "
+                                f"time={current_time.strftime('%H:%M:%S')} IST | "
+                                f"{type(_disp_exc).__name__}: {_disp_exc}"
                             )
+                        else:
+                            if reason == "short_entry_ignore_logic":
+                                logger.info(
+                                    f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
+                                    f"strike={label.value} | trade_id={strike.current_trade_id} | "
+                                    f"reason={reason} | "
+                                    f"forced_entry_used_before={_forced_before} | "
+                                    f"forced_entry_used_after={strike.forced_entry_used}"
+                                )
                 else:
                     if signal.sell: last_rejection = reason
 
@@ -404,15 +418,26 @@ class BarProcessor:
                         _forced_before = strike.forced_entry_used
                         if reason == "long_entry_ignore_logic":
                             strike.forced_entry_used = True
-                        await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
-                        if reason == "long_entry_ignore_logic":
-                            logger.info(
-                                f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
-                                f"strike={label.value} | trade_id={strike.current_trade_id} | "
-                                f"reason={reason} | "
-                                f"forced_entry_used_before={_forced_before} | "
-                                f"forced_entry_used_after={strike.forced_entry_used}"
+                        # A3 per-dispatch isolation: call / log / continue (see the SHORT
+                        # site above). _execute_entry is atomic-or-rolled-back; a failure
+                        # here does not abort the remaining strikes. Happy path unchanged.
+                        try:
+                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                        except Exception as _disp_exc:
+                            logger.error(
+                                f"ENTRY_DISPATCH_FAILED | side=LONG | strike={label.value} | "
+                                f"time={current_time.strftime('%H:%M:%S')} IST | "
+                                f"{type(_disp_exc).__name__}: {_disp_exc}"
                             )
+                        else:
+                            if reason == "long_entry_ignore_logic":
+                                logger.info(
+                                    f"FORCED_ENTRY_USED | timestamp={current_time.isoformat()} | "
+                                    f"strike={label.value} | trade_id={strike.current_trade_id} | "
+                                    f"reason={reason} | "
+                                    f"forced_entry_used_before={_forced_before} | "
+                                    f"forced_entry_used_after={strike.forced_entry_used}"
+                                )
                 else:
                     last_rejection = reason
 

@@ -147,6 +147,43 @@ Each phase = its own PR. **Mandatory operator review after EVERY phase before th
 
 ---
 
+## 5b. A3 Dispatch Contract (design — precedes A3 code; awaiting sign-off)
+
+Grounded in the current flow: the entry loop is `for label in STRIKE_ORDER` (`bar_processor.py:112`, order fixed `[S1,S2,S3,S4,S5]` per `types.py:65`); per strike the order is short-exit → short-entry → long-exit → long-entry, each `await`-ed sequentially; dispatch = the `_execute_entry(...)` call (`:297` short, `~:397` long). Under the A1 disjoint-scope assumption each strike hosts at most one side; the per-strike mutex (`lSig`/`lSigLong`) is the only same-strike coupling.
+
+**1. Decision completion before dispatch.** An entry is dispatched ONLY after its full decision resolves `allowed=True` — every gate in `can_enter_short/long` plus session/day/scope/time-exit/stale-tick/account-MTM-halt/frozen checks. Decision inputs are per-strike, read from the bar's candle-authority OHLC + that strike's state. The ONLY intra-bar cross-decision dependency is the same-strike mutex (short entering sets `lSig=-1`, blocking long on that strike) — frozen Pine behavior, moot under disjoint scopes. There is NO cross-STRIKE decision dependency: dispatching on S2 never changes S4's decision inputs.
+
+**2. Deterministic dispatch ordering.** Strikes iterated in fixed `STRIKE_ORDER`; within a strike short-entry precedes long-entry (existing). Dispatch is strictly **sequential `await`** — NO async parallelism / `gather`; one dispatch fully completes before the next begins. A3 does NOT reorder to side-major and does NOT parallelize — this exact order is what preserves replay determinism.
+
+**3. Independent success/failure handling.** A dispatch failure (exception, or a leg/broker rejection) on one strike/side MUST NOT abort or alter dispatch of any other strike/side on the same bar. **Current gap (A3's sole behavioral change):** the `STRIKE_ORDER` loop body has no exception isolation, so a raised error in one `_execute_entry` aborts the remaining strikes' entries. A3 isolates each dispatch so remaining entries still dispatch; isolation is fail-safe (a failed entry leaves that strike flat — no partial trade state, no inconsistent `forced_entry_used`, no effect on other strikes) and loud (never masks a failure as success). Exits are already independent per trade — unchanged.
+
+**4. Logging expectations.** Each dispatched entry independently logs side + strike + trade_id + reason (existing `FORCED_ENTRY_USED` + trade-open events). A dispatch FAILURE emits one loud structured line (side, strike, error) at WARNING/ERROR — never swallowed. No change to existing decision/rejection logs.
+
+**5. Replay invariants.** Single-side golden scenarios MUST be byte-identical (SHA-256) to pre-A3: the happy path (no exception) is unchanged — same order, same state writes, same parity-relevant logs. Dispatch order stays deterministic and fixed; no parallelism. The failure-isolation wrapper is INERT on the happy path (it changes behavior only when a dispatch raises — a path golden scenarios do not exercise). `forced_entry_used` and all per-strike state transitions are unchanged on the happy path. A NEW golden scenario for same-bar dual entry (SHORT on its strike, LONG on its disjoint strike) is added and certified in A4 (not A3).
+
+**Scope fence:** A3 = concurrent dispatch only (the above). No replay/restart/reconciliation/UI work; those are A4/Project B. The one behavioral change (§3 failure isolation) touches the replay-critical entry loop and is validated by A4's certs — hence this contract is presented for sign-off before A3 code.
+
+### 5b.1 `_execute_entry` exception-safety audit (pre-isolation gate)
+
+Traced `EntryCoordinator._execute_entry` (`entry_coordinator.py:38-200`). Mutation timeline vs the first irreversible action:
+
+| Step | Lines | Mutates? | Can raise? |
+|---|---|---|---|
+| Scope-valid / trading-session / label-scope guards | 60-96 | No (early `return`) | No |
+| **StrikeState mutation** — `lSig/lSigLong, ep/epLong, et, trig, hh/ll, is_long, sl_safe, cnt_short/cnt_long` | 98-114 | **YES (in-memory, per-strike)** | No |
+| Entry-metadata calc — `_calc_mode_str/_calc_regime_str/_calc_trade_type` | 116-131 | No (reads) | **YES** (e.g. `strike.indicators.chop` if `indicators is None`; arithmetic) |
+| **First irreversible action** — `execution_service.execute_entry` (paper/live exec + DB trade create + `TradeState.active_trades` append happen INSIDE) | 139-151 | external | **YES** (may raise instead of returning `accepted=False`) |
+| Rollback (reset strike → flat + persist) | 152-190 | reverses 98-114 | runs **only on `accepted==False`**, NOT on exception |
+| Shadow dry-run | 196-200 | no | fully guarded (never raises out) |
+
+**Finding — partial mutation IS possible.** `TradeState.active_trades` is mutated ONLY inside the adapter (the irreversible boundary), so a pre-adapter exception never leaves a half-appended trade — good. BUT `StrikeState` is mutated at 98-114 **before** the fallible metadata calc (116-131) and **before** the adapter (139). Two exception windows leave a phantom-occupied strike (`lSig=-1`/`lSigLong=2`, `ep`/`epLong` set, counter incremented) with **no trade and no rollback**: (1) a raise in the metadata calc; (2) a raise *inside* the adapter (the rollback is in the `accepted==False` branch, not an `except`).
+
+**Why this matters for A3 same-bar isolation.** A bare `try/except: log; continue` at the dispatch site is INSUFFICIENT — the phantom `StrikeState` would (a) make that strike read as occupied, suppressing a legitimate later same-strike dispatch on the bar, and (b) persist beyond the bar and be snapshot by the candle loop → the exact 2026-07-14 phantom-position → crash-recovery phantom-time-exit class that the existing rejection rollback (169-190) was written to prevent. So an exception around dispatch CAN affect later dispatches and persistence unless the strike is reset.
+
+**Required isolation design (revised, for sign-off).** A3 must make `_execute_entry` **atomic-or-rolled-back**: on ANY exception after the StrikeState mutation, run the existing rollback (reset strike → flat + best-effort persist, identical to the `accepted==False` path) before the exception propagates. Then the dispatch-site isolation is the simple `log + continue`. Both parts are happy-path-INERT (no exception → byte-identical; golden scenarios never raise) and are validated by A4 certs. This keeps rollback ownership inside the coordinator and touches the phantom-critical path minimally. Net A3 change = (i) an `except` in `_execute_entry` that reuses the existing rollback, (ii) per-dispatch `try/except` in the `bar_processor` loop. No reordering, no parallelism.
+
+---
+
 ## 6. Project B — Side-aware Reconciliation (unchanged from v1, separate project)
 
 Per-side verdict rows `(broker, account, strategy_side)`; `strategy_side` additive columns on `live_orders`/`broker_fills`; broker-visible side tag (`tag`/`client_order_id`); side-aware adoption (tag → side; no tag → operator explicit side selection, still fail-closed); per-side LIVE gate + startup reconciliation; fail-closed migration (legacy account-level row blocks both sides until first per-side write). One adjustment from v1: with dynamic selection instead of static ownership, broker-position attribution uses **order/fill-level `strategy_side`** (via `broker_order_id` linkage and tags) as the primary mechanism, with symbol→selection mapping only as a cross-check — ownership is not assumed. Phases B1 (write-path identity, no behavior change) → B2 (per-side verdict/gate/migration) → B3 (side-aware adoption + UI, remove the A6 `SIDE_AWARE_RECON_REQUIRED` blocker, LIVE enablement review).

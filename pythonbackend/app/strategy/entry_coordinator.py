@@ -35,6 +35,46 @@ class EntryCoordinator:
     def __init__(self, runner: Any) -> None:
         self._r = runner
 
+    async def _rollback_entry_strike(
+        self, label: StrikeLabel, strike: Any, is_long: bool
+    ) -> None:
+        """Reset an over-eagerly mutated StrikeState back to flat + persist the cleared
+        state. This is the SAME rollback the adapter-rejection path has always run,
+        extracted VERBATIM (reset fields + the 2026-07-14 persist-the-cleared-state
+        fix) so it can be reused by BOTH the rejection path and the A3 exception-safety
+        guard. No new rollback logic; behavior byte-identical to the original inline
+        rejection rollback. Only ever runs on the reject/exception paths — never on the
+        happy path — so it does not affect replay parity of accepted entries."""
+        if is_long:
+            strike.lSigLong = 0
+            strike.epLong = None
+            strike.is_long = False
+            strike.cnt_long -= 1
+        else:
+            strike.lSig = 0
+            strike.ep = None
+            strike.is_long = False
+            strike.cnt_short -= 1
+        # 2026-07-14 P0 — PERSIST the rollback immediately. The in-memory reset above is
+        # not enough: strike_state is also written by the candle loop, so a snapshot
+        # taken while the (now-rejected) entry was in flight can carry lSig=-1. A later
+        # CRASH_RECOVERY then rehydrates a position that never existed. Writing the
+        # cleared state here closes that window. Best-effort: a persistence failure must
+        # not break the reject/exception path (the execution-boundary guard is backstop).
+        try:
+            from datetime import datetime as _dt
+            from db.models import save_strike_state
+            from app.strategy.utils import MARKET_TZ as _TZ
+            await save_strike_state(
+                strike.strike_price, strike.to_dict(),
+                _dt.now(_TZ).strftime("%Y-%m-%d"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"ENTRY_ROLLBACK_PERSIST_FAILED | strike={label.value} | "
+                f"{type(exc).__name__}: {exc}"
+            )
+
     async def _execute_entry(
         self,
         label: StrikeLabel,
@@ -113,22 +153,38 @@ class EntryCoordinator:
             strike.ll = None
             strike.cnt_short += 1
 
-        # Calculate entry metadata
-        mode_str = self._r._calc_mode_str(strike.indicators)
-        if is_forced_entry:
-            # Persistence metadata ONLY (prev_regime column + entry_snapshot_json
-            # prevRegime/tType) — never read back into strategy or execution logic.
-            # A forced 09:15 entry fires before day_open exists; deriving regime /
-            # trade-type from day_open=0 would persist semantically wrong values,
-            # so store an explicit marker instead. Does not gate, price, or time
-            # the entry — execute_entry receives the same kwargs shape.
-            regime_str = "FORCED_ENTRY"
-            t_type = "FORCED_ENTRY"
-        else:
-            ce_gain = strike.ce_close - (strike.ce_day_open or 0)
-            pe_gain = strike.pe_close - (strike.pe_day_open or 0)
-            regime_str = self._r._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
-            t_type = self._r._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
+        # ── A3 exception-safety guard (owned region only) ────────────────────────
+        # The StrikeState mutation ABOVE is pure assignment (cannot raise). The entry-
+        # metadata calc BELOW is the only fallible step in the region _execute_entry
+        # OWNS — i.e. BEFORE ownership transfers to the adapter at the execute_entry()
+        # await further down. If it raises, active_trades is provably untouched (the
+        # adapter has not run), so reset the strike to flat + persist via the SAME
+        # rollback used for adapter rejection, then re-raise so the failure surfaces
+        # loudly (the dispatch loop logs + continues). Happy path is byte-identical —
+        # the try is inert when nothing raises. NOTE the ownership boundary: once
+        # execute_entry() returns accepted=True, persistence has already committed
+        # (record_trade_entry → active_trades.append @ trade_state.py:119 + save_trade
+        # @ :126) and rollback must NEVER run — which is exactly why the adapter call
+        # is OUTSIDE this try.
+        try:
+            mode_str = self._r._calc_mode_str(strike.indicators)
+            if is_forced_entry:
+                # Persistence metadata ONLY (prev_regime column + entry_snapshot_json
+                # prevRegime/tType) — never read back into strategy or execution logic.
+                # A forced 09:15 entry fires before day_open exists; deriving regime /
+                # trade-type from day_open=0 would persist semantically wrong values,
+                # so store an explicit marker instead. Does not gate, price, or time
+                # the entry — execute_entry receives the same kwargs shape.
+                regime_str = "FORCED_ENTRY"
+                t_type = "FORCED_ENTRY"
+            else:
+                ce_gain = strike.ce_close - (strike.ce_day_open or 0)
+                pe_gain = strike.pe_close - (strike.pe_day_open or 0)
+                regime_str = self._r._calc_regime_str(strike.close, strike.day_open or 0, ce_gain, pe_gain)
+                t_type = self._r._calc_trade_type(strike.close, strike.day_open or 0, ce_gain, pe_gain, mode_str, strike.indicators.chop or 0)
+        except Exception:
+            await self._rollback_entry_strike(label, strike, is_long)
+            raise
 
         # ── Phase 4A — PAPER strategy entry persistence behind the adapter boundary ──
         # The runner has DECIDED the entry above (signal, gates, strike-state set,
@@ -152,41 +208,14 @@ class EntryCoordinator:
         if not adapter_result.accepted:
             # Same Guard-B rollback semantics as before. Reset strike state to allow
             # future attempts if the session becomes valid (or the adapter recovers).
+            # The reset+persist was extracted VERBATIM to _rollback_entry_strike (A3) so
+            # the exception-safety guard above reuses the identical rollback — no new
+            # rollback path, behavior byte-identical to the prior inline block.
             logger.warning(
                 f"ENTRY_REJECTED_BY_ADAPTER | strike={label.value} | "
                 f"code={adapter_result.error_code} | reason={adapter_result.message}"
             )
-            if is_long:
-                strike.lSigLong = 0
-                strike.epLong = None
-                strike.is_long = False
-                strike.cnt_long -= 1
-            else:
-                strike.lSig = 0
-                strike.ep = None
-                strike.is_long = False
-                strike.cnt_short -= 1
-            # 2026-07-14 P0 — PERSIST the rollback immediately. The in-memory reset
-            # above is not enough: strike_state is also written by the candle loop,
-            # so a snapshot taken while the (now-rejected) entry was in flight can
-            # carry lSig=-1. A later CRASH_RECOVERY then rehydrates a position that
-            # never existed — which is exactly how the 14:30 phantom time-exit fired
-            # real BUY orders on 2026-07-14. Writing the cleared state here closes
-            # that window. Best-effort: a persistence failure must not break the
-            # rejection path (the execution-boundary guard is the backstop).
-            try:
-                from datetime import datetime as _dt
-                from db.models import save_strike_state
-                from app.strategy.utils import MARKET_TZ as _TZ
-                await save_strike_state(
-                    strike.strike_price, strike.to_dict(),
-                    _dt.now(_TZ).strftime("%Y-%m-%d"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    f"ENTRY_ROLLBACK_PERSIST_FAILED | strike={label.value} | "
-                    f"{type(exc).__name__}: {exc}"
-                )
+            await self._rollback_entry_strike(label, strike, is_long)
             return
 
         # ── LIVE-5E shadow dry-run (NO-SEND; disabled by default) ──────────────
