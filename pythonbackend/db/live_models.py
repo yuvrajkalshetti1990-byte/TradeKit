@@ -649,23 +649,40 @@ async def get_open_live_orders() -> list[dict[str, Any]]:
             return [dict(r) for r in await cursor.fetchall()]
 
 
+def _recon_state_row_id(broker: str, account: str,
+                        strategy_side: str | None) -> str:
+    """Row-id convention (Project B2). Account-level rows keep the historical
+    '<broker>:<account>' id (strategy_side NULL); per-side rows append the side:
+    '<broker>:<account>:<SIDE>'. Keeping the account-level id unchanged is what makes
+    every existing account-scoped read/write byte-identical."""
+    base = f"{broker}:{account}"
+    return f"{base}:{strategy_side.upper()}" if strategy_side else base
+
+
 async def save_reconciliation_state(state: dict[str, Any]) -> None:
     """Upsert the latest reconciliation-blocking state for a broker/account
-    (LIVE-9B). `id` defaults to '<broker>:<account|DEFAULT>'. Storage only."""
+    (LIVE-9B). `id` defaults to '<broker>:<account|DEFAULT>'. Storage only.
+
+    Project B2: an optional ``strategy_side`` (SHORT|LONG) writes a SEPARATE per-side
+    row ('<broker>:<account>:<SIDE>'); absent → the account-level row exactly as
+    before. Per-side rows are additive — they never touch the account-level row, so
+    account-scoped reads are unchanged."""
     from db.database import get_db_connection
     broker = state.get("broker") or "ZERODHA"
     account = state.get("execution_account_id") or "DEFAULT"
-    row_id = state.get("id") or f"{broker}:{account}"
+    side = state.get("strategy_side")
+    row_id = state.get("id") or _recon_state_row_id(broker, account, side)
     now = _now_iso()
     async with get_db_connection() as db:
         await db.execute(
             """INSERT INTO live_reconciliation_state
-               (id, broker, execution_account_id, status, blocking_reasons_json,
-                reason, source, mode, checked_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, broker, execution_account_id, strategy_side, status,
+                blocking_reasons_json, reason, source, mode, checked_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  broker=excluded.broker,
                  execution_account_id=excluded.execution_account_id,
+                 strategy_side=excluded.strategy_side,
                  status=excluded.status,
                  blocking_reasons_json=excluded.blocking_reasons_json,
                  reason=excluded.reason,
@@ -675,6 +692,7 @@ async def save_reconciliation_state(state: dict[str, Any]) -> None:
                  updated_at=excluded.updated_at""",
             (
                 row_id, broker, state.get("execution_account_id"),
+                side.upper() if side else None,
                 state.get("status"),
                 json.dumps(state.get("blocking_reasons") or []),
                 state.get("reason"), state.get("source"), state.get("mode"),
@@ -685,11 +703,15 @@ async def save_reconciliation_state(state: dict[str, Any]) -> None:
 
 
 async def load_reconciliation_state(
-    broker: str = "ZERODHA", execution_account_id: str | None = None
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    strategy_side: str | None = None,
 ) -> dict[str, Any] | None:
-    """Load the latest reconciliation-blocking state, or None if never recorded."""
+    """Load the latest reconciliation-blocking state, or None if never recorded.
+
+    Project B2: ``strategy_side`` selects the per-side row; absent → the account-level
+    row (unchanged)."""
     from db.database import get_db_connection
-    row_id = f"{broker}:{execution_account_id or 'DEFAULT'}"
+    row_id = _recon_state_row_id(broker, execution_account_id or "DEFAULT", strategy_side)
     async with get_db_connection() as db:
         async with db.execute(
             "SELECT * FROM live_reconciliation_state WHERE id = ?", (row_id,)

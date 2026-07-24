@@ -191,6 +191,13 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # not read it yet (stays account-scoped). No behavior change.
         ("strategy_side", "TEXT"),
     ],
+    # Project B (B2): per-side verdict rows. A row is either account-level
+    # (id={broker}:{account}, strategy_side NULL — unchanged) OR per-side
+    # (id={broker}:{account}:{SIDE}, strategy_side=SHORT|LONG). Additive column;
+    # account-level rows keep strategy_side NULL so existing reads are unchanged.
+    "live_reconciliation_state": [
+        ("strategy_side", "TEXT"),
+    ],
 }
 
 LIVE_INDEX_DDL: tuple[str, ...] = (
