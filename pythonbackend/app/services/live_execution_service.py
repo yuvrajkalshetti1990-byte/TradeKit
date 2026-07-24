@@ -204,6 +204,9 @@ async def _persist_place_result(order, correlation_id, broker, account, result) 
         "straddle_group_id": order.get("straddle_group_id"),
         # LIVE-24 (24B): carry execution identity onto the persisted order leg.
         "execution_id": order.get("execution_id"),
+        # Project B (B1, observational): logical strategy side (SHORT|LONG) on the
+        # persisted order leg. Write-path only — reconciliation stays account-scoped.
+        "strategy_side": order.get("strategy_side"),
         "status": "CREATED",
     })
     if status == "ACKNOWLEDGED":

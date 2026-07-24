@@ -166,6 +166,10 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("raw_fill_json", "TEXT"),
         # LIVE-24 (24B): execution identity on the fill row.
         ("execution_id", "TEXT"),
+        # Project B (B1, observational): logical strategy side (SHORT|LONG) of the
+        # trade this fill belongs to. WRITE-PATH ONLY in B1 — reconciliation does not
+        # read it yet (stays account-scoped). No behavior change.
+        ("strategy_side", "TEXT"),
     ],
     "live_order_events": [
         ("live_order_id", "TEXT"),
@@ -182,6 +186,10 @@ _ADDITIVE_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("straddle_group_id", "TEXT"),
         # LIVE-24 (24B): execution identity on each order leg.
         ("execution_id", "TEXT"),
+        # Project B (B1, observational): logical strategy side (SHORT|LONG) of the
+        # trade this order leg belongs to. WRITE-PATH ONLY in B1 — reconciliation does
+        # not read it yet (stays account-scoped). No behavior change.
+        ("strategy_side", "TEXT"),
     ],
 }
 
