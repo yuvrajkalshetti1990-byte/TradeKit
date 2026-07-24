@@ -100,6 +100,12 @@ class ReconciliationReport:
     matches: list[dict[str, Any]] = field(default_factory=list)
     mismatches: list[dict[str, Any]] = field(default_factory=list)
     blockingReasons: list[str] = field(default_factory=list)
+    # Project B2 — per-side attribution of the BLOCKING reasons above (additive; every
+    # field above is unchanged). Populated by reconcile_live_state from the DB
+    # strategy_side linkage. An orphan with no DB linkage is counted against BOTH sides
+    # (fail-closed). Empty lists = that side is CLEAN. Detection-only — nothing here gates.
+    perSideBlockingReasons: dict[str, list[str]] = field(
+        default_factory=lambda: {"SHORT": [], "LONG": []})
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -360,6 +366,41 @@ async def reconcile_live_state(
                     reason="Local fills net to a position but broker reports no position",
                     recommendedAction="Manual: query broker; do NOT auto-close. Resolve before LIVE."))
 
+    # ── B2: per-side attribution of BLOCKING mismatches (additive) ───────────
+    # Detection-only: attribute each BLOCKING mismatch to the strategy_side that owns
+    # its DB order/symbol. broker_order_id → live_orders.strategy_side is the primary
+    # linkage; broker_symbol → owning side(s) is the fallback. A mismatch with NO DB
+    # linkage (a pure broker orphan) is unattributable → counted against BOTH sides
+    # (fail-closed). WARN mismatches are non-blocking and excluded, mirroring the
+    # account-level verdict. Account-level report fields above are untouched.
+    _side_by_oid: dict[str, str] = {
+        str(o.get("broker_order_id")): str(o.get("strategy_side")).upper()
+        for o in db_orders
+        if o.get("broker_order_id") and o.get("strategy_side")
+    }
+    _side_by_symbol: dict[str, set[str]] = {}
+    for _row in (*db_orders, *db_fills):
+        _sym = _row.get("broker_symbol")
+        _sd = _row.get("strategy_side")
+        if _sym and _sd:
+            _side_by_symbol.setdefault(str(_sym), set()).add(str(_sd).upper())
+    for _m in report.mismatches:
+        if _m.get("severity") != BLOCKING:
+            continue
+        _sides: set[str] = set()
+        _boid = _m.get("brokerOrderId")
+        if _boid is not None and str(_boid) in _side_by_oid:
+            _sides.add(_side_by_oid[str(_boid)])
+        _sym = _m.get("brokerSymbol")
+        if not _sides and _sym is not None and str(_sym) in _side_by_symbol:
+            _sides |= _side_by_symbol[str(_sym)]
+        if not _sides:
+            _sides = {"SHORT", "LONG"}  # unattributable orphan → both (fail-closed)
+        for _s in _sides:
+            if _s in report.perSideBlockingReasons and \
+                    _m.get("type") not in report.perSideBlockingReasons[_s]:
+                report.perSideBlockingReasons[_s].append(_m.get("type"))
+
     # ── Overall status ───────────────────────────────────────────────────────
     if report.blockingReasons:
         report.overallStatus = "RECONCILIATION_REQUIRED"
@@ -395,6 +436,34 @@ def _report_to_block_status(report: "ReconciliationReport") -> str:
     return RECON_CLEAN
 
 
+async def _persist_side_verdicts(
+    per_side_reasons: dict[str, list[str]] | None,
+    *, broker: str, execution_account_id: str | None,
+    source: str, mode: str, checked_at: str, overall_reason: str,
+) -> None:
+    """Project B2 — persist a per-side verdict row for SHORT and LONG (additive to the
+    account-level row). A side is RECONCILIATION_REQUIRED iff it has any attributed
+    blocking reason (an unattributable orphan is attributed to BOTH sides upstream),
+    otherwise CLEAN. Detection/verdict-write only — no adoption, no gating decision.
+    Best-effort: a per-side write failure must never break the account-level verdict
+    that the (unchanged) submit gate consumes."""
+    from db.live_models import save_reconciliation_state
+    per = per_side_reasons or {}
+    for side in ("SHORT", "LONG"):
+        reasons = list(per.get(side, []) or [])
+        side_status = RECON_REQUIRED if reasons else RECON_CLEAN
+        try:
+            await save_reconciliation_state({
+                "broker": broker, "execution_account_id": execution_account_id,
+                "strategy_side": side, "status": side_status,
+                "blocking_reasons": reasons,
+                "reason": overall_reason if reasons else "CLEAN",
+                "source": source, "mode": mode, "checked_at": checked_at,
+            })
+        except Exception:  # noqa: BLE001 — per-side row is additive; never break account verdict
+            pass
+
+
 async def persist_reconciliation_state(
     report: "ReconciliationReport",
     *,
@@ -404,7 +473,12 @@ async def persist_reconciliation_state(
     mode: str = "DRY_RUN_CHECK",
 ) -> dict[str, Any]:
     """Map a LIVE-9 report → blocking status and persist it. Returns the stored state.
-    Never auto-closes / auto-corrects / squares-off."""
+    Never auto-closes / auto-corrects / squares-off.
+
+    Project B2: ALSO persists per-side (SHORT/LONG) verdict rows derived from the
+    report's ``perSideBlockingReasons`` attribution. The account-level row (returned)
+    is byte-identical to before — per-side rows are additive and never consulted by the
+    current submit gate (that switch is B3, with A6 removal)."""
     from db.live_models import save_reconciliation_state
 
     status = _report_to_block_status(report)
@@ -419,6 +493,11 @@ async def persist_reconciliation_state(
         "checked_at": report.checkedAt,
     }
     await save_reconciliation_state(state)
+    await _persist_side_verdicts(
+        getattr(report, "perSideBlockingReasons", None),
+        broker=broker, execution_account_id=execution_account_id,
+        source=source, mode=mode, checked_at=report.checkedAt,
+        overall_reason=report.overallStatus)
     return state
 
 
@@ -426,14 +505,23 @@ async def mark_manual_intervention_required(
     reason: str, *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     source: str = "SIMULATED_BROKER", mode: str = "DRY_RUN_CHECK",
 ) -> dict[str, Any]:
-    """Explicitly flag MANUAL_INTERVENTION_REQUIRED (blocks LIVE entries)."""
+    """Explicitly flag MANUAL_INTERVENTION_REQUIRED (blocks LIVE entries).
+
+    Project B2: an account-wide manual block cannot be attributed to a side, so it
+    blocks BOTH per-side verdicts too (fail-closed) in addition to the account-level
+    row."""
     from db.live_models import save_reconciliation_state
+    checked_at = _now_iso()
     state = {
         "broker": broker, "execution_account_id": execution_account_id,
         "status": RECON_MANUAL_REQUIRED, "blocking_reasons": [RECON_MANUAL_REQUIRED],
-        "reason": reason, "source": source, "mode": mode, "checked_at": _now_iso(),
+        "reason": reason, "source": source, "mode": mode, "checked_at": checked_at,
     }
     await save_reconciliation_state(state)
+    await _persist_side_verdicts(
+        {"SHORT": [RECON_MANUAL_REQUIRED], "LONG": [RECON_MANUAL_REQUIRED]},
+        broker=broker, execution_account_id=execution_account_id,
+        source=source, mode=mode, checked_at=checked_at, overall_reason=reason)
     return state
 
 
@@ -441,22 +529,33 @@ async def mark_reconciliation_clean(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     source: str = "SIMULATED_BROKER", mode: str = "DRY_RUN_CHECK",
 ) -> dict[str, Any]:
-    """Explicitly clear the blocking state (unblocks LIVE entries)."""
+    """Explicitly clear the blocking state (unblocks LIVE entries).
+
+    Project B2: an explicit account-level CLEAN clears BOTH per-side verdicts too, so
+    the per-side gate agrees with the account-level gate after an operator/auto clear."""
     from db.live_models import save_reconciliation_state
+    checked_at = _now_iso()
     state = {
         "broker": broker, "execution_account_id": execution_account_id,
         "status": RECON_CLEAN, "blocking_reasons": [], "reason": "CLEAN",
-        "source": source, "mode": mode, "checked_at": _now_iso(),
+        "source": source, "mode": mode, "checked_at": checked_at,
     }
     await save_reconciliation_state(state)
+    await _persist_side_verdicts(
+        {"SHORT": [], "LONG": []},
+        broker=broker, execution_account_id=execution_account_id,
+        source=source, mode=mode, checked_at=checked_at, overall_reason="CLEAN")
     return state
 
 
 async def get_reconciliation_state(
-    broker: str = "ZERODHA", execution_account_id: str | None = None
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    strategy_side: str | None = None,
 ) -> dict[str, Any] | None:
+    """Load the persisted verdict. Project B2: ``strategy_side`` selects the per-side
+    row; absent → the account-level row (unchanged)."""
     from db.live_models import load_reconciliation_state
-    return await load_reconciliation_state(broker, execution_account_id)
+    return await load_reconciliation_state(broker, execution_account_id, strategy_side)
 
 
 def _recon_is_same_ist_session(checked_at_iso: str | None) -> bool:
@@ -478,11 +577,12 @@ def _recon_is_same_ist_session(checked_at_iso: str | None) -> bool:
 
 
 async def is_live_entry_blocked_by_reconciliation(
-    broker: str = "ZERODHA", execution_account_id: str | None = None
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    strategy_side: str | None = None,
 ) -> bool:
     """Read-only FAIL-CLOSED gate for FUTURE LIVE entries (LIVE-7C hardened).
 
-    Truth table:
+    Truth table (identical for account-level and per-side):
       no row (NOT_RUN / MISSING)            → BLOCK
       stale row (not current IST session)   → BLOCK
       RECONCILIATION_REQUIRED               → BLOCK
@@ -491,10 +591,22 @@ async def is_live_entry_blocked_by_reconciliation(
       fresh CLEAN                           → ALLOW
 
     Only a CLEAN verdict recorded in the current IST session unblocks. Makes no
-    broker call and does not touch the StrategyRunner."""
-    state = await get_reconciliation_state(broker, execution_account_id)
+    broker call and does not touch the StrategyRunner.
+
+    Project B2 — ``strategy_side``:
+      * None (default)     → reads the account-level row. BYTE-IDENTICAL to before;
+                             this is what the current production submit gate + readiness
+                             pass, so single-side behavior is unchanged.
+      * "SHORT" / "LONG"   → reads that side's per-side row. FAIL-CLOSED legacy-migration
+                             rule falls out of the same table: a legacy account-only row
+                             has NO per-side row → get_reconciliation_state returns None
+                             → BLOCK. So a pre-B2 (or account-only) verdict blocks BOTH
+                             sides until the first per-side verdict is written.
+    The per-side path is not yet consulted by any production gate — B3 wires it when the
+    A6 fence is removed."""
+    state = await get_reconciliation_state(broker, execution_account_id, strategy_side)
     if state is None:
-        return True  # NOT_RUN / MISSING — never assume safe
+        return True  # NOT_RUN / MISSING (incl. legacy account-only row for a side) — block
     if state.get("status") != RECON_CLEAN:
         return True  # REQUIRED / MANUAL / BLOCKING_MISMATCH / unknown → block
     if not _recon_is_same_ist_session(state.get("checked_at")):
