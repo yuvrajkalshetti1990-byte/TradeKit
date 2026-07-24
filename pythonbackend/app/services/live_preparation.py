@@ -380,6 +380,35 @@ async def _check_reconciliation() -> tuple[bool, bool, str]:
     return True, False, "Reconciliation clean."
 
 
+async def _reconciliation_per_side() -> dict[str, Any]:
+    """Project B3C — per-side reconciliation EVIDENCE (additive; not a decision).
+
+    Reports each side's persisted verdict via the per-side gate, using the SAME
+    fail-closed source the future per-side submit gate will consult (B3D). This does
+    NOT change the account-level ``reconciliation`` readiness step or any block decision
+    — it is surfaced alongside for operators so both sides' verdicts are visible before
+    B3D switches the production gate. Fail-closed: any error reads as blocked."""
+    from app.adapters.live_reconciliation import (
+        is_live_entry_blocked_by_reconciliation, get_reconciliation_state,
+    )
+    out: dict[str, Any] = {}
+    for side in ("SHORT", "LONG"):
+        try:
+            blocked = await is_live_entry_blocked_by_reconciliation("ZERODHA", None, side)
+            state = await get_reconciliation_state("ZERODHA", None, side)
+            status = (state or {}).get("status") if state else None
+            out[side] = {
+                "blocked": bool(blocked),
+                "status": status or ("NOT_RUN" if state is None else None),
+                "message": ("Reconciliation clean." if not blocked
+                            else "Reconciliation required — resolve before LIVE."),
+            }
+        except Exception:  # noqa: BLE001 — evidence only; fail-closed
+            out[side] = {"blocked": True, "status": "UNKNOWN",
+                         "message": "Reconciliation state unknown — verifying."}
+    return out
+
+
 def _check_adapter_health() -> tuple[bool, bool, str]:
     try:
         from app.adapters.zerodha_live_adapter import is_live_execution_available
@@ -460,6 +489,11 @@ async def assess(index: str) -> dict[str, Any]:
     rc_ok, rc_rec, rc_msg = await _check_reconciliation();_add("reconciliation", rc_ok, rc_rec, rc_msg)
     ah_ok, ah_rec, ah_msg = _check_adapter_health();     _add("executionService", ah_ok, ah_rec, ah_msg)
 
+    # Project B3C — per-side reconciliation EVIDENCE (additive; NOT part of the
+    # technical_steps decision below, so single-side readiness is unchanged). Surfaced
+    # for operators ahead of the B3D production gate switch.
+    reconciliation_per_side = await _reconciliation_per_side()
+
     technical_steps = steps[:]  # snapshot of technical-only steps
     technical_ready = all(st["ok"] is True for st in technical_steps)
     failed = [st for st in technical_steps if st["ok"] is not True]
@@ -498,6 +532,8 @@ async def assess(index: str) -> dict[str, Any]:
         "day_open_ok": day_open_ok,
         "first_tick_ok": first_tick_ok,
         "static_ipv4_ok": ip_ok,           # bool | None — forwarded to readiness
+        # B3C — per-side reconciliation evidence (additive; does not gate readiness).
+        "reconciliation_per_side": reconciliation_per_side,
         "now_min_ist": now_min,
         "prep_warn_min": _hhmm_to_min(warn_hhmm),
         "prep_crit_min": _hhmm_to_min(crit_hhmm),
