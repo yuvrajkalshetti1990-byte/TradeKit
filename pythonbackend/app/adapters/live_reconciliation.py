@@ -123,6 +123,90 @@ def _prices_match(a: float | None, b: float | None, tol: float) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+# ════════════════════════════════════════════════════════════════════════════
+# Project B3 — authoritative strategy-side resolver (precedence hierarchy)
+# ════════════════════════════════════════════════════════════════════════════
+# The SINGLE place that attributes a piece of broker truth (an order / fill /
+# position surfaced as a reconciliation mismatch, or a broker order presented for
+# adoption) to a strategy side. Precedence, highest → lowest:
+#
+#   1. DB_ORDER_LINKAGE    broker_order_id → live_orders.strategy_side
+#                          Strongest: a concrete order WE placed, side written at
+#                          creation (B1). One order has exactly one side.
+#   2. PERSISTED_FILL_SIDE broker_order_id → broker_fills.strategy_side (B1)
+#                          Used when no live_orders row links the id but the fill row
+#                          itself carries the side we stamped.
+#   3. SYMBOL_OWNERSHIP    broker_symbol → the side that owns that symbol in today's
+#                          DB rows — ONLY when the owner is unambiguous (exactly one
+#                          side). An ambiguous symbol (owned by both, reachable only via
+#                          manual overlap) is NOT attributed by symbol; it falls through.
+#   4. ORPHAN_FAILCLOSED   no evidence at any level → BOTH sides {SHORT, LONG}.
+#
+# NON-OVERRIDE GUARANTEE (structural): resolve_strategy_side evaluates the sources in
+# precedence order and RETURNS at the first one that yields any attribution. A lower-
+# precedence source is consulted ONLY when every higher source is empty, so it can never
+# override, narrow, or contradict a higher-precedence attribution. The returned source
+# tag makes every attribution auditable.
+SIDE_SRC_DB_ORDER = "DB_ORDER_LINKAGE"
+SIDE_SRC_PERSISTED_FILL = "PERSISTED_FILL_SIDE"
+SIDE_SRC_SYMBOL = "SYMBOL_OWNERSHIP"
+SIDE_SRC_ORPHAN = "ORPHAN_FAILCLOSED"
+
+
+def build_side_attribution_index(
+    db_orders: list[dict[str, Any]], db_fills: list[dict[str, Any]]
+) -> tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]]]:
+    """Build the three precedence indexes consumed by resolve_strategy_side:
+    (order_side_by_oid, fill_side_by_oid, symbol_owners). Only rows that actually carry
+    a strategy_side contribute — a NULL side never manufactures attribution."""
+    order_side_by_oid: dict[str, str] = {}
+    for o in db_orders:
+        oid = o.get("broker_order_id")
+        sd = o.get("strategy_side")
+        if oid and sd:
+            order_side_by_oid[str(oid)] = str(sd).upper()
+    fill_side_by_oid: dict[str, set[str]] = {}
+    for f in db_fills:
+        oid = f.get("broker_order_id")
+        sd = f.get("strategy_side")
+        if oid and sd:
+            fill_side_by_oid.setdefault(str(oid), set()).add(str(sd).upper())
+    symbol_owners: dict[str, set[str]] = {}
+    for row in (*db_orders, *db_fills):
+        sym = row.get("broker_symbol")
+        sd = row.get("strategy_side")
+        if sym and sd:
+            symbol_owners.setdefault(str(sym), set()).add(str(sd).upper())
+    return order_side_by_oid, fill_side_by_oid, symbol_owners
+
+
+def resolve_strategy_side(
+    *,
+    broker_order_id: Any = None,
+    broker_symbol: Any = None,
+    order_side_by_oid: dict[str, str],
+    fill_side_by_oid: dict[str, set[str]],
+    symbol_owners: dict[str, set[str]],
+) -> tuple[set[str], str]:
+    """Authoritative resolver. Returns (sides, source) per the precedence hierarchy
+    documented above. The return-at-first-hit control flow IS the non-override
+    guarantee: higher-precedence evidence short-circuits before any lower source is
+    even consulted."""
+    boid = str(broker_order_id) if broker_order_id is not None else None
+    # 1. DB order linkage (highest)
+    if boid and boid in order_side_by_oid:
+        return {order_side_by_oid[boid]}, SIDE_SRC_DB_ORDER
+    # 2. persisted fill strategy_side
+    if boid and fill_side_by_oid.get(boid):
+        return set(fill_side_by_oid[boid]), SIDE_SRC_PERSISTED_FILL
+    # 3. symbol ownership — only when unambiguous (single owner)
+    sym = str(broker_symbol) if broker_symbol is not None else None
+    if sym and len(symbol_owners.get(sym, ())) == 1:
+        return set(symbol_owners[sym]), SIDE_SRC_SYMBOL
+    # 4. orphan → both sides (fail-closed, lowest)
+    return {"SHORT", "LONG"}, SIDE_SRC_ORPHAN
+
+
 async def reconcile_live_state(
     simulated_orders: list[Any] | None = None,
     simulated_fills: list[Any] | None = None,
@@ -366,36 +450,22 @@ async def reconcile_live_state(
                     reason="Local fills net to a position but broker reports no position",
                     recommendedAction="Manual: query broker; do NOT auto-close. Resolve before LIVE."))
 
-    # ── B2: per-side attribution of BLOCKING mismatches (additive) ───────────
-    # Detection-only: attribute each BLOCKING mismatch to the strategy_side that owns
-    # its DB order/symbol. broker_order_id → live_orders.strategy_side is the primary
-    # linkage; broker_symbol → owning side(s) is the fallback. A mismatch with NO DB
-    # linkage (a pure broker orphan) is unattributable → counted against BOTH sides
-    # (fail-closed). WARN mismatches are non-blocking and excluded, mirroring the
+    # ── B2/B3: per-side attribution of BLOCKING mismatches (additive) ────────
+    # Detection-only. Each BLOCKING mismatch is attributed to a strategy side by the
+    # SINGLE authoritative resolver (resolve_strategy_side) per the documented precedence
+    # hierarchy — DB order linkage > persisted fill side > symbol ownership > orphan
+    # (→both, fail-closed). The resolver's return-at-first-hit control flow IS the
+    # non-override guarantee. WARN mismatches are non-blocking and excluded, mirroring the
     # account-level verdict. Account-level report fields above are untouched.
-    _side_by_oid: dict[str, str] = {
-        str(o.get("broker_order_id")): str(o.get("strategy_side")).upper()
-        for o in db_orders
-        if o.get("broker_order_id") and o.get("strategy_side")
-    }
-    _side_by_symbol: dict[str, set[str]] = {}
-    for _row in (*db_orders, *db_fills):
-        _sym = _row.get("broker_symbol")
-        _sd = _row.get("strategy_side")
-        if _sym and _sd:
-            _side_by_symbol.setdefault(str(_sym), set()).add(str(_sd).upper())
+    _order_idx, _fill_idx, _sym_idx = build_side_attribution_index(db_orders, db_fills)
     for _m in report.mismatches:
         if _m.get("severity") != BLOCKING:
             continue
-        _sides: set[str] = set()
-        _boid = _m.get("brokerOrderId")
-        if _boid is not None and str(_boid) in _side_by_oid:
-            _sides.add(_side_by_oid[str(_boid)])
-        _sym = _m.get("brokerSymbol")
-        if not _sides and _sym is not None and str(_sym) in _side_by_symbol:
-            _sides |= _side_by_symbol[str(_sym)]
-        if not _sides:
-            _sides = {"SHORT", "LONG"}  # unattributable orphan → both (fail-closed)
+        _sides, _ = resolve_strategy_side(
+            broker_order_id=_m.get("brokerOrderId"),
+            broker_symbol=_m.get("brokerSymbol"),
+            order_side_by_oid=_order_idx, fill_side_by_oid=_fill_idx,
+            symbol_owners=_sym_idx)
         for _s in _sides:
             if _s in report.perSideBlockingReasons and \
                     _m.get("type") not in report.perSideBlockingReasons[_s]:
