@@ -507,6 +507,23 @@ async def get_trade_execution_id(trade_id: str) -> str | None:
     return str(val) if val else None
 
 
+async def get_trade_direction(trade_id: str) -> str | None:
+    """Read back the strategy side (``trades.direction`` = SHORT|LONG) for a trade, or
+    None. Project B3B: the authoritative DB-linkage side for adopting a broker order
+    into an existing trade — `direction` is the Identity-Chain side of that trade."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT direction FROM trades WHERE trade_id = ?", (trade_id,)
+        ) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        return None
+    val = row[0] if not isinstance(row, dict) else row.get("direction")
+    return str(val).upper() if val else None
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # LIVE-24 (24C) — execution timeline (append-only, execution_id-scoped)
 # ════════════════════════════════════════════════════════════════════════════

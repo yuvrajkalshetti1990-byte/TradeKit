@@ -132,12 +132,17 @@ def _wire_db(monkeypatch, *, existing_by_symbol, trade_orders, recorder=None):
     async def _get_eid(tid):
         return "EID"
 
+    async def _get_dir(tid):
+        # B3B: the mapped trade's strategy side (SHORT|LONG) — DB-linkage attribution.
+        return "SHORT"
+
     monkeypatch.setattr("db.live_models.find_live_orders_by_symbol", _find)
     monkeypatch.setattr("db.live_models.get_live_orders_for_trade", _for_trade)
     monkeypatch.setattr("db.live_models.insert_live_order", _insert_lo)
     monkeypatch.setattr("db.live_models.insert_broker_fill", _insert_fill)
     monkeypatch.setattr("db.live_models.set_live_order_trade_id", _set_tid)
     monkeypatch.setattr("db.live_models.get_trade_execution_id", _get_eid)
+    monkeypatch.setattr("db.live_models.get_trade_direction", _get_dir)
     return inserts
 
 
@@ -348,6 +353,7 @@ async def test_one_bad_adopt_skipped_flow_continues(monkeypatch):
     monkeypatch.setattr("db.live_models.set_live_order_trade_id",
                         lambda lo, tid: _async_true())
     monkeypatch.setattr("db.live_models.get_trade_execution_id", lambda tid: _async_val("EID"))
+    monkeypatch.setattr("db.live_models.get_trade_direction", lambda tid: _async_val("SHORT"))
 
     out = await llr.operator_reconcile_and_recover(index="NIFTY")
     assert out["adoptedOrders"] == ["Z9"]

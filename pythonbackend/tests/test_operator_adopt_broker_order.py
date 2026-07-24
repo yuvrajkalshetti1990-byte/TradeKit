@@ -53,12 +53,17 @@ def _patch_db(monkeypatch, *, existing_by_symbol, trade_orders):
     async def _get_eid(tid):
         return "EID"
 
+    async def _get_dir(tid):
+        # B3B: the mapped trade's strategy side (SHORT|LONG) — DB-linkage attribution.
+        return "SHORT"
+
     monkeypatch.setattr("db.live_models.find_live_orders_by_symbol", _find)
     monkeypatch.setattr("db.live_models.get_live_orders_for_trade", _for_trade)
     monkeypatch.setattr("db.live_models.insert_live_order", _insert_lo)
     monkeypatch.setattr("db.live_models.insert_broker_fill", _insert_fill)
     monkeypatch.setattr("db.live_models.set_live_order_trade_id", _set_tid)
     monkeypatch.setattr("db.live_models.get_trade_execution_id", _get_eid)
+    monkeypatch.setattr("db.live_models.get_trade_direction", _get_dir)
 
 
 def _runner_with_trade(tid="TID"):
