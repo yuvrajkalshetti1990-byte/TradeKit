@@ -113,6 +113,13 @@ _LIVE_BLOCK_REASON = {
     "tokenValid": "BROKER_SESSION_EXPIRED",
     "brokerSessionReady": "BROKER_SESSION_EXPIRED",
     "brokerValidationRecent": "BROKER_SESSION_EXPIRED",
+    # A6 (Project A guardrail — NOT reconciliation): explanatory operator reason for
+    # the fail-closed block on LIVE independent LONG/SHORT until Project B ships.
+    "SIDE_AWARE_RECON_REQUIRED": (
+        "SIDE_AWARE_RECON_REQUIRED: LIVE is blocked while both LONG and SHORT are "
+        "enabled — side-aware reconciliation (Project B) is required before "
+        "independent both-side LIVE execution. Run one side, or wait for Project B."
+    ),
 }
 
 
@@ -254,6 +261,26 @@ class ExecutionService:
         )
         allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
         raw_blockers = list(verdict.get("blockers", []))
+        # ── A6 — fail-closed guardrail (Project A). NOT reconciliation, NOT Project B. ──
+        # Block LIVE independent LONG/SHORT execution until Project B's side-aware
+        # reconciliation exists. This method is the LIVE submit gate ONLY (PAPER never
+        # reaches it), so the check applies solely to LIVE entries. Condition: BOTH legs
+        # enabled — account-level reconciliation cannot attribute a broker order/position
+        # to a side, so both-side LIVE is refused. Adds ONLY this gate + its explanatory
+        # reason (mapped in _LIVE_BLOCK_REASON); no reconciliation logic, no schema, no
+        # Project B concepts. Fail-closed: if config is unreadable, block.
+        try:
+            _cfg = getattr(self._runner, "config", None)
+            _both_sides = bool(
+                _cfg is not None
+                and getattr(_cfg.short, "enabled", False)
+                and getattr(_cfg.long, "enabled", False)
+            )
+        except Exception:
+            _both_sides = True  # fail closed
+        if _both_sides and "SIDE_AWARE_RECON_REQUIRED" not in raw_blockers:
+            raw_blockers.append("SIDE_AWARE_RECON_REQUIRED")
+            allowed = False
         reasons = _map_block_reasons(raw_blockers)
         if not allowed:
             logger.warning(
