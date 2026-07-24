@@ -74,13 +74,33 @@ async def recover_from_reconciliation(
     summary = {"enabled": True, "broker_orphans": 0, "local_orphans": 0,
                "execution_ids": [], "orphaned_trades": []}
 
+    # Project B3A — build the side-attribution index once from TODAY's DB truth, using
+    # the SAME session getters the reconciliation engine uses. Recovery attributes each
+    # adopted broker orphan to a strategy side through the single authoritative resolver
+    # (never a bespoke rule), stamping strategy_side ONLY when the resolver yields one
+    # definite side; an ambiguous/unattributable orphan stays NULL (honest — future
+    # per-side reconciliation then blocks both sides until an operator resolves it).
+    side_index: tuple[dict, dict, dict] = ({}, {}, {})
+    try:
+        from app.adapters.live_reconciliation import build_side_attribution_index
+        from db.live_models import (
+            get_current_session_live_orders, get_current_session_broker_fills,
+        )
+        side_index = build_side_attribution_index(
+            await get_current_session_live_orders(),
+            await get_current_session_broker_fills())
+    except Exception as exc:  # noqa: BLE001 — attribution is additive; never break recovery
+        logger.warning("TRUTH_RECOVERY_SIDE_INDEX_ERROR | %s — orphans stay unattributed",
+                       type(exc).__name__)
+
     for m in _mismatches(report):
         mtype = m.get("type")
         try:
             if mtype == "POSITION_BROKER_ORPHAN":
                 eid = await _recover_broker_orphan(
                     m, broker=broker, execution_account_id=execution_account_id,
-                    position=pos_by_symbol.get(str(m.get("brokerSymbol"))))
+                    position=pos_by_symbol.get(str(m.get("brokerSymbol"))),
+                    side_index=side_index)
                 if eid:
                     summary["broker_orphans"] += 1
                     summary["execution_ids"].append(eid)
@@ -98,16 +118,31 @@ async def recover_from_reconciliation(
 async def _recover_broker_orphan(
     mismatch: dict[str, Any], *, broker: str, execution_account_id: str | None,
     position: dict[str, Any] | None,
+    side_index: tuple[dict, dict, dict] = ({}, {}, {}),
 ) -> str | None:
     """Adopt a broker-side position/order that TradeKit is missing. Mints ONE
     execution_id, writes a recovery live_orders row (+ trades row when position detail
-    exists), emits RECONCILED. Copies broker truth exactly; unknowns stay NULL."""
+    exists), emits RECONCILED. Copies broker truth exactly; unknowns stay NULL.
+
+    Project B3A: attributes the orphan to a strategy side via the authoritative resolver
+    and stamps ``strategy_side`` on the recovery live_orders row ONLY when the resolver
+    yields exactly one side — closing the reconciliation loop so future per-side
+    reconciliation attributes this row. Ambiguous/unattributable → NULL (never guessed)."""
     from db.live_models import (
         insert_live_order, insert_recovered_trade, emit_execution_event,
     )
+    from app.adapters.live_reconciliation import resolve_strategy_side
     execution_id = uuid.uuid4().hex
     sym = mismatch.get("brokerSymbol")
     broker_qty = mismatch.get("brokerQty")
+
+    _order_idx, _fill_idx, _sym_idx = side_index
+    _sides, _src = resolve_strategy_side(
+        broker_order_id=mismatch.get("brokerOrderId"), broker_symbol=sym,
+        order_side_by_oid=_order_idx, fill_side_by_oid=_fill_idx, symbol_owners=_sym_idx)
+    recovered_side = next(iter(_sides)) if len(_sides) == 1 else None
+    logger.warning("TRUTH_RECOVERY_SIDE_ATTRIBUTION | symbol=%s | order=%s | side=%s | source=%s",
+                   sym, mismatch.get("brokerOrderId"), recovered_side or "UNATTRIBUTED", _src)
 
     # 1) live_orders recovery row — copy exactly what the broker reported.
     live_order_id = await insert_live_order({
@@ -117,6 +152,7 @@ async def _recover_broker_orphan(
         "requested_qty": broker_qty,
         "filled_qty": broker_qty,
         "execution_id": execution_id,
+        "strategy_side": recovered_side,
         "reconciliation_status": "RESOLVED_BROKER_TRUTH",
         "reconciliation_reason": RECOVERY_SOURCE,
         "status": "RECONCILIATION_REQUIRED",
