@@ -113,13 +113,9 @@ _LIVE_BLOCK_REASON = {
     "tokenValid": "BROKER_SESSION_EXPIRED",
     "brokerSessionReady": "BROKER_SESSION_EXPIRED",
     "brokerValidationRecent": "BROKER_SESSION_EXPIRED",
-    # A6 (Project A guardrail — NOT reconciliation): explanatory operator reason for
-    # the fail-closed block on LIVE independent LONG/SHORT until Project B ships.
-    "SIDE_AWARE_RECON_REQUIRED": (
-        "SIDE_AWARE_RECON_REQUIRED: LIVE is blocked while both LONG and SHORT are "
-        "enabled — side-aware reconciliation (Project B) is required before "
-        "independent both-side LIVE execution. Run one side, or wait for Project B."
-    ),
+    # (Project B3D) The A6 `SIDE_AWARE_RECON_REQUIRED` reason was removed with the fence:
+    # both-side LIVE is now gated per side by the reconciliation verdict at the submit
+    # boundary, not by a config-level block.
 }
 
 
@@ -261,26 +257,14 @@ class ExecutionService:
         )
         allowed = bool(verdict.get("strategyRunnerLiveAllowed"))
         raw_blockers = list(verdict.get("blockers", []))
-        # ── A6 — fail-closed guardrail (Project A). NOT reconciliation, NOT Project B. ──
-        # Block LIVE independent LONG/SHORT execution until Project B's side-aware
-        # reconciliation exists. This method is the LIVE submit gate ONLY (PAPER never
-        # reaches it), so the check applies solely to LIVE entries. Condition: BOTH legs
-        # enabled — account-level reconciliation cannot attribute a broker order/position
-        # to a side, so both-side LIVE is refused. Adds ONLY this gate + its explanatory
-        # reason (mapped in _LIVE_BLOCK_REASON); no reconciliation logic, no schema, no
-        # Project B concepts. Fail-closed: if config is unreadable, block.
-        try:
-            _cfg = getattr(self._runner, "config", None)
-            _both_sides = bool(
-                _cfg is not None
-                and getattr(_cfg.short, "enabled", False)
-                and getattr(_cfg.long, "enabled", False)
-            )
-        except Exception:
-            _both_sides = True  # fail closed
-        if _both_sides and "SIDE_AWARE_RECON_REQUIRED" not in raw_blockers:
-            raw_blockers.append("SIDE_AWARE_RECON_REQUIRED")
-            allowed = False
+        # ── Project B3D — A6 fence REMOVED ────────────────────────────────────────────
+        # The Project A `SIDE_AWARE_RECON_REQUIRED` guardrail (which blocked LIVE whenever
+        # BOTH legs were enabled) is gone: side-aware reconciliation now exists (Project B).
+        # Independent LONG/SHORT LIVE is gated PER SIDE at the submit boundary
+        # (is_new_live_submit_blocked(strategy_side=...) → the per-side reconciliation
+        # verdict), not by a config-level both-sides block here. Every other LIVE safety
+        # gate (kill switch, static IP, broker session, capability, risk, market-data
+        # freshness, per-strike mutex, per-side reconciliation verdict) still applies.
         reasons = _map_block_reasons(raw_blockers)
         if not allowed:
             logger.warning(

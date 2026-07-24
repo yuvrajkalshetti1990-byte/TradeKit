@@ -38,6 +38,7 @@ async def guarded_broker_mutation(
     broker: str = "ZERODHA",
     execution_account_id: str | None = None,
     duplicate_check: dict[str, Any] | None = None,
+    strategy_side: str | None = None,
 ) -> dict[str, Any]:
     """Run all guards, then ``send_fn`` only if every gate passes.
     Returns {"sent": bool, "reason": str, "result": Any|None}. send_fn is NEVER
@@ -55,9 +56,12 @@ async def guarded_broker_mutation(
     if not get_rate_limiter(broker).allow():
         return _blocked(action, "RATE_LIMITED")
 
-    # 3) new-submit gate — in-flight / UNKNOWN / reconciliation-required blocks
+    # 3) new-submit gate — in-flight / UNKNOWN / reconciliation-required blocks.
+    # B3D — per-side reconciliation verdict when a side is supplied; None → account-level.
     from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
-    gate = await is_new_live_submit_blocked(broker=broker, execution_account_id=execution_account_id)
+    gate = await is_new_live_submit_blocked(
+        broker=broker, execution_account_id=execution_account_id,
+        strategy_side=strategy_side)
     if gate["blocked"]:
         return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
 
@@ -83,10 +87,12 @@ def _blocked(action: str, reason: str) -> dict[str, Any]:
 
 
 async def guarded_place_order(*, send_fn, duplicate_check, broker="ZERODHA",
-                              execution_account_id=None) -> dict[str, Any]:
+                              execution_account_id=None,
+                              strategy_side=None) -> dict[str, Any]:
     return await guarded_broker_mutation(
         ACTION_PLACE, send_fn=send_fn, broker=broker,
-        execution_account_id=execution_account_id, duplicate_check=duplicate_check)
+        execution_account_id=execution_account_id, duplicate_check=duplicate_check,
+        strategy_side=strategy_side)
 
 
 async def guarded_cancel_order(*, send_fn, broker="ZERODHA",

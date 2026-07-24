@@ -109,9 +109,13 @@ async def submit_live_order(
     # reconciliation is required, or an open position could not be closed (LIVE-13 P0).
     if intent != "EXIT":
         from app.services.live_lifecycle_runtime import is_new_live_submit_blocked
+        # B3D — gate this entry on ITS side's reconciliation verdict (per-side). The leg
+        # carries strategy_side from B1; None (unattributed) falls back to the account-
+        # level verdict (fail-safe).
         gate = await is_new_live_submit_blocked(
             broker=broker, execution_account_id=execution_account_id,
-            straddle_group_id=order.get("straddle_group_id"))
+            straddle_group_id=order.get("straddle_group_id"),
+            strategy_side=order.get("strategy_side"))
         if gate["blocked"]:
             return _blocked(action, "SUBMIT_GATE:" + ",".join(gate["reasons"]))
 
