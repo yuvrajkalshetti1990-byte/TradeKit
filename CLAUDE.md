@@ -683,14 +683,48 @@ Server: **72.60.202.180** (Ubuntu 24.04.3) — deployed at `/root/TradeKit/`
 
 **Fyers OAuth on server:** redirect URI registered in myapi.fyers.in as both `http://72.60.202.180/auth/fyers/callback` (nginx-proxied) and `http://127.0.0.1:8000/auth/fyers/callback` (local). The server `.env` sets `FYERS_REDIRECT_URI=http://72.60.202.180/auth/fyers/callback`.
 
-**Update workflow after a git push:**
+**Update workflow after a git push — use `deploy/deploy.sh`, not a bare `pm2 restart`:**
 ```bash
 ssh root@72.60.202.180
-cd ~/TradeKit && git pull
-pm2 restart trading-backend
+bash /root/TradeKit/deploy/deploy.sh          # pull → restart → health → readiness gate
 # Only if frontend files changed:
-cd trading-ui && npm run build && pm2 restart trading-frontend
+cd ~/TradeKit/trading-ui && npm run build && pm2 restart trading-frontend
 ```
+
+`deploy/deploy.sh` is the official backend deployment path. It runs seven steps and
+**fails the deployment** if the last one does not certify:
+
+0. **market-hours guard** — refuses to restart during 09:15–15:30 IST Mon–Fri.
+   A mid-session restart drops the tick + candle loops and forces rehydration
+   (RCA 2026-07-16: stop/restart churn → orphaned trades + a naked leg). Override
+   with `--force-market-hours` only after confirming no open positions and no
+   working orders.
+1. `git pull --ff-only` (skip with `--no-pull`)
+2. `pm2 restart trading-backend`
+3. poll `GET /` until HTTP 200 (`HEALTH_TIMEOUT_SEC`, default 90s) — on timeout it
+   dumps the pm2 error log and exits non-zero
+4. run `pythonbackend/scripts/pre_live_readiness.py` (READ-ONLY certification)
+5. store the full report at `deployment_logs/pre_live_readiness_YYYYMMDD_HHMMSS.log`
+6. exit non-zero if readiness is not `Overall PASS`
+
+A non-zero exit means the backend is running but the deployment is **NOT certified**;
+do not begin supervised LIVE validation. The script never rolls the backend back —
+rolling back a live trading process is an operator decision, never automatic.
+
+**Bootstrap — the first deployment after this lands only.** `deploy.sh` performs the
+pull, so it cannot pull itself onto the server the first time. Once:
+```bash
+ssh root@72.60.202.180 && cd ~/TradeKit && git pull
+bash deploy/deploy.sh --no-pull
+```
+Every deployment after that is the plain `bash /root/TradeKit/deploy/deploy.sh`.
+
+**The readiness script is a deployment certification tool, not runtime.** `main.py`
+must never import it, startup must never depend on it, and it must not be wired into
+the pm2 process, a post-start hook, or any pre-trade path. It runs once per
+deployment, from `deploy.sh`, and nowhere else. Modes: default human report,
+`--ci` (KEY=VALUE lines for CI/CD), `--json`. Exit code is the contract in every
+mode — `0` = Overall PASS, `1` = anything else.
 
 **SQLite DB location on server:** same as local — at project root (`strategy_data.db`), not inside `pythonbackend/`.
 

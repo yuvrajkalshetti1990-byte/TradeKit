@@ -11,6 +11,76 @@
 
 ---
 
+## 00. Deployment certification (runs before §0, on every deployment)
+
+Deploy the backend with the official pipeline — never a bare `pm2 restart`:
+
+```bash
+ssh root@72.60.202.180
+bash /root/TradeKit/deploy/deploy.sh        # add --no-pull to redeploy the current commit
+```
+
+It restarts the backend, waits for `GET /` to return HTTP 200, then runs
+`pythonbackend/scripts/pre_live_readiness.py` and **fails the deployment** if the
+report is not `Overall PASS`. Every run leaves a timestamped artifact:
+
+> **Market-hours guard.** The pipeline refuses to restart between 09:15 and 15:30 IST
+> Mon–Fri — a mid-session restart drops the tick + candle loops and forces rehydration
+> (RCA 2026-07-16: stop/restart churn → orphaned trades + a naked leg). Deploy after
+> 15:30 IST, or override with `--force-market-hours` only after confirming there are no
+> open positions and no working orders. The read-only gate itself is always safe to run
+> standalone, including mid-session.
+>
+> **First deployment after this lands:** `deploy.sh` performs the pull, so it cannot pull
+> itself onto the server. One time only — `git pull` manually, then
+> `bash deploy/deploy.sh --no-pull`. Every deployment after that is the plain form above.
+
+```
+deployment_logs/pre_live_readiness_YYYYMMDD_HHMMSS.log
+```
+
+The report certifies five sections — `RUNTIME`, `SCHEMA` (the `strategy_side`
+column on `live_orders` / `broker_fills` / `live_reconciliation_state`),
+`MIGRATION`, `RECONCILIATION` (per-side `ZERODHA:DEFAULT:SHORT` + `:LONG` rows),
+and `BROKER`. It is **fail-closed**: `UNKNOWN` in a gating section is `FAIL`, because
+unproven readiness is not a GO.
+
+Run it standalone at any time (it is read-only — safe during market hours):
+
+```bash
+cd /root/TradeKit/pythonbackend
+python3 scripts/pre_live_readiness.py            # human report
+python3 scripts/pre_live_readiness.py --ci       # KEY=VALUE lines for CI/CD
+python3 scripts/pre_live_readiness.py --json     # full structured facts
+```
+
+`--ci` emits a stable, greppable contract (exit `0` = PASS, `1` = anything else):
+
+```
+PRE_LIVE_READINESS=PASS
+RUNTIME=PASS
+SCHEMA=PASS
+MIGRATION=PASS
+RECONCILIATION=PASS
+BROKER=PASS
+OVERALL=PASS
+```
+
+On failure the same keys are emitted with `FAIL`/`UNKNOWN` values, followed by one
+`REASON=` line per blocking section.
+
+> **Scope boundary — do not erode this.** The script is a *deployment certification*
+> tool. It is not imported by `main.py`, backend startup does not depend on it, and it
+> must **not** be attached to a pm2 post-start hook, a systemd `ExecStartPost`, or any
+> pre-trade path. Deployment certification and runtime trading are separate concerns;
+> keeping them separate is why the engine has no diagnostic dependencies.
+>
+> **Overall PASS certifies the deployment, not the trading session.** It does not
+> replace §0 — in particular P5/P6/P7 and the capability/kill-switch gates below still
+> apply before any supervised LIVE order.
+
+---
+
 ## 0. Pre-LIVE prerequisites (must all be GREEN before §1)
 
 | # | Prerequisite | Check | Owner |
