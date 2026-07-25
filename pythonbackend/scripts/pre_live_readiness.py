@@ -240,21 +240,45 @@ def check_reconciliation(conn: sqlite3.Connection | None) -> dict[str, Any]:
 
 # ── Section 5: Broker readiness (read-only accessors + optional HTTP) ─────────
 def _probe_kill_switch(base_url: str, timeout: float) -> tuple[str, str | None]:
-    """Best-effort read of the running backend's kill-switch state via the
-    documented read-only endpoint. Returns (state, error). UNKNOWN if unreachable."""
+    """Read the RUNNING backend's kill-switch state. Returns (state, note).
+
+    Why this is an HTTP read and not an import: the switch lives in
+    ``app.adapters.live_kill_switch._engaged`` — a module-level, lock-guarded,
+    in-process variable that is NEVER persisted to disk or DB. Importing that
+    module from this script would instantiate a FRESH copy sitting at its
+    default-safe ``True``, so an in-process read would report ENGAGED regardless
+    of what the live process is actually doing. The only component that can
+    answer for the running backend is the running backend. When it is
+    unreachable (or --no-http) the honest answer is UNKNOWN — there is no
+    offline substitute, and guessing is not one.
+
+    The route populates ``killSwitchEngaged`` from the same ``is_engaged()`` the
+    engine's own mutation guard calls, and ``killSwitchReason`` from
+    ``is_broker_mutation_allowed()`` — so this is one hop from the source of truth.
+    """
     import urllib.request
     url = base_url.rstrip("/") + "/api/v1/live/readiness"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:  # read-only GET
             payload = json.loads(resp.read().decode("utf-8"))
-        engaged = payload.get("killSwitchEngaged")
-        if engaged is True:
-            return "ENGAGED", None
-        if engaged is False:
-            return "DISENGAGED", None
-        return UNKNOWN, "killSwitchEngaged absent in response"
     except Exception as exc:
         return UNKNOWN, f"backend unreachable ({type(exc).__name__})"
+
+    # The route returns {"status": "success", "data": {<verdict>}} — the flags live
+    # in the envelope BODY. Reading the envelope itself always yielded None, which
+    # is why this reported UNKNOWN against a perfectly healthy backend. Fall back to
+    # the top level so an un-enveloped response would still resolve.
+    body = payload.get("data")
+    if not isinstance(body, dict):
+        body = payload
+
+    engaged = body.get("killSwitchEngaged")
+    reason = body.get("killSwitchReason")
+    if engaged is True:
+        return "ENGAGED", reason
+    if engaged is False:
+        return "DISENGAGED", reason
+    return UNKNOWN, "killSwitchEngaged absent in response"
 
 
 def check_broker(base_url: str, use_http: bool, http_timeout: float) -> dict[str, Any]:
@@ -308,11 +332,13 @@ def check_broker(base_url: str, use_http: bool, http_timeout: float) -> dict[str
         facts["reconciliation_runtime_enabled"] = UNKNOWN
 
     # kill switch (in-process only → HTTP probe or UNKNOWN; INFO) ---------------
+    # The note carries the backend's own killSwitchReason on success (e.g. ALLOWED,
+    # KILL_SWITCH_NOT_DISENGAGED) and the failure cause otherwise.
     if use_http:
-        state, err = _probe_kill_switch(base_url, http_timeout)
+        state, note = _probe_kill_switch(base_url, http_timeout)
         facts["kill_switch"] = state
-        if err:
-            facts["kill_switch_note"] = err
+        if note:
+            facts["kill_switch_note"] = note
     else:
         facts["kill_switch"] = UNKNOWN
         facts["kill_switch_note"] = "--no-http (in-process state not queried)"
