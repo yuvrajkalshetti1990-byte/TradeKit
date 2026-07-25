@@ -103,6 +103,116 @@ def test_tool_never_writes_to_the_database():
         assert verb not in body.upper(), f"write verb {verb.strip()!r} in a read-only tool"
 
 
+# ── kill-switch probe ────────────────────────────────────────────────────────
+# The switch is app.adapters.live_kill_switch._engaged: a module-level, in-process,
+# NEVER-persisted variable. Only the running backend can answer for it, so the probe
+# is an HTTP read of /api/v1/live/readiness — whose flags sit inside the
+# {"status": ..., "data": {...}} envelope, not at the top level.
+
+def _load_tool_module():
+    """Import the script by path (it lives outside any package)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_plr_tool", _SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeResp:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture()
+def tool():
+    return _load_tool_module()
+
+
+def _probe_with(tool, payload: dict, monkeypatch) -> tuple[str, str | None]:
+    import json as _json
+    import urllib.request
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *a, **k: _FakeResp(_json.dumps(payload).encode()),
+    )
+    return tool._probe_kill_switch("http://127.0.0.1:8000", 1.0)
+
+
+def test_kill_switch_read_from_enveloped_response(tool, monkeypatch):
+    """The real shape: flags inside data{}. This is what used to return UNKNOWN."""
+    state, note = _probe_with(tool, {
+        "status": "success",
+        "data": {"killSwitchEngaged": False, "killSwitchReason": "ALLOWED"},
+    }, monkeypatch)
+    assert state == "DISENGAGED"
+    assert note == "ALLOWED"
+
+
+def test_kill_switch_engaged_is_reported(tool, monkeypatch):
+    state, note = _probe_with(tool, {
+        "status": "success",
+        "data": {"killSwitchEngaged": True,
+                 "killSwitchReason": "KILL_SWITCH_NOT_DISENGAGED"},
+    }, monkeypatch)
+    assert state == "ENGAGED"
+    assert note == "KILL_SWITCH_NOT_DISENGAGED"
+
+
+def test_kill_switch_falls_back_to_top_level(tool, monkeypatch):
+    """Defensive: an un-enveloped response must still resolve."""
+    state, _ = _probe_with(tool, {"killSwitchEngaged": False}, monkeypatch)
+    assert state == "DISENGAGED"
+
+
+def test_kill_switch_unknown_when_flag_genuinely_absent(tool, monkeypatch):
+    state, note = _probe_with(tool, {"status": "success", "data": {"liveReady": True}},
+                              monkeypatch)
+    assert state == "UNKNOWN"
+    assert "absent" in (note or "")
+
+
+def test_kill_switch_unknown_when_backend_unreachable(tool, monkeypatch):
+    """No offline substitute exists — it must stay UNKNOWN, never assume."""
+    import urllib.request
+
+    def _boom(*a, **k):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+    state, note = tool._probe_kill_switch("http://127.0.0.1:9", 0.5)
+    assert state == "UNKNOWN"
+    assert "unreachable" in (note or "")
+
+
+def test_kill_switch_never_imported_in_process(tool):
+    """Importing live_kill_switch here would read a fresh default-safe True and
+    misreport the running backend. The tool must not do it."""
+    src = _SCRIPT.read_text(encoding="utf-8")
+    assert "import live_kill_switch" not in src
+    assert "live_kill_switch import" not in src
+
+
+def test_kill_switch_stays_non_gating(tool):
+    """This fix must not change the readiness gate: kill switch is INFO only."""
+    src = _SCRIPT.read_text(encoding="utf-8")
+    # kill_switch must never feed `overall` / `reasons` in check_broker.
+    broker_fn = src.split("def check_broker(", 1)[1].split("\ndef ", 1)[0]
+    for line in broker_fn.splitlines():
+        if "kill_switch" in line:
+            assert "overall" not in line and "reasons.append" not in line, \
+                f"kill switch became gating: {line.strip()!r}"
+
+
 def test_deploy_pipeline_ships_and_invokes_the_tool():
     """The gate is only real if deploy.sh actually runs it and checks the exit code."""
     deploy_sh = _REPO_ROOT / "deploy" / "deploy.sh"
