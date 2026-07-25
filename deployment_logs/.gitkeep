@@ -1,0 +1,8 @@
+# Deployment readiness reports land here, written by deploy/deploy.sh:
+#
+#     deployment_logs/pre_live_readiness_YYYYMMDD_HHMMSS.log
+#
+# One file per deployment, each the full output of
+# pythonbackend/scripts/pre_live_readiness.py plus its --ci summary.
+# The reports themselves are git-ignored (operational artifacts, not source);
+# this file exists only so the directory ships with the repo.

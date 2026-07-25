@@ -124,5 +124,9 @@ pythonbackend/data/capture/
 # ── Parity report output (generated artifacts) ────────────────
 pythonbackend/parity/reports/
 
+# ── Deployment readiness reports (per-deploy artifacts; dir itself is tracked) ──
+deployment_logs/*
+!deployment_logs/.gitkeep
+
 # ── Graphify knowledge-graph output (generated; regenerate via /graphify) ──
 graphify-out/
