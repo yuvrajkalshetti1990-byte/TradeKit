@@ -44,6 +44,13 @@ FYERS_PIN = os.getenv("FYERS_PIN", "")
 ZERODHA_API_KEY = os.getenv("ZERODHA_API_KEY", "")
 ZERODHA_API_SECRET = os.getenv("ZERODHA_API_SECRET", "")
 ZERODHA_REDIRECT_URI = os.getenv("ZERODHA_REDIRECT_URI", "http://127.0.0.1:8000/auth/zerodha/callback")
+
+# AI Market Intelligence Engine (PR-8) — advisory-only LLM review layer.
+# Absent key -> app/ai_intel/llm/client.py degrades to rules-only mode
+# (guarded, never a crash — mirrors app/ai_analysis/mcp_client.py's pattern).
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+
+
 def update_env_file(updates: dict[str, str]):
     """Update .env file with new values and reload them."""
     env_path = BACKEND_ROOT / ".env"

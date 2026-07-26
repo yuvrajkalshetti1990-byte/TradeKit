@@ -89,6 +89,10 @@ pythonbackend/data/zerodha-token.json
 !pythonbackend/data/broker_registry.sample.json
 # Runtime-generated settings store (written by app at runtime; not source).
 pythonbackend/data/automation_settings.json
+# Same reasoning: AI Market Intelligence Engine's runtime settings store
+# (written by PUT /api/v1/ai-intel/settings; committing it would re-bake
+# whatever masterEnabled/indices state a dev machine happened to be in).
+pythonbackend/data/ai_settings.json
 # Runtime risk-config store (written by the Risk UI/API; machine-specific, not
 # source — committing it re-bakes dev-machine limits and shadows env in tests).
 pythonbackend/data/live_risk_config.json

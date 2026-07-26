@@ -1,0 +1,61 @@
+{
+  "underlyingValue": 24525.5,
+  "strikePrices": [24450, 24500, 24550],
+  "expiryDates": ["31-Jul-2026"],
+  "data": [
+    {
+      "strikePrice": 24450,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "lastPrice": 145.2,
+        "openPrice": 138.0,
+        "totalTradedVolume": 12000,
+        "impliedVolatility": 13.1,
+        "symbol": "NSE:NIFTY26731224450CE"
+      },
+      "PE": {
+        "lastPrice": 68.4,
+        "openPrice": 72.0,
+        "totalTradedVolume": 9000,
+        "impliedVolatility": 13.4,
+        "symbol": "NSE:NIFTY26731224450PE"
+      }
+    },
+    {
+      "strikePrice": 24500,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "lastPrice": 112.6,
+        "openPrice": 108.0,
+        "totalTradedVolume": 25000,
+        "impliedVolatility": 12.9,
+        "symbol": "NSE:NIFTY26731224500CE"
+      },
+      "PE": {
+        "lastPrice": 88.9,
+        "openPrice": 90.0,
+        "totalTradedVolume": 21000,
+        "impliedVolatility": 13.0,
+        "symbol": "NSE:NIFTY26731224500PE"
+      }
+    },
+    {
+      "strikePrice": 24550,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "lastPrice": 84.3,
+        "openPrice": 80.0,
+        "totalTradedVolume": 14000,
+        "impliedVolatility": 12.7,
+        "symbol": "NSE:NIFTY26731224550CE"
+      },
+      "PE": {
+        "lastPrice": 110.5,
+        "openPrice": 112.0,
+        "totalTradedVolume": 11000,
+        "impliedVolatility": 13.2,
+        "symbol": "NSE:NIFTY26731224550PE"
+      }
+    }
+  ]
+}

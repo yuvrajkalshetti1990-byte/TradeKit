@@ -18,6 +18,7 @@ import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 import QtpPanel from '@/components/QtpPanel';
+import AiIntelView from '@/components/ai-intel/AiIntelView';
 
 interface MtmScopedProtection {
   enabled: boolean;
@@ -101,7 +102,7 @@ function formatLastData(isoString: string | null | undefined): string {
 }
 
 export default function Home() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'validation'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'ai' | 'validation'>('dashboard');
   // Mount the mobile tree OR the desktop tree — never both. Previously both were
   // rendered and one was hidden with CSS, so every polling component ran twice.
   // null until mounted (no viewport on the server): render neither tree.
@@ -272,6 +273,16 @@ export default function Home() {
           }`}
       >
         📊 Charts
+      </button>
+      <button
+        onClick={() => setActiveTab('ai')}
+        title="AI Market Intelligence — advisory-only. Never auto-executed; the only action is a human clicking 'Use AI strikes', which posts through the existing manual strike-selection endpoint."
+        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'ai'
+            ? 'bg-blue-600 text-white'
+            : 'text-gray-300 hover:text-white hover:bg-gray-700'
+          }`}
+      >
+        🤖 AI
       </button>
       {/* Phase D (audit #19): /trades is the single trades surface — this is a
           navigation link, not a second in-page history view. */}
@@ -671,6 +682,12 @@ export default function Home() {
               {activeTab === 'charts' && (
                 <div className="animate-in fade-in zoom-in-95 duration-500">
                   <TradingChart />
+                </div>
+              )}
+
+              {activeTab === 'ai' && (
+                <div className="animate-in fade-in zoom-in-95 duration-500">
+                  <AiIntelView index={selectedIndex} />
                 </div>
               )}
 

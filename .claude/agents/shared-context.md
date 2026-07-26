@@ -14,6 +14,37 @@ blocked unless the user explicitly approves it separately and requires broker
 leg fills, partial-fill handling, order status reconciliation, and fill-based
 P&L.
 
+## AI Market Intelligence Engine (advisory subsystem)
+
+A separate, advisory-only subsystem lives under `pythonbackend/app/ai_intel/`
+(rules-decide/LLM-reviews architecture; baseline:
+`docs/AI_MARKET_INTELLIGENCE_ENGINE_DESIGN.md`). It is NOT part of the trading
+pipeline and must never be confused with it:
+
+- It never places, cancels, or modifies an order, and never calls a broker
+  adapter. It cannot mutate `strategy_state`, `trades`, or
+  `strike_selection_master` — its only writes are to its own `ai_*` tables
+  (`db/ai_models.py`).
+- Boundary is mechanically enforced: `app/ai_intel/safety.py::assert_advisory_boundary()`
+  (AST-scanned, deny-by-default allowlist) — a lint-level guarantee, not just
+  a convention. `tests/test_ai_import_boundary.py` fails the build on a
+  violation.
+- Master kill switch (`ai_settings.json::masterEnabled`, default **OFF** on a
+  fresh deploy) halts every AI job within one scheduler tick (~20s).
+- Run times (IST, sibling scheduler in `app/ai_intel/scheduler.py` — never
+  `auto_schedule.py`): 15:45 post-close (Stage E + Phase 0 pack), 17:30
+  conditional refinement, 09:05 NSE-cookie prewarm, 09:08:15 Phase 1
+  (pre-open, hard deadline 09:11:00), 09:15:00 ΔOI baseline capture,
+  09:18:15/09:21:15 (configurable) Phase 2 baseline, debounced event-driven
+  Phase-2 re-runs armed until 11:00, and 09:18–15:15 15-min zero-LLM-cost
+  timeline re-scores.
+- Every recommendation renders with an ADVISORY pill; the only action path is
+  a human clicking "Use AI strikes," which posts through the EXISTING manual
+  strike-selection endpoint — the AI code path itself never touches it.
+- Settings UI: Trading Platform Settings → "🤖 AI" tab. API surface:
+  `/api/v1/ai-intel/*` (settings, status, run/{phase}, today, predictions,
+  timeline, scoreboard).
+
 ## Sequential Agent Workflow
 
 Use task-size control before running agents. Do not run the full chain by

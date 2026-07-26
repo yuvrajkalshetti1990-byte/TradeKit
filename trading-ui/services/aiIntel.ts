@@ -1,0 +1,216 @@
+/** AI Market Intelligence Engine domain API surface (UI_ARCHITECTURE §2/§4).
+ * Advisory-only, read-only except the rate-limited manual re-run trigger.
+ * Never computes strategy state client-side (Architecture Law #1) — every
+ * field here is exactly what the backend already decided. */
+import { getJson, postJson } from "./http";
+
+export interface AiStrikeCandidate {
+  label: string;
+  role: string;
+  strike: number;
+  offset?: number;
+  rationale?: string;
+}
+
+export interface AiEvidenceClaim {
+  metric: string;
+  claimedValue: number | string | null;
+  note?: string | null;
+}
+
+export interface AiPrediction {
+  id: number;
+  tradingDate: string;
+  indexName: string;
+  phase: number;
+  runSeq: number;
+  triggerType: string;
+  status: string; // CREATED | READY | SUPERSEDED | EVALUATED | ARCHIVED | FAILED
+  isLatest: boolean;
+  direction: string; // UP | DOWN | FLAT | NO_TRADE
+  confidenceRaw: number | null;
+  confidenceCalibrated: number | null;
+  calibrationSource: string | null; // UNCALIBRATED | CALIBRATED
+  strategyRec: string | null;
+  strikesJson: AiStrikeCandidate[] | null;
+  entryWindow: string | null;
+  riskJson: Record<string, unknown> | null;
+  reasoning: string | null;
+  evidenceJson: AiEvidenceClaim[] | null;
+  degraded: boolean;
+  lateOpenMode: boolean;
+  llmDisagreement: boolean;
+  model: string | null;
+  promptVersion: string | null;
+  latencyMs: number | null;
+  createdAt: string | null;
+  actualOpenDirection?: string | null;
+  actualOpenMovePct?: number | null;
+  actualDayDirection?: string | null;
+  actualDayMovePct?: number | null;
+  directionHit?: number | null;
+  brier?: number | null;
+  evaluatedAt?: string | null;
+}
+
+export interface AiAgreementSlot {
+  label: string;
+  role: string;
+  aiStrike: number;
+  masterStrike: number | null;
+  agrees: boolean;
+}
+
+export interface AiAgreement {
+  available: boolean;
+  reason: string | null;
+  slots: AiAgreementSlot[];
+  masterSource?: string;
+  aiRecommendedLabels?: string[];
+}
+
+export interface AiPackMeta {
+  revision: number;
+  schemaVersion: string;
+  status: string;
+  checksum: string;
+  createdAt: string;
+  atmStrike: number;
+}
+
+export interface AiTodayResponse {
+  status: string;
+  data: {
+    tradingDate: string;
+    index: string;
+    predictions: { phase1: AiPrediction | null; phase2: AiPrediction | null };
+    packMeta: AiPackMeta | null;
+    agreement: AiAgreement;
+  };
+}
+
+export interface AiPredictionsResponse {
+  status: string;
+  data: { predictions: AiPrediction[]; page: number; pageSize: number; total: number };
+}
+
+export interface AiRunLogRow {
+  job: string;
+  status: string;
+  error: string | null;
+  duration_ms?: number | null;
+  created_at?: string;
+}
+
+export interface AiStatusResponse {
+  status: string;
+  data: {
+    masterEnabled: boolean;
+    indices: string[];
+    circuitBreaker: {
+      consecutiveFailures: number;
+      open: boolean;
+      openedAt: string | null;
+      lastReason: string | null;
+    };
+    scheduler: Record<string, unknown>;
+    recentRunLog: AiRunLogRow[];
+    rulesVersion: string;
+    promptVersions: Record<string, string>;
+  };
+}
+
+export function getAiToday(index: string) {
+  return getJson<AiTodayResponse>(`/api/v1/ai-intel/today?index=${encodeURIComponent(index)}`);
+}
+
+export function getAiPredictions(index: string, page = 1, pageSize = 20) {
+  return getJson<AiPredictionsResponse>(
+    `/api/v1/ai-intel/predictions?index=${encodeURIComponent(index)}&page=${page}&page_size=${pageSize}`,
+  );
+}
+
+export function getAiStatus() {
+  return getJson<AiStatusResponse>(`/api/v1/ai-intel/status`);
+}
+
+/** Manual re-run trigger. Rate-limited server-side (1/min/phase/index) — the
+ * backend returns 429 past the limit; components surface that, they never
+ * pre-empt it client-side. */
+export function triggerAiRun(phase: string, index: string) {
+  return postJson(`/api/v1/ai-intel/run/${phase}`, { index });
+}
+
+// ── PR-13: timeline + scoreboard ─────────────────────────────────────────────
+
+export interface AiTimelineRow {
+  id: number;
+  ts: string;
+  predictionId: number | null;
+  kind: string; // READY | SUPERSEDED | VERDICT | EVENT_TRIGGER | RESCORE_15M
+  direction: string | null;
+  confidenceCalibrated: number | null;
+  indexPrice: number | null;
+  drivers: Record<string, unknown> | null;
+}
+
+export interface AiTimelineResponse {
+  status: string;
+  data: { tradingDate: string; index: string; timeline: AiTimelineRow[] };
+}
+
+export interface AiCalibrationBin {
+  binLo: number;
+  binHi: number;
+  n: number;
+  avgPredicted: number | null;
+  hitRate: number | null;
+}
+
+export interface AiCalibrationReport {
+  source: string; // UNCALIBRATED | BINNED | ISOTONIC
+  n: number;
+  bins: AiCalibrationBin[];
+  brier: number | null;
+}
+
+export interface AiHitRateWindow {
+  n: number;
+  hitRate: number | null;
+}
+
+export interface AiTradeLinkPnl {
+  n: number;
+  totalPnl: number | null;
+}
+
+export interface AiWindowAdoptionGate {
+  eligible: boolean;
+  sessionsAvailable: number;
+  sessionsRequired: number;
+  reason: string | null;
+  criterionA: Record<string, unknown> | null;
+  criterionB: Record<string, unknown> | null;
+}
+
+export interface AiScoreboardResponse {
+  status: string;
+  data: {
+    index: string;
+    calibration: AiCalibrationReport;
+    hitRates: { "7d": AiHitRateWindow; "30d": AiHitRateWindow; "90d": AiHitRateWindow };
+    tradeLinkPnl: { FOLLOWED: AiTradeLinkPnl; DIVERGED: AiTradeLinkPnl; UNRELATED: AiTradeLinkPnl };
+    windowAdoptionGate: AiWindowAdoptionGate;
+    baselineTimingSegmentation: null;
+  };
+}
+
+export function getAiTimeline(index: string, date?: string) {
+  const qs = new URLSearchParams({ index });
+  if (date) qs.set("date", date);
+  return getJson<AiTimelineResponse>(`/api/v1/ai-intel/timeline?${qs.toString()}`);
+}
+
+export function getAiScoreboard(index: string) {
+  return getJson<AiScoreboardResponse>(`/api/v1/ai-intel/scoreboard?index=${encodeURIComponent(index)}`);
+}

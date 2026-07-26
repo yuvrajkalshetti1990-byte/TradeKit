@@ -1,0 +1,27 @@
+{
+  "version": "rules@1",
+  "changelog": [
+    {
+      "version": "rules@1",
+      "date": "2026-07-27",
+      "note": "Initial weights — PROVISIONAL and unvalidated (design §10-R13: 'hand-set weights and matrices encode designer bias and can silently rot'). Stage E (PR-6) tracks rules-only accuracy separately from published accuracy from day one; these weights are expected to be revisited once scored sessions accumulate, per a golden-set regression replay (M6) before any change ships. Do not treat these numbers as calibrated."
+    }
+  ],
+  "directionWeights": {
+    "maxPainPull": 0.4,
+    "pcrSignal": 0.3,
+    "regimeSignal": 0.3
+  },
+  "pcrBullishThreshold": 1.2,
+  "pcrBearishThreshold": 0.7,
+  "maxPainNormalizerPts": 200,
+  "flatBandProbability": 0.1,
+  "confidenceMax": 0.95,
+  "priceRegimeScores": {
+    "BULLISH": 1.0,
+    "SHORT COV": 0.5,
+    "SIDEWAYS": 0.0,
+    "DECAY": -0.5,
+    "BEARISH": -1.0
+  }
+}

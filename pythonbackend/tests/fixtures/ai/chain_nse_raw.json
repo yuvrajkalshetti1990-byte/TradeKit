@@ -1,0 +1,78 @@
+{
+  "expiryDates": ["31-Jul-2026"],
+  "underlyingValue": 24523.1,
+  "data": [
+    {
+      "strikePrice": 24450,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "openInterest": 210000,
+        "changeinOpenInterest": 15000,
+        "totalTradedVolume": 11500,
+        "impliedVolatility": 13.05,
+        "lastPrice": 144.8
+      },
+      "PE": {
+        "openInterest": 340000,
+        "changeinOpenInterest": -8000,
+        "totalTradedVolume": 8800,
+        "impliedVolatility": 13.35,
+        "lastPrice": 68.1
+      }
+    },
+    {
+      "strikePrice": 24500,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "openInterest": 480000,
+        "changeinOpenInterest": 32000,
+        "totalTradedVolume": 24500,
+        "impliedVolatility": 12.85,
+        "lastPrice": 112.2
+      },
+      "PE": {
+        "openInterest": 460000,
+        "changeinOpenInterest": 5000,
+        "totalTradedVolume": 20500,
+        "impliedVolatility": 12.95,
+        "lastPrice": 88.5
+      }
+    },
+    {
+      "strikePrice": 24550,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "openInterest": 260000,
+        "changeinOpenInterest": -4000,
+        "totalTradedVolume": 13800,
+        "impliedVolatility": 12.7,
+        "lastPrice": 84.0
+      },
+      "PE": {
+        "openInterest": 190000,
+        "changeinOpenInterest": 21000,
+        "totalTradedVolume": 10900,
+        "impliedVolatility": 13.15,
+        "lastPrice": 110.2
+      }
+    },
+    {
+      "strikePrice": 24600,
+      "expiryDate": "31-Jul-2026",
+      "CE": {
+        "openInterest": 700000,
+        "changeinOpenInterest": 51000,
+        "totalTradedVolume": 31000,
+        "impliedVolatility": 12.6,
+        "lastPrice": 62.0
+      },
+      "PE": {
+        "openInterest": 95000,
+        "changeinOpenInterest": 3000,
+        "totalTradedVolume": 5200,
+        "impliedVolatility": 13.5,
+        "lastPrice": 138.0
+      }
+    }
+  ]
+}
