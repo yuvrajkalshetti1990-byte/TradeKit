@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import BrokerRoutingSettings from './BrokerRoutingSettings';
 import AutomationSettings from './AutomationSettings';
 import RiskLimitsSettings from './RiskLimitsSettings';
+import AiSettingsPanel from './ai-intel/AiSettingsPanel';
 
 interface TradingSettingsModalProps {
   isOpen: boolean;
@@ -24,7 +25,7 @@ interface TradingSettingsModalProps {
 // see README "Environment Variables". These are set-once values; .env is the
 // documented authority (CLAUDE.md → Fyers Auth).
 const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) => {
-  const [activeTab, setActiveTab] = useState<'routing' | 'risk' | 'automation'>('routing');
+  const [activeTab, setActiveTab] = useState<'routing' | 'risk' | 'automation' | 'ai'>('routing');
 
   if (!isOpen) return null;
 
@@ -51,7 +52,8 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
               {[
                 { id: 'routing', label: '🔀 Broker Routing' },
                 { id: 'risk', label: '⚠️ Risk Limits' },
-                { id: 'automation', label: '⏱️ Automation' }
+                { id: 'automation', label: '⏱️ Automation' },
+                { id: 'ai', label: '🤖 AI' }
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -78,6 +80,9 @@ const TradingSettingsModal = ({ isOpen, onClose }: TradingSettingsModalProps) =>
 
             {/* Automation Tab */}
             {activeTab === 'automation' && <AutomationSettings />}
+
+            {/* AI Tab */}
+            {activeTab === 'ai' && <AiSettingsPanel />}
           </div>
         </div>
 

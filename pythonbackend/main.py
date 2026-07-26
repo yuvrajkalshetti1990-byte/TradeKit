@@ -42,6 +42,7 @@ from app.routes.market_session_routes import router as market_session_router
 from app.routes.market_quotes_routes import router as market_quotes_router
 from app.routes.backtest_routes import router as backtest_router
 from app.routes.automation_routes import router as automation_router
+from app.routes.ai_intel_routes import router as ai_intel_router
 
 
 from db.database import init_db
@@ -111,6 +112,17 @@ async def _startup_step(name: str, fn: Callable[[], Any]) -> Any:
         return None
 
 
+async def _ai_schema_step() -> None:
+    # AI Market Intelligence Engine (PR-1 / M0) — advisory-only subsystem.
+    # Creates the 8 additive `ai_*` tables; zero ALTER TABLE on existing tables.
+    # Deliberately applied HERE and not from db/database.py::init_db like
+    # apply_live_schema: db/database.py is FROZEN per project governance. Wrapped
+    # in _startup_step so a failed AI schema logs and boots anyway — the advisory
+    # engine must never block trading startup (design §12).
+    from db.ai_models import ensure_ai_tables
+    await ensure_ai_tables()
+
+
 async def _daily_reset_step() -> None:
     # LIVE-20 — daily source-of-truth reset. BEFORE any recovery scan or
     # reconciliation, archive prior-IST-session unresolved live_orders so yesterday's
@@ -166,6 +178,16 @@ def _order_poller_step() -> None:
     start_poller()
 
 
+def _ai_scheduler_step() -> None:
+    # AI Market Intelligence Engine (PR-6 / M1) — advisory-only post-close job
+    # (Stage E evaluation -> Phase 0 context-pack build). Started LAST among the
+    # scheduler/poller steps and wrapped in _startup_step: a failure here must
+    # never delay or block trading startup (design §9 — "the AI can never block
+    # trading startup"). Sibling of auto_schedule.py, never a modification of it.
+    from app.ai_intel.scheduler import start_scheduler as start_ai_scheduler
+    start_ai_scheduler()
+
+
 def _diagnostics_step() -> None:
     # SCOPE 3 — runtime configuration parity snapshot. Captures git SHA, config hash,
     # strategy hash, broker account, selected mode, and runtime versions at startup.
@@ -202,6 +224,7 @@ async def lifespan(app: FastAPI):
     # block boot — unchanged behavior).
     await init_db()
     await ensure_manual_trades_table()
+    await _startup_step("AI_SCHEMA_STARTUP", _ai_schema_step)
     # Token auto-refresh FIRST: everything below (reconciliation, recovery,
     # scheduler) talks to the broker, and both 2026-07-10/07-13 market opens
     # died on an expired token. With a stored refresh_token + FYERS_PIN this
@@ -216,6 +239,7 @@ async def lifespan(app: FastAPI):
     await _startup_step("LIVE_ORDER_POLLER_STARTUP", _order_poller_step)
     await _startup_step("RUNTIME_DIAGNOSTICS_STARTUP", _diagnostics_step)
     await _startup_step("SYMBOL_MASTER_FRESHNESS", _symbol_master_freshness_step)
+    await _startup_step("AI_SCHEDULER_STARTUP", _ai_scheduler_step)
     yield
     # Shutdown: stop the scheduler + poller cleanly.
     try:
@@ -226,6 +250,11 @@ async def lifespan(app: FastAPI):
     try:
         from app.services.live_order_poller import stop_poller
         await stop_poller()
+    except Exception:
+        pass
+    try:
+        from app.ai_intel.scheduler import stop_scheduler as stop_ai_scheduler
+        await stop_ai_scheduler()
     except Exception:
         pass
 
@@ -280,6 +309,7 @@ ROUTERS: list[tuple[Any, dict[str, Any]]] = [
     (market_quotes_router, {}),
     (backtest_router, {}),
     (automation_router, {}),
+    (ai_intel_router, {}),
 ]
 for _router, _kwargs in ROUTERS:
     app.include_router(_router, **_kwargs)
