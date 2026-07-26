@@ -54,6 +54,7 @@ def _seed_full_config() -> StrategyConfig:
     cfg.risk.max_daily_loss = 77777.0
     cfg.risk.max_consecutive_losses = 9
     # Strategy-owned baseline we will partially change.
+    cfg.long.enabled = False
     cfg.short.start_time = "09:15"
     cfg.short.lots = 4
     return cfg
