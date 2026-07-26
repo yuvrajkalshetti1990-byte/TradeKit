@@ -164,7 +164,7 @@ def is_market_day(index: str, now: datetime) -> bool:
     delegating alias for compatibility.
     """
     try:
-        state = compute_session_state(index, now).get("state")
+        state = compute_session_state(index, now).get("sessionState")
         if state == "HOLIDAY":
             return False
         return True
