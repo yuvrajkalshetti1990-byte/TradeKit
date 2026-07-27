@@ -9,6 +9,7 @@ import OngoingTradesTable from './OngoingTradesTable';
 import ValidationDashboard from './ValidationDashboard';
 import SystemHealthPanel from './SystemHealthPanel';
 import TradingChart from './TradingChart';
+import AiIntelView from './ai-intel/AiIntelView';
 
 const MobileTradingDashboard = () => {
   // Selected Mode is routing authority — read from the single /live/execution-mode
@@ -17,7 +18,11 @@ const MobileTradingDashboard = () => {
   // Phase E (audit #21/#22): mobile gains the Manual PAPER trades table and the
   // Validation surface — every P1/P2 capability reachable on a phone. Providers
   // are subscriber-gated, so the added tabs poll only while open.
-  const [activeTab, setActiveTab] = useState<'strikes' | 'account' | 'manual' | 'chart' | 'validation'>('strikes');
+  // 'ai' is present here as well as in the desktop page.tsx ON PURPOSE: page.tsx
+  // mounts EITHER this tree or the desktop one (never both — that was the
+  // double-mount bug), so a tab added only to page.tsx is invisible on a phone.
+  // That is exactly what happened when the AI view shipped.
+  const [activeTab, setActiveTab] = useState<'strikes' | 'account' | 'manual' | 'chart' | 'validation' | 'ai'>('strikes');
   const { selectedIndex } = useSelectedIndex();
   const strategyStatus = useStrategyStatus() as { engineRunning?: boolean } | null;
   const { mtm, refreshMtm } = useMtmSummary();
@@ -38,18 +43,26 @@ const MobileTradingDashboard = () => {
     // no `lg:hidden` guard needed; CSS-hiding is what caused the double-mount.
     <div>
       {/* Mobile Tab Navigation */}
-      <div className="flex mb-3 bg-gray-800 rounded-lg p-1">
+      {/* flex-wrap + a per-button min width: with six tabs, a single non-wrapping
+          row truncates labels on a ~375px phone. Wrapping to two rows keeps every
+          tab VISIBLE and legible — deliberately not `overflow-x-auto`, which would
+          push the last tab off-screen and reproduce the very bug this fixes. */}
+      <div className="flex flex-wrap gap-1 mb-3 bg-gray-800 rounded-lg p-1">
         {([
           { id: 'strikes', label: '📊 Strikes', on: 'bg-blue-600' },
           { id: 'account', label: '💼 Acct', on: 'bg-green-600' },
           { id: 'manual', label: '📝 Manual', on: 'bg-amber-600' },
           { id: 'chart', label: '📈 Chart', on: 'bg-purple-600' },
           { id: 'validation', label: '⚖️ Valid', on: 'bg-red-600' },
+          { id: 'ai', label: '🤖 AI', on: 'bg-blue-600' },
         ] as const).map((t) => (
           <button
             key={t.id}
             onClick={() => setActiveTab(t.id)}
-            className={`flex-1 px-1 py-2 text-xs font-medium rounded-md transition-colors ${
+            title={t.id === 'ai'
+              ? "AI Market Intelligence — advisory-only. Never auto-executed."
+              : undefined}
+            className={`flex-1 min-w-[68px] whitespace-nowrap px-1 py-2 text-xs font-medium rounded-md transition-colors ${
               activeTab === t.id ? `${t.on} text-white` : 'text-gray-300 hover:text-white hover:bg-gray-700'
             }`}
           >
@@ -117,6 +130,13 @@ const MobileTradingDashboard = () => {
           <div className="h-full overflow-y-auto space-y-4">
             <ValidationDashboard indexName={selectedIndex} />
             <SystemHealthPanel indexName={selectedIndex} />
+          </div>
+        ) : activeTab === 'ai' ? (
+          // Scroll wrapper like the validation tab: AiIntelView is a long stack
+          // (today cards -> agreement -> run status -> chart -> history ->
+          // scoreboard) that cannot fit a phone viewport unscrolled.
+          <div className="h-full overflow-y-auto">
+            <AiIntelView index={selectedIndex} />
           </div>
         ) : (
           <TradingChart className="h-full" />
