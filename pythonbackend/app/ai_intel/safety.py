@@ -81,6 +81,13 @@ ALLOWED_LOCAL_IMPORT_PREFIXES: tuple[str, ...] = (
     "app.routes.auto_strike_routes",      # ladder math helpers (read-only reuse)
     "app.services.strike_selection_master",  # get_current() — read only
     "app.services.ai_settings",           # own settings (PR-2)
+    # Own credential store. Same class as ai_settings: a file-backed
+    # settings/secret reader with no execution, broker, order or trading-state
+    # surface whatsoever. The LLM provider layer needs it to resolve the
+    # selected provider's API key at call time (so a key saved in the UI works
+    # without a restart). Added deliberately — this list is deny-by-default and
+    # every entry is a reviewable decision, per this module's docstring.
+    "app.services.ai_credentials",
     "app.middleware.api_auth",            # mounted automatically; not a boundary risk
     # Function-level carve-out (PR-5): align_and_build_straddle is a pure,
     # side-effect-free function (list-in/list-out, no adapter/DB calls) that

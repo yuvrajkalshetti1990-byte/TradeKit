@@ -81,27 +81,24 @@ def normalize_provider(provider: str | None) -> str:
 def is_provider_configured(provider: str | None) -> bool:
     """True iff this provider has the credential/endpoint it needs.
 
+    Resolves through app.services.ai_credentials, so a key saved from the
+    Settings UI counts immediately — no `.env` edit and no process restart.
+    The environment variable remains the fallback (how a fresh box bootstraps).
+
     Ollama is self-hosted and needs no API key — only a reachable base URL,
-    which always has a default. It is therefore always 'configured'; whether
-    it is actually RUNNING surfaces as a call failure, handled by the same
-    retry/degrade path as any other provider outage (we deliberately do not
-    probe it here — a health check on every availability test would add a
-    network round trip to a hot path).
+    which always has a default. It is therefore configured whenever a URL is
+    set; whether it is actually RUNNING surfaces as a call failure, handled by
+    the same retry/degrade path as any other provider outage (deliberately not
+    probed here — a health check on every availability test would put a network
+    round trip on a hot path).
     """
-    # Imported as a MODULE (not `from app.config import X`) so a value patched
-    # at runtime/in tests is observed — a module-level `from ... import` would
-    # bind the value once at import time and silently ignore later changes.
-    from app import config
+    from app.services import ai_credentials as creds
 
     p = normalize_provider(provider)
-    if p == "ANTHROPIC":
-        return bool(getattr(config, "ANTHROPIC_API_KEY", ""))
-    if p == "OPENAI":
-        return bool(getattr(config, "OPENAI_API_KEY", ""))
-    if p == "GEMINI":
-        return bool(getattr(config, "GEMINI_API_KEY", ""))
     if p == "OLLAMA":
-        return bool(getattr(config, "OLLAMA_BASE_URL", ""))
+        return bool(creds.get_ollama_base_url())
+    if p in creds.PROVIDER_ENV_VARS:
+        return bool(creds.get_secret(p))
     return False
 
 
@@ -127,12 +124,12 @@ def resolve_model(provider: str | None, phase: str, settings: dict[str, Any] | N
 # ── Per-provider calls: one JSON POST each ─────────────────────────────────
 
 async def _call_anthropic(model: str, system_prompt: str, user_message: str, timeout: float) -> str:
-    from app import config
+    from app.services import ai_credentials as creds
     async with httpx.AsyncClient(timeout=timeout) as http:
         resp = await http.post(
             "https://api.anthropic.com/v1/messages",
             headers={
-                "x-api-key": config.ANTHROPIC_API_KEY,
+                "x-api-key": creds.get_secret("ANTHROPIC"),
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },
@@ -147,12 +144,12 @@ async def _call_anthropic(model: str, system_prompt: str, user_message: str, tim
 
 
 async def _call_openai(model: str, system_prompt: str, user_message: str, timeout: float) -> str:
-    from app import config
+    from app.services import ai_credentials as creds
     async with httpx.AsyncClient(timeout=timeout) as http:
         resp = await http.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
-                "Authorization": f"Bearer {config.OPENAI_API_KEY}",
+                "Authorization": f"Bearer {creds.get_secret('OPENAI')}",
                 "content-type": "application/json",
             },
             json={
@@ -168,12 +165,12 @@ async def _call_openai(model: str, system_prompt: str, user_message: str, timeou
 
 
 async def _call_gemini(model: str, system_prompt: str, user_message: str, timeout: float) -> str:
-    from app import config
+    from app.services import ai_credentials as creds
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     async with httpx.AsyncClient(timeout=timeout) as http:
         resp = await http.post(
             url,
-            params={"key": config.GEMINI_API_KEY},
+            params={"key": creds.get_secret("GEMINI")},
             headers={"content-type": "application/json"},
             json={
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -190,8 +187,8 @@ async def _call_gemini(model: str, system_prompt: str, user_message: str, timeou
 async def _call_ollama(model: str, system_prompt: str, user_message: str, timeout: float) -> str:
     """Self-hosted, no API key. Streaming is disabled so the response is a
     single JSON object rather than an NDJSON stream."""
-    from app import config
-    base = str(config.OLLAMA_BASE_URL).rstrip("/")
+    from app.services import ai_credentials as creds
+    base = str(creds.get_ollama_base_url()).rstrip("/")
     async with httpx.AsyncClient(timeout=timeout) as http:
         resp = await http.post(
             f"{base}/api/chat",

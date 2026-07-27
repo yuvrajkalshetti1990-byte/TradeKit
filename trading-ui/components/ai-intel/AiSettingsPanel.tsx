@@ -18,6 +18,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePolling } from '@/hooks/usePolling';
 import { getJson, putJson } from '@/services/http';
+import AiApiKeysSection from './AiApiKeysSection';
 
 interface AiSettings {
   masterEnabled: boolean;
@@ -343,6 +344,11 @@ export default function AiSettingsPanel() {
           <span className="text-gray-500 text-xs">hide recommendations below this confidence</span>
         </div>
       </div>
+
+      {/* API Keys — sits directly under the provider selector so the choice and
+          its credential are managed together. Owns its own fetch/save cycle:
+          secrets must never pass through this panel's settings payload. */}
+      <AiApiKeysSection />
 
       {/* History + comparisons */}
       <div className="bg-[#111827] border border-gray-700 rounded-lg p-4 space-y-3">

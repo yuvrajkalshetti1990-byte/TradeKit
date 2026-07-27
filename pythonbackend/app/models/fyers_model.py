@@ -336,7 +336,25 @@ _oc_cache = {}
 _oc_cache_expiry = 30 # seconds
 
 def fetch_fyers_option_chain(spot_price, count=5):
-    """Fetch option chain with caching"""
+    """Fetch option chain with caching.
+
+    `count` is Fyers' `strikecount` — strikes per side of ATM. Verified against
+    the live API: 5 -> 15 rows, 20 -> 41 unique strikes, 50 -> 101 unique
+    strikes. Max Pain is a full-chain argmin by definition (design §4.5), so
+    callers that compute it pass a wide count; the default stays 5 so existing
+    callers are unaffected.
+
+    OPEN INTEREST: the raw Fyers v3 `optionchain` response DOES carry `oi`,
+    `oich` (change vs previous close) and `prev_oi` per leg — verified against
+    the live API 2026-07-27. This wrapper previously discarded all three, which
+    is why the AI engine believed OI was NSE-only and depended on scraping
+    nseindia.com for PCR and Max Pain. They are now preserved.
+
+    The raw response carries NO implied-volatility field, so `impliedVolatility`
+    is emitted as None. That is not a gap: `chain_features.compute_atm_iv`
+    deliberately derives IV by Black-Scholes inversion from the traded LTP
+    rather than trusting a provider-reported value.
+    """
     cache_key = f"{spot_price}_{count}"
     now = time.time()
     
@@ -401,12 +419,17 @@ def fetch_fyers_option_chain(spot_price, count=5):
                         y, m = match_m.groups()
                         expiry_date = f"30-{months_map.get(m, m)}-20{y}"
 
-                # Fill standard fields
+                # Fill standard fields. Key names mirror the NSE option-chain
+                # schema so both sources normalize through one code path
+                # (chain_features.normalize_*): openInterest / changeinOpenInterest.
                 standard_opt = {
                     "lastPrice": opt.get("ltp"),
                     "openPrice": opt.get("open"),
                     "totalTradedVolume": opt.get("volume"),
                     "impliedVolatility": opt.get("iv"),
+                    "openInterest": opt.get("oi"),
+                    "changeinOpenInterest": opt.get("oich"),
+                    "previousOpenInterest": opt.get("prev_oi"),
                     "symbol": symbol
                 }
                 

@@ -5,20 +5,22 @@ stored the previous day, PCR (OI and volume), Max Pain (full-chain scan —
 cheap, done once here even if the stored pack is windowed), ATM IV via
 existing calc_implied_volatility, Greeks via existing calc_delta."
 
-IMPORTANT data-source finding (documented, not silently worked around per
-CLAUDE.md §Non-negotiable Rules — no undocumented fallback logic): the
-design's cited Fyers source, `fyers_model.fetch_fyers_option_chain`, does NOT
-surface open interest at all — its reformatting keeps only lastPrice,
-openPrice, totalTradedVolume, impliedVolatility, symbol (verified by reading
-the function; PR-4 modifies nothing in fyers_model.py, so this cannot be
-fixed there without exceeding this PR's declared scope). Every OI-dependent
-feature (ΔOI, PCR-by-OI, Max Pain) is therefore only computable when an NSE
-chain snapshot (`market_model.fetch_nifty_chain`, which DOES carry
-openInterest/changeinOpenInterest per NSE's public schema) is also available.
-This module normalizes BOTH shapes into one common per-strike record so a
-caller (context_builder.py, PR-5) can merge them — Fyers for low-latency
-LTP/IV, NSE for OI — and degrades OI-dependent fields to None with the source
-tagged, rather than fabricating a number, when only Fyers data exists.
+DATA-SOURCE HISTORY (kept because it explains the shape of this module):
+PR-4 recorded that `fyers_model.fetch_fyers_option_chain` surfaced no open
+interest, which made every OI-dependent feature (ΔOI, PCR-by-OI, Max Pain)
+depend on scraping NSE. That was a limitation of the WRAPPER, not of Fyers:
+the raw v3 `optionchain` response carries `oi`, `oich` and `prev_oi` per leg
+(verified against the live API 2026-07-27). The wrapper now preserves them.
+
+Consequence: the authenticated broker is the PRIMARY chain source and NSE is
+a fallback only. This matters operationally — NSE blocks datacenter IPs, and
+on the production VPS `fetch_nifty_chain()` returns an HTML block page, so an
+NSE-primary design silently lost PCR and Max Pain (2 of the 3 direction
+components) in production while looking healthy.
+
+This module still normalizes BOTH shapes into one common per-strike record so
+either source, or a merge of the two, flows through identical downstream code.
+Missing fields still degrade to None with the source tagged, never fabricated.
 
 All compute_* functions are pure — no fetching, no network (PR-4's AC).
 """
@@ -38,8 +40,12 @@ def _empty_leg() -> dict[str, float | None]:
 
 def normalize_fyers_chain(result: dict[str, Any] | None) -> list[dict[str, Any]]:
     """`fyers_model.fetch_fyers_option_chain()`'s already-reformatted return
-    shape -> common per-strike records. NEVER carries OI (see module
-    docstring) — ce/pe "oi" and "oi_chg" are always None from this source."""
+    shape -> common per-strike records.
+
+    Now carries OI: the wrapper emits openInterest/changeinOpenInterest using
+    the same key names as NSE, so this and normalize_nse_chain differ only in
+    which provider produced the dict. A leg genuinely missing OI still yields
+    None (never 0 — a fabricated zero would silently skew PCR and Max Pain)."""
     if not result or not isinstance(result.get("data"), list):
         return []
     rows: list[dict[str, Any]] = []
@@ -49,10 +55,14 @@ def normalize_fyers_chain(result: dict[str, Any] | None) -> list[dict[str, Any]]
             continue
         ce_raw, pe_raw = row.get("CE") or {}, row.get("PE") or {}
         ce = _empty_leg()
+        ce["oi"] = ce_raw.get("openInterest")
+        ce["oi_chg"] = ce_raw.get("changeinOpenInterest")
         ce["volume"] = ce_raw.get("totalTradedVolume")
         ce["iv"] = ce_raw.get("impliedVolatility")
         ce["ltp"] = ce_raw.get("lastPrice")
         pe = _empty_leg()
+        pe["oi"] = pe_raw.get("openInterest")
+        pe["oi_chg"] = pe_raw.get("changeinOpenInterest")
         pe["volume"] = pe_raw.get("totalTradedVolume")
         pe["iv"] = pe_raw.get("impliedVolatility")
         pe["ltp"] = pe_raw.get("lastPrice")
@@ -92,28 +102,42 @@ def normalize_nse_chain(records: dict[str, Any] | None) -> list[dict[str, Any]]:
 def merge_chain_sources(
     fyers_rows: list[dict[str, Any]], nse_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Merge by strike: Fyers values win for ltp/volume/iv (live, low-latency);
-    NSE supplies oi/oi_chg (the only source that has them). A strike present
-    in only one source keeps that source's values (missing fields stay None)."""
+    """Merge by strike, BROKER-PRIMARY.
+
+    Inverted from the original NSE-primary merge now that Fyers carries OI:
+    the authenticated broker is the base, and NSE only FILLS FIELDS THE BROKER
+    LEFT NULL (in practice `iv`, which the Fyers chain never returns). NSE
+    never overwrites a broker value.
+
+    Why the direction matters: NSE blocks datacenter IPs, so on production
+    `nse_rows` is routinely empty. With NSE as the base, an empty NSE response
+    used to strip the OI-bearing rows out of the merge; broker-primary makes
+    an absent NSE a genuine no-op instead of a data loss.
+
+    A strike present in only one source keeps that source's values. Missing
+    fields stay None — never fabricated."""
     by_strike: dict[float, dict[str, Any]] = {}
-    for row in nse_rows:
+    for row in fyers_rows:
         by_strike[row["strike"]] = {
             "strike": row["strike"], "ce": dict(row["ce"]), "pe": dict(row["pe"]),
-            "source": "NSE",
+            "source": "FYERS",
         }
-    for row in fyers_rows:
+    for row in nse_rows:
         existing = by_strike.get(row["strike"])
         if existing is None:
             by_strike[row["strike"]] = {
                 "strike": row["strike"], "ce": dict(row["ce"]), "pe": dict(row["pe"]),
-                "source": "FYERS",
+                "source": "NSE",
             }
             continue
+        filled = False
         for leg in ("ce", "pe"):
-            for k in ("ltp", "volume", "iv"):
-                if row[leg].get(k) is not None:
+            for k in ("oi", "oi_chg", "volume", "iv", "ltp"):
+                if existing[leg].get(k) is None and row[leg].get(k) is not None:
                     existing[leg][k] = row[leg][k]
-        existing["source"] = "MERGED"
+                    filled = True
+        if filled:
+            existing["source"] = "MERGED"
     return [by_strike[s] for s in sorted(by_strike)]
 
 

@@ -67,11 +67,29 @@ async def get_status() -> dict[str, Any]:
     recent_runs = await get_run_log(today)
     params = load_rule_params()
 
+    # Readiness must validate the SELECTED provider against what is actually
+    # configured — a green engine with an unconfigured provider silently
+    # publishes rules-only, which is exactly the failure this surfaces.
+    from app.ai_intel.llm import providers as llm_providers
+    from app.services import ai_credentials as creds
+    selected_provider = llm_providers.normalize_provider(settings.get("llmProvider"))
+    provider_status = creds.get_status(selected_provider).to_dict()
+    llm_ready = llm_providers.is_provider_configured(selected_provider)
+
     return {
         "status": "success",
         "data": {
             "masterEnabled": settings.get("masterEnabled", False),
             "indices": settings.get("indices", []),
+            "llmProvider": selected_provider,
+            "llmReady": llm_ready,
+            "llmCredential": provider_status,
+            # Honest single-line reason the UI can render verbatim.
+            "llmReadyReason": (
+                None if llm_ready else
+                f"{selected_provider} is selected but has no credential configured — "
+                f"predictions will publish rules-only (degraded)."
+            ),
             "circuitBreaker": safety.get_circuit_state(),
             "scheduler": scheduler_status(),
             "recentRunLog": recent_runs,
@@ -285,6 +303,58 @@ async def get_predictions(
             "page": page, "pageSize": page_size, "total": total,
         },
     }
+
+
+@router.get("/credentials")
+async def get_credentials() -> dict[str, Any]:
+    """Per-provider credential STATUS. Deliberately returns no secret values —
+    only configured yes/no, where it came from (STORE/ENV), and a masked hint
+    so an operator can tell WHICH key is set without it being readable."""
+    from app.services import ai_credentials as creds
+
+    settings = ais.load_settings()
+    selected = str(settings.get("llmProvider") or "ANTHROPIC").upper()
+    statuses = creds.get_all_statuses()
+    selected_status = next((s for s in statuses if s["provider"] == selected), None)
+    return {
+        "status": "success",
+        "data": {
+            "selectedProvider": selected,
+            "selectedProviderConfigured": bool(selected_status and selected_status["configured"]),
+            "providers": statuses,
+        },
+    }
+
+
+@router.put("/credentials/{provider}")
+async def put_credential(provider: str, payload: dict[str, Any] = Body(...)) -> Any:
+    """Add or update one provider's credential (or Ollama's base URL).
+
+    The value is written to the server-side store and is never echoed back —
+    the response is the same masked status shape as GET."""
+    from app.services import ai_credentials as creds
+    try:
+        status = creds.set_secret(provider, str((payload or {}).get("value", "")))
+    except creds.InvalidCredential as exc:
+        return JSONResponse(status_code=422, content={
+            "status": "error", "code": "INVALID_CREDENTIAL", "message": str(exc),
+        })
+    return {"status": "success", "data": status.to_dict()}
+
+
+@router.delete("/credentials/{provider}")
+async def delete_credential(provider: str) -> Any:
+    """Remove the STORED credential. Cannot unset an environment variable — if
+    the provider is also configured via .env the response will honestly report
+    source=ENV and configured=true rather than implying it was fully cleared."""
+    from app.services import ai_credentials as creds
+    try:
+        status = creds.remove_secret(provider)
+    except creds.InvalidCredential as exc:
+        return JSONResponse(status_code=422, content={
+            "status": "error", "code": "INVALID_CREDENTIAL", "message": str(exc),
+        })
+    return {"status": "success", "data": status.to_dict()}
 
 
 @router.get("/timeline")

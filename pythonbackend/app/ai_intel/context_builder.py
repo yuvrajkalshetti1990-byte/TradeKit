@@ -34,13 +34,18 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 
 from app.ai_intel.features import chain_features as cf
 from app.ai_intel.features import price_features as pf
 from app.ai_intel.features import regime_features as rf
 from app.ai_intel import window as win
-from app.strategy.data_engine import align_and_build_straddle, build_fyers_symbol
+# NOTE: align_and_build_straddle / build_fyers_symbol are no longer imported.
+# They were needed only to roll the ATM option's intraday history into a daily
+# straddle series; the daily series now comes from the underlying index, so
+# this module no longer reaches into data_engine at all. (aggregate_daily_bars
+# below is retained — it is still exercised directly and by its own tests.)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,51 @@ IV_RANK_MIN_SESSIONS = 60      # design §4.1 point 3: cold-start threshold
 IV_RANK_TRAILING_SESSIONS = 252
 VIX_PERCENTILE_TRAILING_SESSIONS = 60  # design §4.5: "60-day 80th percentile"
 DEFAULT_PROFILE_PRICE_STEP = 5.0
+
+# Fyers strikes-per-side for the pack's chain snapshot. Verified live: 50 ->
+# 101 unique strikes, which is a genuine full chain for Max Pain (design §4.5).
+FULL_CHAIN_STRIKECOUNT = 50
+
+# Daily-bar acquisition. `resolution="D"` was previously called "an unverified
+# resolution string" and avoided; it is now VERIFIED against the live Fyers API
+# (2026-07-27: NSE:NIFTY50-INDEX, 90-day range -> 62 daily OHLCV bars), so the
+# roll-up-from-intraday workaround is no longer needed for the index series.
+DAILY_RESOLUTION = "D"
+# 90 calendar days ~= 62 sessions: comfortably covers ATR(14) + 20 gap records
+# with slack for holidays, without pulling a year of bars on every build.
+DAILY_HISTORY_LOOKBACK_DAYS = 90
+
+# Underlying-index history symbols. Kept explicit rather than derived: a wrong
+# guess here silently produces a plausible-but-wrong daily series. Only symbols
+# actually verified against the API belong here — NIFTY is verified; the others
+# stay absent (the caller degrades honestly and logs) until confirmed, matching
+# evaluator.py's existing NIFTY-only stance for index scoring.
+INDEX_HISTORY_SYMBOLS: dict[str, str] = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+}
+
+
+def index_history_symbol(index_name: str) -> str | None:
+    return INDEX_HISTORY_SYMBOLS.get((index_name or "").upper())
+
+
+def _normalize_daily_bars(raw_bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fyers history rows -> the {date,open,high,low,close,volume} shape the
+    price/regime feature functions expect, with `date` as a plain YYYY-MM-DD.
+
+    Fyers returns an ISO timestamp (e.g. '2026-07-27T05:30:00+05:30'); the
+    feature layer compares `date` against `trading_date` strings, so the time
+    component must be dropped or every comparison silently fails."""
+    out: list[dict[str, Any]] = []
+    for b in raw_bars:
+        day = str(b.get("date", ""))[:10]
+        if not day:
+            continue
+        out.append({
+            "date": day, "open": b.get("open"), "high": b.get("high"),
+            "low": b.get("low"), "close": b.get("close"), "volume": b.get("volume", 0) or 0,
+        })
+    return out
 
 
 # ── Daily-bar aggregation (new, non-Pine-overlapping) ───────────────────────
@@ -394,11 +444,27 @@ async def fetch_and_build_context_pack(
 
     strike_step = win.strike_step_for_index(index_name)
 
-    fyers_raw = await _safe_call("fyers_chain", _to_thread_call(fetch_fyers_option_chain, spot_price))
-    nse_raw = await _safe_call("nse_chain", fetch_nifty_chain())
+    # Broker-primary chain. FULL_CHAIN_STRIKECOUNT (not the wrapper's default 5)
+    # because Max Pain is a full-chain argmin by definition (design §4.5) — a
+    # 5-strike window would silently mis-locate the minimum.
+    fyers_raw = await _safe_call(
+        "fyers_chain", _to_thread_call(fetch_fyers_option_chain, spot_price, FULL_CHAIN_STRIKECOUNT),
+    )
     fyers_rows = cf.normalize_fyers_chain(fyers_raw)
-    nse_rows = cf.normalize_nse_chain(nse_raw)
+    # NSE is now a FALLBACK, and is only attempted when the broker chain came
+    # back unusable. It is blocked outright from datacenter IPs (production
+    # returns an HTML block page), so calling it unconditionally just spent a
+    # 10s timeout on every pack build for nothing.
+    nse_rows: list[dict[str, Any]] = []
+    if not fyers_rows:
+        logger.warning("AI_CHAIN_BROKER_EMPTY_TRYING_NSE_FALLBACK | index=%s", index_name)
+        nse_raw = await _safe_call("nse_chain", fetch_nifty_chain())
+        nse_rows = cf.normalize_nse_chain(nse_raw)
     chain = cf.merge_chain_sources(fyers_rows, nse_rows)
+    logger.info(
+        "AI_CHAIN_SOURCED | index=%s | strikes=%d | broker_rows=%d | nse_fallback_rows=%d",
+        index_name, len(chain), len(fyers_rows), len(nse_rows),
+    )
 
     prev_pack = await _safe_call(
         "prev_pack", get_latest_context_pack(_previous_trading_date(trading_date), index_name),
@@ -414,18 +480,63 @@ async def fetch_and_build_context_pack(
         except Exception as exc:
             logger.warning("AI_CONTEXT_BUILD_PREV_PACK_PARSE_FAILED | error=%s", exc)
 
-    atm_ce_sym = build_fyers_symbol(index_name, atm_strike, "CE", expiry_yy, expiry_mm, expiry_dd)
-    atm_pe_sym = build_fyers_symbol(index_name, atm_strike, "PE", expiry_yy, expiry_mm, expiry_dd)
-    ce_history = await _safe_call("ce_history", fetch_symbol_history(atm_ce_sym, resolution="1")) or []
-    pe_history = await _safe_call("pe_history", fetch_symbol_history(atm_pe_sym, resolution="1")) or []
-    straddle_intraday, _failed = align_and_build_straddle(ce_history, pe_history, label=index_name)
-    daily_ohlc = aggregate_daily_bars(straddle_intraday)
-    straddle_candles_for_regime = daily_ohlc  # design §4.1 point 5: "daily series"
-
+    # ── Daily series: the UNDERLYING INDEX, not the ATM straddle ─────────────
+    #
+    # Corrected 2026-07-27. These bars feed prevDay OHLC, gap history, daily
+    # ATR, the volume profile and the daily indicator regime. They were built
+    # from the ATM straddle's own premium history, which is the wrong
+    # instrument for all five:
+    #
+    #  1. Theta contaminates it. Straddle premium decays toward expiry
+    #     regardless of direction, so "daily ATR" measured decay + vol rather
+    #     than the index's actual range.
+    #  2. It is structurally impossible. A weekly contract has existed for
+    #     days, so a 15-bar ATR / 14-bar regime can never be satisfied, and the
+    #     series breaks across expiries. Observed in production: exactly ONE
+    #     daily bar, so atrContext/regime/prevDayPrice were permanently None
+    #     and the direction score lost its regime component every single day.
+    #  3. A "gap" on an option premium is a decay artifact; on the index it is
+    #     a real, tradeable overnight gap — which is what gap history means.
+    #  4. Decisive: the prediction is GRADED against the index. Stage E's
+    #     `_fetch_index_day_bars` scores actual_day_direction from
+    #     NSE:NIFTY50-INDEX open->close, and `direction` is UP/DOWN/FLAT of the
+    #     index. Features must describe the instrument the call is scored on.
+    #
+    # Deliberately NOT changed: the CE-vs-PE "price regime" below still comes
+    # from option legs. That signal is same-day (needs no multi-day history)
+    # and is genuinely option-derived — CE outperforming PE is real directional
+    # pressure. Only the multi-day/indicator series moves to the index.
+    #
+    # This does NOT touch Pine parity: parity governs the live 3-min straddle
+    # engine (strategy_runner/incremental_engine), which is untouched here.
+    index_symbol = index_history_symbol(index_name)
+    daily_ohlc: list[dict[str, Any]] = []
     prev_day_intraday: list[dict[str, Any]] = []
-    if len(daily_ohlc) >= 2:
-        prev_day_str = daily_ohlc[-2]["date"]
-        prev_day_intraday = [c for c in straddle_intraday if str(c.get("date", ""))[:10] == prev_day_str]
+    if index_symbol:
+        today = date.fromisoformat(trading_date)
+        daily_raw = await _safe_call("index_daily_history", fetch_symbol_history(
+            index_symbol, resolution=DAILY_RESOLUTION,
+            range_from=(today - timedelta(days=DAILY_HISTORY_LOOKBACK_DAYS)).isoformat(),
+            range_to=today.isoformat(),
+        )) or []
+        daily_ohlc = _normalize_daily_bars(daily_raw)
+        # Volume profile wants one session's INTRADAY bars; fetch the previous
+        # session's 1-min index bars only (cheap, one extra call).
+        if len(daily_ohlc) >= 2:
+            prev_day_str = daily_ohlc[-2]["date"]
+            prev_day_intraday = await _safe_call("index_prev_day_intraday", fetch_symbol_history(
+                index_symbol, resolution="1", range_from=prev_day_str, range_to=prev_day_str,
+            )) or []
+    else:
+        logger.warning(
+            "AI_PACK_NO_INDEX_SYMBOL | index=%s — daily price/regime features unavailable",
+            index_name,
+        )
+    straddle_candles_for_regime = daily_ohlc  # design §4.1 point 5: "daily series"
+    logger.info(
+        "AI_PACK_DAILY_SERIES | index=%s | symbol=%s | daily_bars=%d | prev_day_intraday=%d",
+        index_name, index_symbol, len(daily_ohlc), len(prev_day_intraday),
+    )
 
     vix_row = await _safe_call("vix_quote", fetch_market_index_data("INDIA VIX"))
     today_vix = None
