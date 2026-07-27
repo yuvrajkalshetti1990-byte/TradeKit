@@ -45,10 +45,16 @@ ZERODHA_API_KEY = os.getenv("ZERODHA_API_KEY", "")
 ZERODHA_API_SECRET = os.getenv("ZERODHA_API_SECRET", "")
 ZERODHA_REDIRECT_URI = os.getenv("ZERODHA_REDIRECT_URI", "http://127.0.0.1:8000/auth/zerodha/callback")
 
-# AI Market Intelligence Engine (PR-8) — advisory-only LLM review layer.
-# Absent key -> app/ai_intel/llm/client.py degrades to rules-only mode
-# (guarded, never a crash — mirrors app/ai_analysis/mcp_client.py's pattern).
+# AI Market Intelligence Engine — advisory-only LLM review layer.
+# The active provider is a SETTINGS value (ai_settings.llmProvider), not a
+# build-time choice; these are the credentials each provider needs when
+# selected. An absent credential for the selected provider degrades the
+# engine to rules-only mode (never a crash) — see app/ai_intel/llm/client.py.
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# Ollama is self-hosted and needs no key — only a reachable endpoint.
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
 
 def update_env_file(updates: dict[str, str]):

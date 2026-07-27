@@ -58,8 +58,6 @@ def _reset_scheduler_state():
 
 @pytest.fixture(autouse=True)
 def _llm_reachable(monkeypatch):
-    from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     yield
 
@@ -173,7 +171,7 @@ async def test_phase2_no_phase1_verdict_is_none_and_no_supersession_attempted(ai
     await _insert_pack("NIFTY", "2026-07-27")
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence()))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
     result = await phases.run_phase2("NIFTY", "2026-07-27")
     assert result["status"] == "READY"
@@ -206,7 +204,7 @@ async def test_phase2_verdict_confirmed_same_direction_no_supersession(ai_db, mo
     phase1_id = await _seed_phase1("NIFTY", "2026-07-27", "UP", monkeypatch)
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence("UP")))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
     # rules_output direction depends on real direction_rules.decide() math —
     # force it deterministically so this test proves VERDICT/SUPERSESSION
@@ -231,7 +229,7 @@ async def test_phase2_verdict_revised_supersedes_phase1(ai_db, monkeypatch):
     phase1_id = await _seed_phase1("NIFTY", "2026-07-27", "UP", monkeypatch)
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence("DOWN")))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
     from app.ai_intel.rules import direction_rules as dr
     monkeypatch.setattr(dr, "decide", lambda **kw: {
@@ -265,7 +263,7 @@ async def test_phase2_verdict_withdrawn_supersedes_phase1(ai_db, monkeypatch):
     phase1_id = await _seed_phase1("NIFTY", "2026-07-27", "UP", monkeypatch)
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence("FLAT")))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
     from app.ai_intel.rules import direction_rules as dr
     monkeypatch.setattr(dr, "decide", lambda **kw: {
@@ -296,7 +294,7 @@ async def test_phase2_does_not_resupersede_already_non_ready_phase1(ai_db, monke
 
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence("DOWN")))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
     from app.ai_intel.rules import direction_rules as dr
     monkeypatch.setattr(dr, "decide", lambda **kw: {
         "direction": "DOWN", "confidence_raw": 0.75, "strategy_rec": "SELL_STRADDLE",
@@ -319,7 +317,7 @@ async def test_phase2_does_not_resupersede_already_non_ready_phase1(ai_db, monke
 @pytest.mark.asyncio
 async def test_phase2_rules_only_mode_when_llm_unavailable(ai_db, monkeypatch):
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", False)
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
 
     await _insert_pack("NIFTY", "2026-07-27")
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence()))
@@ -344,7 +342,7 @@ async def test_phase2_run_seq_auto_increments_across_event_reruns(ai_db, monkeyp
     await _insert_pack("NIFTY", "2026-07-27")
     monkeypatch.setattr(phases, "gather_phase2_evidence", _async_return(_fake_evidence()))
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
     r1 = await phases.run_phase2("NIFTY", "2026-07-27", trigger_type="SCHEDULED")
     r2 = await phases.run_phase2("NIFTY", "2026-07-27", trigger_type="EVENT_VWAP")

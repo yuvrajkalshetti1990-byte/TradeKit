@@ -1,11 +1,13 @@
-"""Bounded-authority Claude client (PR-8 / M2) — design §2.2, §12.
+"""Bounded-authority LLM review client (PR-8 / M2, provider-pluggable in
+PR-14) — design §2.2, §12.
 
-Guarded import: if the `anthropic` package or ANTHROPIC_API_KEY is absent,
-`is_llm_available()` returns False and `review()` returns a degraded, rules-
-only outcome immediately — no exception, no crash (mirrors
-app/ai_analysis/mcp_client.py's guarded-import pattern). This is also what
-happens when the master kill switch is off or the circuit breaker (PR-3,
-design §12.8) is open — all four gates degrade identically.
+Provider-agnostic: the active provider (ANTHROPIC | OPENAI | GEMINI | OLLAMA)
+is a settings value, and every provider is reached through
+app/ai_intel/llm/providers.py over plain HTTP. If the SELECTED provider has
+no credential configured, `is_llm_available()` returns False and `review()`
+returns a degraded, rules-only outcome immediately — no exception, no crash.
+The same happens when the master kill switch is off or the circuit breaker
+(PR-3, design §12.8) is open — all three gates degrade identically.
 
 Failure handling (design §12.8): 20 s timeout -> one trimmed retry (a
 smaller "core pack", not the full context — design §12.4) -> on continued
@@ -14,12 +16,12 @@ Every call outcome (success/timeout/error) is recorded via
 app.ai_intel.safety.record_llm_result — 3 consecutive INFRASTRUCTURE
 failures (timeout/exception/unparseable JSON) opens the circuit. An
 out-of-bounds edit is a different failure mode (see schemas.py) and does
-NOT count against the circuit breaker — the SDK/network worked; the model's
+NOT count against the circuit breaker — the network worked; the model's
 opinion was simply rejected.
 
-The actual network call is isolated in `_call_anthropic_api` specifically so
-tests can monkeypatch it directly — no test needs the real `anthropic`
-package installed or ever performs a real API call (PR-8's AC).
+The actual network call is isolated in `_call_llm_api` specifically so tests
+can monkeypatch that ONE function and never perform a real API call, for any
+provider (PR-8's AC).
 """
 from __future__ import annotations
 
@@ -38,21 +40,8 @@ from app.ai_intel.llm.schemas import (
 
 logger = logging.getLogger(__name__)
 
-try:
-    from anthropic import AsyncAnthropic
-    ANTHROPIC_SDK_AVAILABLE = True
-except Exception:
-    ANTHROPIC_SDK_AVAILABLE = False
-    logger.warning(
-        "ANTHROPIC_SDK_UNAVAILABLE: anthropic package not installed; "
-        "LLM review disabled, rules-only mode"
-    )
-
 CALL_TIMEOUT_SECONDS = 20.0
 RETRY_TIMEOUT_SECONDS = 12.0   # trimmed retry — shorter, per design §12.4
-MODEL_PHASE1 = "claude-sonnet-4-5"
-MODEL_PHASE2 = "claude-haiku-4-5"
-MODEL_ECONOMY = "claude-haiku-4-5"
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
@@ -64,14 +53,19 @@ _CORE_PACK_KEYS = ("indexName", "tradingDate", "chain", "regime", "window")
 
 
 def is_llm_available() -> bool:
-    """SDK importable AND an API key configured AND the master kill switch on
-    AND the circuit breaker closed. Any one absent -> rules-only mode."""
-    if not ANTHROPIC_SDK_AVAILABLE:
-        return False
-    from app.config import ANTHROPIC_API_KEY
-    if not ANTHROPIC_API_KEY:
-        return False
+    """The selected provider is configured AND the master kill switch is on
+    AND the circuit breaker is closed. Any one absent -> rules-only mode.
+
+    (The old fourth gate, "the Anthropic SDK imported", is gone: providers
+    now speak plain HTTP via httpx, a first-class dependency — so there is no
+    optional SDK left to be missing. The credential gate below is the real
+    equivalent and covers every provider.)"""
+    from app.services.ai_settings import load_settings
     from app.ai_intel import safety
+    from app.ai_intel.llm import providers
+
+    if not providers.is_provider_configured(load_settings().get("llmProvider")):
+        return False
     if not safety.is_master_enabled():
         return False
     if safety.is_circuit_open():
@@ -109,19 +103,24 @@ def _flatten_pack(pack_summary: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
-async def _call_anthropic_api(
+async def _call_llm_api(
     system_prompt: str, user_message: str, model: str, timeout: float,
+    provider: str | None = None,
 ) -> str:
-    """The actual network call — isolated so tests can monkeypatch this ONE
-    function and never need the real SDK. Temperature 0 (design §12.2:
-    reproducibility). Returns the raw text of the first content block."""
-    from app.config import ANTHROPIC_API_KEY
-    client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY, timeout=timeout)
-    response = await client.messages.create(
-        model=model, max_tokens=1024, temperature=0,
-        system=system_prompt, messages=[{"role": "user", "content": user_message}],
+    """The single network boundary for EVERY provider — isolated so tests can
+    monkeypatch this ONE function and never perform a real API call.
+    Dispatches to app/ai_intel/llm/providers.py, which owns each provider's
+    request/response shape."""
+    from app.ai_intel.llm import providers
+    return await providers.call_provider(
+        provider or _active_provider(), model, system_prompt, user_message, timeout,
     )
-    return response.content[0].text
+
+
+def _active_provider() -> str:
+    from app.services.ai_settings import load_settings
+    from app.ai_intel.llm import providers
+    return providers.normalize_provider(load_settings().get("llmProvider"))
 
 
 @dataclass(frozen=True)
@@ -189,15 +188,28 @@ def _degraded_outcome(
 async def review(
     rules_output: dict[str, Any],
     pack_summary: dict[str, Any],
-    model: str = MODEL_PHASE1,
+    phase: str = "phase1",
     prompt_version: str = "p1@v1",
+    model: str | None = None,
 ) -> LLMReviewOutcome:
     """The one entry point. Never raises — every failure mode resolves to a
-    degraded, rules-only LLMReviewOutcome (PR-8 AC)."""
+    degraded, rules-only LLMReviewOutcome (PR-8 AC).
+
+    `phase` ("phase1" | "phase2") selects the model from settings via the
+    provider layer; an explicit `model` still wins for a one-off override.
+    The stamped `model` on the outcome is "PROVIDER/model" so a track record
+    can be segmented by provider as well as model (design §6.3)."""
     from app.ai_intel import safety
+    from app.ai_intel.llm import providers
+    from app.services.ai_settings import load_settings
+
+    settings = load_settings()
+    provider = providers.normalize_provider(settings.get("llmProvider"))
+    model = model or providers.resolve_model(provider, phase, settings)
+    stamped_model = f"{provider}/{model}" if model else provider
 
     if not is_llm_available():
-        return _degraded_outcome(rules_output, model, prompt_version)
+        return _degraded_outcome(rules_output, stamped_model, prompt_version)
 
     system_prompt = _load_prompt(prompt_version)
     pack_flat = _flatten_pack(pack_summary)
@@ -210,7 +222,7 @@ async def review(
     try:
         import asyncio
         raw_text = await asyncio.wait_for(
-            _call_anthropic_api(system_prompt, user_message, model, CALL_TIMEOUT_SECONDS),
+            _call_llm_api(system_prompt, user_message, model, CALL_TIMEOUT_SECONDS, provider),
             timeout=CALL_TIMEOUT_SECONDS,
         )
     except Exception as exc:
@@ -221,21 +233,21 @@ async def review(
                 default=str,
             )
             raw_text = await asyncio.wait_for(
-                _call_anthropic_api(system_prompt, trimmed_message, model, RETRY_TIMEOUT_SECONDS),
+                _call_llm_api(system_prompt, trimmed_message, model, RETRY_TIMEOUT_SECONDS, provider),
                 timeout=RETRY_TIMEOUT_SECONDS,
             )
         except Exception as exc2:
             logger.warning("AI_LLM_CALL_FAILED_ATTEMPT_2_TRIMMED | error=%s", exc2)
             safety.record_llm_result(False, reason=f"CALL_FAILED: {exc2}")
             latency_ms = int((time.monotonic() - t0) * 1000)
-            return _degraded_outcome(rules_output, model, prompt_version, latency_ms=latency_ms)
+            return _degraded_outcome(rules_output, stamped_model, prompt_version, latency_ms=latency_ms)
 
     latency_ms = int((time.monotonic() - t0) * 1000)
     parsed = parse_llm_response(raw_text)
     if parsed is None:
         logger.warning("AI_LLM_RESPONSE_UNPARSEABLE | raw=%s", raw_text[:200] if raw_text else None)
         safety.record_llm_result(False, reason="UNPARSEABLE_JSON")
-        return _degraded_outcome(rules_output, model, prompt_version, raw_response=raw_text, latency_ms=latency_ms)
+        return _degraded_outcome(rules_output, stamped_model, prompt_version, raw_response=raw_text, latency_ms=latency_ms)
 
     safety.record_llm_result(True)  # the CALL succeeded and returned valid JSON
 
@@ -248,7 +260,7 @@ async def review(
     if not edit.accepted:
         logger.warning("AI_LLM_EDIT_REJECTED | reasons=%s", edit.rejected_reasons)
         return _degraded_outcome(
-            rules_output, model, prompt_version, raw_response=raw_text,
+            rules_output, stamped_model, prompt_version, raw_response=raw_text,
             latency_ms=latency_ms, llm_disagreement=True,
         )
 
@@ -258,5 +270,5 @@ async def review(
         strikes_json=edit.applied_strikes_json, reasoning=parsed.reasoning,
         evidence_json=edit.cleaned_evidence, risk_narrative=parsed.risk_narrative,
         raw_request_ref=None, raw_response_json=raw_text, latency_ms=latency_ms,
-        model=model, prompt_version=prompt_version,
+        model=stamped_model, prompt_version=prompt_version,
     )

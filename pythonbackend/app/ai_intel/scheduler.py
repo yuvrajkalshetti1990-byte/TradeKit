@@ -165,6 +165,25 @@ def _next_trading_date(index: str, now: datetime) -> str:
     return candidate.strftime("%Y-%m-%d")  # fail-open: return something rather than hang
 
 
+def _previous_trading_date(index: str, trading_date: str) -> str:
+    """Calendar previous trading day strictly BEFORE `trading_date`, using the
+    SAME is_market_day check `_next_trading_date` uses (no second calendar
+    rule invented).
+
+    Mirror-image of `_next_trading_date`, and the inverse operation the lazy
+    pack rebuild needs: given a target date a pack is missing FOR, find the
+    source date whose close would have produced it (design §4.1 — Friday's
+    15:45 close prepares Monday). Takes/returns date strings because every
+    caller is working in pack `trading_date` terms, not wall-clock datetimes.
+    """
+    candidate = datetime.strptime(trading_date, "%Y-%m-%d").replace(tzinfo=_IST) - timedelta(days=1)
+    for _ in range(10):
+        if _is_market_day(index, candidate):
+            return candidate.strftime("%Y-%m-%d")
+        candidate -= timedelta(days=1)
+    return candidate.strftime("%Y-%m-%d")  # fail-open, same contract as _next_trading_date
+
+
 async def _reconstruct_fired(index: str, today: str) -> None:
     """Restart-safe: if ai_run_log already has a row for today's job, it
     already ran — don't re-fire (AC: 'restart mid-day' must not double-fire).

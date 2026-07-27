@@ -6,7 +6,7 @@ out-of-bounds edit incl. a direction flip) ends in a publishable rules-only
 outcome flagged degraded; an out-of-bounds edit is rejected with
 llm_disagreement=1 WITHOUT publishing the edit; NO test performs a real API
 call — every test either exercises pure validation functions or
-monkeypatches `client._call_anthropic_api` directly.
+monkeypatches `client._call_llm_api` directly.
 """
 from __future__ import annotations
 
@@ -30,21 +30,44 @@ def _isolate_settings_and_circuit(tmp_path, monkeypatch):
     yield
 
 
-def test_unavailable_when_sdk_absent(monkeypatch):
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", False)
-    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
-    assert client.is_llm_available() is False
-
-
-def test_unavailable_when_api_key_absent(monkeypatch):
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
+def test_unavailable_when_selected_provider_has_no_credential(monkeypatch):
+    """Replaces the old 'SDK absent' gate. Providers now speak plain HTTP, so
+    the real equivalent is 'the SELECTED provider is not configured'."""
+    from app.services import ai_settings as ais
+    ais.save_settings({"masterEnabled": True, "llmProvider": "ANTHROPIC"})
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
     assert client.is_llm_available() is False
 
 
+def test_unavailable_when_a_DIFFERENT_provider_is_configured(monkeypatch):
+    """Holding an OpenAI key must NOT make an Anthropic-selected engine look
+    available — the gate is per-selected-provider, not 'any key present'."""
+    from app.services import ai_settings as ais
+    ais.save_settings({"masterEnabled": True, "llmProvider": "ANTHROPIC"})
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr("app.config.OPENAI_API_KEY", "sk-openai")
+    assert client.is_llm_available() is False
+
+
+def test_available_when_selected_provider_is_the_configured_one(monkeypatch):
+    from app.services import ai_settings as ais
+    ais.save_settings({"masterEnabled": True, "llmProvider": "OPENAI"})
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr("app.config.OPENAI_API_KEY", "sk-openai")
+    assert client.is_llm_available() is True
+
+
+def test_ollama_needs_no_api_key(monkeypatch):
+    """Self-hosted provider: a base URL alone is sufficient configuration."""
+    from app.services import ai_settings as ais
+    ais.save_settings({"masterEnabled": True, "llmProvider": "OLLAMA"})
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr("app.config.OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    assert client.is_llm_available() is True
+
+
 def test_unavailable_when_master_disabled(monkeypatch):
     from app.services import ai_settings as ais
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     ais.save_settings({"masterEnabled": False})
     assert client.is_llm_available() is False
@@ -52,7 +75,6 @@ def test_unavailable_when_master_disabled(monkeypatch):
 
 def test_unavailable_when_circuit_open(monkeypatch):
     from app.ai_intel import safety
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     for _ in range(3):
         safety.record_llm_result(False, reason="test")
@@ -60,8 +82,7 @@ def test_unavailable_when_circuit_open(monkeypatch):
     assert client.is_llm_available() is False
 
 
-def test_available_when_all_four_gates_pass(monkeypatch):
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
+def test_available_when_all_gates_pass(monkeypatch):
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     assert client.is_llm_available() is True
 
@@ -284,7 +305,7 @@ def test_evidence_zero_actual_exact_match_required():
 
 @pytest_asyncio.fixture
 async def llm_available(tmp_path, monkeypatch):
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     return True
 
@@ -306,14 +327,14 @@ PACK = {"chain": {"atmStrike": 24500.0, "spotPrice": 24523.0, "maxPainStrike": 2
 
 @pytest.mark.asyncio
 async def test_review_sdk_unavailable_never_attempts_a_call(monkeypatch):
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", False)
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")
     called = False
 
     async def _spy(*a, **kw):
         nonlocal called
         called = True
         return "{}"
-    monkeypatch.setattr(client, "_call_anthropic_api", _spy)
+    monkeypatch.setattr(client, "_call_llm_api", _spy)
 
     outcome = await client.review(_rules_output(), PACK)
     assert outcome.degraded is True
@@ -326,7 +347,7 @@ async def test_review_sdk_unavailable_never_attempts_a_call(monkeypatch):
 async def test_review_both_attempts_timeout_ends_degraded(llm_available, monkeypatch):
     async def _always_timeout(*a, **kw):
         raise TimeoutError("simulated timeout")
-    monkeypatch.setattr(client, "_call_anthropic_api", _always_timeout)
+    monkeypatch.setattr(client, "_call_llm_api", _always_timeout)
 
     from app.ai_intel import safety
     outcome = await client.review(_rules_output(), PACK)
@@ -341,7 +362,7 @@ async def test_review_both_attempts_timeout_ends_degraded(llm_available, monkeyp
 async def test_review_garbage_json_ends_degraded(llm_available, monkeypatch):
     async def _garbage(*a, **kw):
         return "this is not { valid json"
-    monkeypatch.setattr(client, "_call_anthropic_api", _garbage)
+    monkeypatch.setattr(client, "_call_llm_api", _garbage)
 
     outcome = await client.review(_rules_output(), PACK)
     assert outcome.degraded is True
@@ -352,7 +373,7 @@ async def test_review_garbage_json_ends_degraded(llm_available, monkeypatch):
 async def test_review_out_of_bounds_edit_degraded_and_disagreement_flagged(llm_available, monkeypatch):
     async def _bad_edit(*a, **kw):
         return json.dumps({"direction": "DOWN", "reasoning": "I disagree"})
-    monkeypatch.setattr(client, "_call_anthropic_api", _bad_edit)
+    monkeypatch.setattr(client, "_call_llm_api", _bad_edit)
 
     outcome = await client.review(_rules_output(), PACK)
     assert outcome.degraded is True
@@ -369,7 +390,7 @@ async def test_review_valid_response_applies_bounded_edit(llm_available, monkeyp
             "evidence": [{"metric": "pcrOi", "claimedValue": 1.31}],
             "risk_narrative": "Expiry day — expect elevated gamma risk.",
         })
-    monkeypatch.setattr(client, "_call_anthropic_api", _valid)
+    monkeypatch.setattr(client, "_call_llm_api", _valid)
 
     outcome = await client.review(_rules_output(), PACK)
     assert outcome.degraded is False
@@ -384,12 +405,12 @@ async def test_review_valid_response_applies_bounded_edit(llm_available, monkeyp
 async def test_review_first_attempt_fails_second_succeeds(llm_available, monkeypatch):
     attempts = {"n": 0}
 
-    async def _flaky(system_prompt, user_message, model, timeout):
+    async def _flaky(system_prompt, user_message, model, timeout, provider=None):
         attempts["n"] += 1
         if attempts["n"] == 1:
             raise TimeoutError("first attempt times out")
         return json.dumps({"reasoning": "recovered on retry"})
-    monkeypatch.setattr(client, "_call_anthropic_api", _flaky)
+    monkeypatch.setattr(client, "_call_llm_api", _flaky)
 
     outcome = await client.review(_rules_output(), PACK)
     assert attempts["n"] == 2
@@ -401,12 +422,12 @@ async def test_review_first_attempt_fails_second_succeeds(llm_available, monkeyp
 async def test_review_retry_uses_trimmed_pack(llm_available, monkeypatch):
     captured_messages = []
 
-    async def _capture(system_prompt, user_message, model, timeout):
+    async def _capture(system_prompt, user_message, model, timeout, provider=None):
         captured_messages.append(user_message)
         if len(captured_messages) == 1:
             raise TimeoutError("force retry")
         return json.dumps({"reasoning": "ok"})
-    monkeypatch.setattr(client, "_call_anthropic_api", _capture)
+    monkeypatch.setattr(client, "_call_llm_api", _capture)
 
     await client.review(_rules_output(), PACK)
     assert len(captured_messages) == 2
@@ -424,7 +445,7 @@ async def test_review_retry_uses_trimmed_pack(llm_available, monkeypatch):
 async def test_review_circuit_opens_after_three_consecutive_failures(llm_available, monkeypatch):
     async def _always_fail(*a, **kw):
         raise RuntimeError("boom")
-    monkeypatch.setattr(client, "_call_anthropic_api", _always_fail)
+    monkeypatch.setattr(client, "_call_llm_api", _always_fail)
 
     from app.ai_intel import safety
     for _ in range(3):
@@ -438,7 +459,7 @@ async def test_review_circuit_opens_after_three_consecutive_failures(llm_availab
         nonlocal called
         called = True
         return "{}"
-    monkeypatch.setattr(client, "_call_anthropic_api", _spy)
+    monkeypatch.setattr(client, "_call_llm_api", _spy)
     outcome = await client.review(_rules_output(), PACK)
     assert called is False
     assert outcome.degraded is True
@@ -451,7 +472,7 @@ async def test_review_out_of_bounds_edit_does_not_open_circuit(llm_available, mo
     worked fine; only the model's opinion was rejected)."""
     async def _bad_edit(*a, **kw):
         return json.dumps({"direction": "DOWN"})
-    monkeypatch.setattr(client, "_call_anthropic_api", _bad_edit)
+    monkeypatch.setattr(client, "_call_llm_api", _bad_edit)
 
     from app.ai_intel import safety
     for _ in range(5):
@@ -460,12 +481,33 @@ async def test_review_out_of_bounds_edit_does_not_open_circuit(llm_available, mo
     assert safety.is_circuit_open() is False
 
 
-def test_no_test_in_this_module_touches_the_real_anthropic_sdk():
-    """A structural guarantee, not just a convention: assert the real SDK
-    module was never actually invoked by checking ANTHROPIC_SDK_AVAILABLE
-    reflects this venv's real (absent) install — every test above monkeypatches
-    it or _call_anthropic_api directly, never relying on a real client."""
-    import importlib
-    import app.ai_intel.llm.client as fresh_client
-    importlib.reload(fresh_client)
-    assert fresh_client.ANTHROPIC_SDK_AVAILABLE is False
+def test_no_llm_vendor_sdk_is_imported_anywhere_in_the_llm_layer():
+    """A structural guarantee, not just a convention: the LLM layer must not
+    depend on ANY vendor SDK.
+
+    This replaces the old 'the anthropic SDK is absent from this venv' check.
+    That check tested the test environment; this one tests the CODE — which is
+    what actually failed in production, where a pinned SDK that `deploy.sh`
+    never pip-installed would have silently degraded the engine to rules-only
+    forever. Providers now speak plain HTTP via httpx, so there is no optional
+    SDK left to be missing on any host.
+    """
+    import ast
+    from pathlib import Path
+
+    vendor_sdks = {"anthropic", "openai", "google", "google_generativeai", "ollama"}
+    llm_dir = Path(client.__file__).resolve().parent
+    offenders: list[str] = []
+    for path in sorted(llm_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                if name.split(".", 1)[0] in vendor_sdks:
+                    offenders.append(f"{path.name}: {name}")
+    assert offenders == [], f"LLM layer must stay SDK-free, found: {offenders}"

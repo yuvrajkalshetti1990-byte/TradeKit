@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -115,13 +115,26 @@ async def _mock_llm_success(*a, **kw):
     return json.dumps({"reasoning": "Mocked LLM review — PCR supports the call."})
 
 
+def _live_deadline(seconds: float = 120.0) -> datetime:
+    """A deadline safely in the FUTURE relative to the real wall clock.
+
+    run_phase1's default deadline is derived from its `trading_date`
+    argument (09:11 IST on that date). Tests that exercise the LLM path use
+    a fixed trading_date, so once the real clock passed 09:11 on that date
+    the default deadline became a PAST time, the watchdog short-circuited
+    the LLM call, and `degraded` flipped to True — a latent time-bomb that
+    passed only while the hardcoded date was still in the future (it fired
+    for real on 2026-07-27). Tests that care about the LLM path must pin
+    the deadline explicitly rather than inherit a date-derived one.
+    """
+    return datetime.now(_IST) + timedelta(seconds=seconds)
+
+
 @pytest.fixture(autouse=True)
 def _llm_reachable(monkeypatch):
     """Make is_llm_available() able to return True for tests that want the
     LLM path exercised — the actual network call is ALWAYS mocked via
-    client._call_anthropic_api, never a real SDK call."""
-    from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", True)
+    client._call_llm_api, never a real SDK call."""
     monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "sk-test")
     yield
 
@@ -166,9 +179,9 @@ async def test_phase1_full_pipeline_ready_not_degraded(ai_db, monkeypatch):
     monkeypatch.setattr(preopen_source, "fetch_indicative_open", _fake_open)
 
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
-    result = await phases.run_phase1("NIFTY", "2026-07-27")
+    result = await phases.run_phase1("NIFTY", "2026-07-27", deadline=_live_deadline())
     assert result["status"] == "READY"
     assert result["degraded"] is False
     assert result["late_open_mode"] is False
@@ -192,9 +205,9 @@ async def test_phase1_late_open_mode_when_all_preopen_sources_fail(ai_db, monkey
         return None
     monkeypatch.setattr(preopen_source, "fetch_indicative_open", _fake_open)
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _mock_llm_success)
+    monkeypatch.setattr(client, "_call_llm_api", _mock_llm_success)
 
-    result = await phases.run_phase1("NIFTY", "2026-07-27")
+    result = await phases.run_phase1("NIFTY", "2026-07-27", deadline=_live_deadline())
     assert result["status"] == "READY"
     assert result["late_open_mode"] is True
 
@@ -208,7 +221,7 @@ async def test_phase1_late_open_mode_when_all_preopen_sources_fail(ai_db, monkey
 @pytest.mark.asyncio
 async def test_phase1_rules_only_mode_when_llm_unavailable(ai_db, monkeypatch):
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "ANTHROPIC_SDK_AVAILABLE", False)  # LLM "disabled"
+    monkeypatch.setattr("app.config.ANTHROPIC_API_KEY", "")  # provider unconfigured -> LLM disabled
 
     await _insert_pack("NIFTY", "2026-07-27")
     await _insert_strike_selection(
@@ -256,7 +269,7 @@ async def test_phase1_watchdog_trips_on_slow_llm_yields_degraded_ready(ai_db, mo
         await asyncio.sleep(25.0)  # far longer than any reasonable deadline
         return json.dumps({"reasoning": "too slow to matter"})
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _slow_llm)
+    monkeypatch.setattr(client, "_call_llm_api", _slow_llm)
 
     now = datetime.now(_IST)
     deadline = now + __import__("datetime").timedelta(seconds=0.3)
@@ -292,7 +305,7 @@ async def test_phase1_deadline_already_passed_skips_llm_entirely(ai_db, monkeypa
         called = True
         return "{}"
     from app.ai_intel.llm import client
-    monkeypatch.setattr(client, "_call_anthropic_api", _spy)
+    monkeypatch.setattr(client, "_call_llm_api", _spy)
 
     now = datetime.now(_IST)
     past_deadline = now - __import__("datetime").timedelta(seconds=5)
@@ -327,10 +340,10 @@ async def test_ten_session_dry_run_all_ready_incl_one_forced_failure(ai_db, monk
         await _insert_pack("NIFTY", d)
         await _insert_strike_selection("NIFTY", d, [("S3", 24500.0)])
         monkeypatch.setattr(
-            client, "_call_anthropic_api",
+            client, "_call_llm_api",
             _broken_llm if d == forced_failure_date else _flaky_llm,
         )
-        result = await phases.run_phase1("NIFTY", d)
+        result = await phases.run_phase1("NIFTY", d, deadline=_live_deadline())
         results.append((d, result))
 
     assert len(results) == 10
