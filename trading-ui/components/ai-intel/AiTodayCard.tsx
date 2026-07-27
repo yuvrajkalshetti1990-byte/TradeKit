@@ -33,6 +33,23 @@ function directionLabel(direction: string): string {
   return direction;
 }
 
+function factorIcon(agree: boolean | null): string {
+  if (agree === true) return '✓';
+  if (agree === false) return '✗';
+  return 'ⓘ'; // NEUTRAL / informational-only (e.g. IV Rank) / no directional call to agree with
+}
+
+function factorColor(agree: boolean | null): string {
+  if (agree === true) return 'var(--bull)';
+  if (agree === false) return 'var(--bear)';
+  return 'var(--text-lo)';
+}
+
+function factorVerdictLabel(verdict: string): string {
+  // BULLISH/BEARISH/NEUTRAL/LOW/MID/HIGH -> Title Case for display.
+  return verdict.charAt(0) + verdict.slice(1).toLowerCase();
+}
+
 export default function AiTodayCard({
   phaseLabel,
   prediction,
@@ -149,6 +166,34 @@ export default function AiTodayCard({
             <span>⚠ Invalidation: {p.riskJson.invalidationLevel.toLocaleString('en-IN')} </span>
           )}
           {typeof p.riskJson.narrative === 'string' && <span>{p.riskJson.narrative}</span>}
+        </div>
+      )}
+
+      {p.factorsJson && p.factorsJson.length > 0 && (
+        <div className="mb-2">
+          <span className="text-[9px] uppercase tracking-wider" style={{ color: 'var(--text-lo)' }}>
+            Factors
+          </span>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 mt-0.5">
+            {p.factorsJson.map((f, i) => (
+              <span
+                key={i}
+                className="text-[12px]"
+                style={{ color: 'var(--text)' }}
+                title={
+                  f.agree === true
+                    ? `${f.label} agrees with the ${directionLabel(p.direction)} call`
+                    : f.agree === false
+                      ? `${f.label} conflicts with the ${directionLabel(p.direction)} call`
+                      : `${f.label} is informational — it doesn't have a direction to agree or disagree with`
+                }
+              >
+                <span style={{ color: factorColor(f.agree) }}>{factorIcon(f.agree)}</span>{' '}
+                {f.label}
+                {f.displayValue ? ` ${f.displayValue}` : ''} — {factorVerdictLabel(f.verdict)}
+              </span>
+            ))}
+          </div>
         </div>
       )}
 

@@ -31,6 +31,7 @@ Baseline: docs/AI_MARKET_INTELLIGENCE_ENGINE_DESIGN.md v1.1 §6.2 / §6.5.
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -108,6 +109,7 @@ CREATE TABLE IF NOT EXISTS ai_predictions (
     risk_json              TEXT,
     reasoning              TEXT,
     evidence_json          TEXT,
+    factors_json           TEXT,
     degraded               INTEGER DEFAULT 0,
     late_open_mode         INTEGER DEFAULT 0,
     raw_request_ref        TEXT,
@@ -228,6 +230,18 @@ AI_INDEX_DDL: tuple[str, ...] = (
 )
 
 
+# Columns added to `ai_predictions` AFTER its first production deploy.
+# `CREATE TABLE IF NOT EXISTS` is a no-op once the table exists, so a column
+# added only to AI_PREDICTIONS_DDL above would exist on a fresh DB but never
+# appear on production until manually migrated — this list is that migration,
+# applied idempotently below (SQLite has no `ADD COLUMN IF NOT EXISTS`, so a
+# "duplicate column" error is caught and ignored rather than pre-checked via
+# PRAGMA, keeping this a single statement per column).
+AI_PREDICTIONS_ADDED_COLUMNS: tuple[str, ...] = (
+    "factors_json TEXT",
+)
+
+
 async def apply_ai_schema(db) -> None:
     """Idempotently create the AI tables + indexes using a caller-supplied
     connection (no commit here).
@@ -237,6 +251,12 @@ async def apply_ai_schema(db) -> None:
     """
     for ddl in AI_TABLE_DDL:
         await db.execute(ddl)
+    for column_def in AI_PREDICTIONS_ADDED_COLUMNS:
+        try:
+            await db.execute(f"ALTER TABLE ai_predictions ADD COLUMN {column_def}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
     for ddl in AI_INDEX_DDL:
         await db.execute(ddl)
 
@@ -453,13 +473,13 @@ _PREDICTION_COLUMNS: tuple[str, ...] = (
     "strategy_rec", "strikes_json", "entry_window", "bias_whole_day",
     "trend_probability", "phase1_verdict", "rules_output_json",
     "llm_adjustments_json", "llm_disagreement", "risk_json", "reasoning",
-    "evidence_json", "degraded", "late_open_mode", "raw_request_ref",
-    "raw_response_json", "latency_ms",
+    "evidence_json", "factors_json", "degraded", "late_open_mode",
+    "raw_request_ref", "raw_response_json", "latency_ms",
 )
 
 _JSON_COLUMNS: frozenset[str] = frozenset({
     "strikes_json", "rules_output_json", "llm_adjustments_json", "risk_json",
-    "evidence_json", "raw_response_json",
+    "evidence_json", "factors_json", "raw_response_json",
 })
 
 

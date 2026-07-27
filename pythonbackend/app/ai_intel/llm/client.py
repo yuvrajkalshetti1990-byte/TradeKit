@@ -157,29 +157,29 @@ class LLMReviewOutcome:
         }
 
 
-def _template_fallback_reasoning(rules_output: dict[str, Any]) -> str:
-    """Design §12.8: 'the rules output publishes as-is with template text.'
-    A deterministic, non-LLM sentence — never claims to be AI-authored."""
-    direction = rules_output.get("direction", "NO_TRADE")
-    posture = rules_output.get("strategy_rec", "stay-out")
-    return (
-        f"Rules-only recommendation (LLM review unavailable this run): "
-        f"direction={direction}, posture={posture}."
-    )
-
-
 def _degraded_outcome(
     rules_output: dict[str, Any], model: str, prompt_version: str,
     raw_response: str | None = None, latency_ms: int = 0,
     llm_disagreement: bool = False,
+    pack_summary: dict[str, Any] | None = None,
 ) -> LLMReviewOutcome:
+    """"LLM optional" design: the rules engine already produced a complete,
+    publishable recommendation before this function is ever called (design
+    §2.2) — this only has to explain it in the LLM's absence. `narrative.py`
+    builds that explanation (and its evidence chips) directly from
+    rules_output/pack_summary — no model call, so nothing here can
+    hallucinate a number that wasn't already computed upstream.
+    """
+    from app.ai_intel.llm.narrative import build_rules_only_evidence, build_rules_only_reasoning
+
     return LLMReviewOutcome(
         degraded=True, llm_disagreement=llm_disagreement,
         direction=rules_output.get("direction", "NO_TRADE"),
         confidence_calibrated_input=rules_output.get("confidence_raw"),
         strikes_json=rules_output.get("strikes_json", []),
-        reasoning=_template_fallback_reasoning(rules_output),
-        evidence_json=[], risk_narrative="",
+        reasoning=build_rules_only_reasoning(rules_output, pack_summary),
+        evidence_json=build_rules_only_evidence(rules_output, pack_summary),
+        risk_narrative="",
         raw_request_ref=None, raw_response_json=raw_response,
         latency_ms=latency_ms, model=model, prompt_version=prompt_version,
     )
@@ -209,7 +209,7 @@ async def review(
     stamped_model = f"{provider}/{model}" if model else provider
 
     if not is_llm_available():
-        return _degraded_outcome(rules_output, stamped_model, prompt_version)
+        return _degraded_outcome(rules_output, stamped_model, prompt_version, pack_summary=pack_summary)
 
     system_prompt = _load_prompt(prompt_version)
     pack_flat = _flatten_pack(pack_summary)
@@ -240,14 +240,20 @@ async def review(
             logger.warning("AI_LLM_CALL_FAILED_ATTEMPT_2_TRIMMED | error=%s", exc2)
             safety.record_llm_result(False, reason=f"CALL_FAILED: {exc2}")
             latency_ms = int((time.monotonic() - t0) * 1000)
-            return _degraded_outcome(rules_output, stamped_model, prompt_version, latency_ms=latency_ms)
+            return _degraded_outcome(
+                rules_output, stamped_model, prompt_version,
+                latency_ms=latency_ms, pack_summary=pack_summary,
+            )
 
     latency_ms = int((time.monotonic() - t0) * 1000)
     parsed = parse_llm_response(raw_text)
     if parsed is None:
         logger.warning("AI_LLM_RESPONSE_UNPARSEABLE | raw=%s", raw_text[:200] if raw_text else None)
         safety.record_llm_result(False, reason="UNPARSEABLE_JSON")
-        return _degraded_outcome(rules_output, stamped_model, prompt_version, raw_response=raw_text, latency_ms=latency_ms)
+        return _degraded_outcome(
+            rules_output, stamped_model, prompt_version, raw_response=raw_text,
+            latency_ms=latency_ms, pack_summary=pack_summary,
+        )
 
     safety.record_llm_result(True)  # the CALL succeeded and returned valid JSON
 
@@ -261,7 +267,7 @@ async def review(
         logger.warning("AI_LLM_EDIT_REJECTED | reasons=%s", edit.rejected_reasons)
         return _degraded_outcome(
             rules_output, stamped_model, prompt_version, raw_response=raw_text,
-            latency_ms=latency_ms, llm_disagreement=True,
+            latency_ms=latency_ms, llm_disagreement=True, pack_summary=pack_summary,
         )
 
     return LLMReviewOutcome(
