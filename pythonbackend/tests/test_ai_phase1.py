@@ -195,6 +195,15 @@ async def test_phase1_full_pipeline_ready_not_degraded(ai_db, monkeypatch):
     assert json.loads(pred["strikes_json"])  # non-empty
     assert pred["entry_window"]
 
+    # factors_json (the always-visible "Factors" checklist) is a rules-engine
+    # fact, computed regardless of whether the LLM reviewed the prediction —
+    # must be populated on a non-degraded ready row too, not just degraded ones.
+    factors = json.loads(pred["factors_json"])
+    labels = {f["label"] for f in factors}
+    assert {"PCR", "Max Pain", "Regime", "IV Rank"} <= labels
+    for f in factors:
+        assert set(f.keys()) == {"label", "verdict", "displayValue", "agree"}
+
 
 @pytest.mark.asyncio
 async def test_phase1_late_open_mode_when_all_preopen_sources_fail(ai_db, monkeypatch):
@@ -246,6 +255,7 @@ async def test_phase1_rules_only_mode_when_llm_unavailable(ai_db, monkeypatch):
     assert pred["entry_window"]
     assert pred["reasoning"]  # template text, not empty
     assert pred["degraded"] == 1
+    assert json.loads(pred["factors_json"])  # degraded doesn't blank the checklist either
 
 
 # ── watchdog: 25s LLM delay against a near-immediate simulated deadline ─────

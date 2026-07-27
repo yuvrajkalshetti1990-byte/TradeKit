@@ -158,6 +158,7 @@ async def test_today_renders_ready_prediction(client):
         "strikes_json": [{"label": "S4", "role": "OTM1", "strike": 24600.0}],
         "entry_window": "09:15-09:25, or after first 3-min close confirms direction",
         "reasoning": "PCR supports the call.", "degraded": 0,
+        "factors_json": [{"label": "PCR", "verdict": "BULLISH", "displayValue": "1.30", "agree": True}],
     })
     await aim.mark_prediction_ready(pid)
 
@@ -170,6 +171,9 @@ async def test_today_renders_ready_prediction(client):
     assert p1["strikesJson"] == [{"label": "S4", "role": "OTM1", "strike": 24600.0}]
     assert p1["degraded"] is False
     assert p1["calibrationSource"] == "UNCALIBRATED"
+    assert p1["factorsJson"] == [
+        {"label": "PCR", "verdict": "BULLISH", "displayValue": "1.30", "agree": True}
+    ]
 
 
 @pytest.mark.asyncio

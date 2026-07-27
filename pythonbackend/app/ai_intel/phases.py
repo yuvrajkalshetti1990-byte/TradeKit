@@ -338,6 +338,7 @@ async def run_phase2(
     # differentiated number the system doesn't actually compute).
     bias_whole_day = rules_output["direction"]
 
+    from app.ai_intel.llm.narrative import build_direction_factors
     prediction_id = await insert_prediction({
         "trading_date": trading_date, "index_name": index_name, "phase": 2,
         "run_seq": run_seq, "trigger_type": trigger_type,
@@ -352,6 +353,7 @@ async def run_phase2(
         "phase1_verdict": verdict,
         "rules_output_json": rules_output,
         "risk_json": rules_output["risk_json"],
+        "factors_json": build_direction_factors(rules_output, pack),
     })
     logger.info(
         "AI_PHASE2_RULES_PERSISTED | index=%s | date=%s | prediction_id=%s | direction=%s | "
@@ -533,6 +535,7 @@ async def run_phase1(
         expected_move_pts=_expected_move_pts(chain),
     )
 
+    from app.ai_intel.llm.narrative import build_direction_factors
     prediction_id = await insert_prediction({
         "trading_date": trading_date, "index_name": index_name, "phase": 1,
         "run_seq": run_seq, "trigger_type": trigger_type,
@@ -545,6 +548,7 @@ async def run_phase1(
         "rules_output_json": rules_output,
         "risk_json": rules_output["risk_json"],
         "late_open_mode": 1 if late_open_mode else 0,
+        "factors_json": build_direction_factors(rules_output, pack),
     })
     logger.info(
         "AI_PHASE1_RULES_PERSISTED | index=%s | date=%s | prediction_id=%s | direction=%s",
@@ -597,9 +601,11 @@ async def run_phase1(
         degraded = llm_outcome.degraded
     else:
         # Watchdog tripped BEFORE even attempting the call — no LLMReviewOutcome
-        # exists to merge; publish the rules output with template text,
-        # exactly like client.py's own degraded path (design §12.8).
-        from app.ai_intel.llm.client import _template_fallback_reasoning
+        # exists to merge; publish the rules output with the same structured,
+        # non-LLM narrative client.py's own degraded path uses (design §12.8;
+        # "LLM optional" — narrative.py cites real pack numbers, never a bare
+        # placeholder sentence).
+        from app.ai_intel.llm.narrative import build_rules_only_evidence, build_rules_only_reasoning
         from app.ai_intel.calibration import get_calibrated_confidence
         calibrated_confidence, calibration_source = await get_calibrated_confidence(
             index_name, rules_output["confidence_raw"],
@@ -610,8 +616,8 @@ async def run_phase1(
             "calibration_source": calibration_source,
             "strikes_json": rules_output["strikes_json"],
             "llm_disagreement": 0,
-            "reasoning": _template_fallback_reasoning(rules_output),
-            "evidence_json": [],
+            "reasoning": build_rules_only_reasoning(rules_output, pack),
+            "evidence_json": build_rules_only_evidence(rules_output, pack),
             "degraded": 1,
             "risk_json": rules_output.get("risk_json") or {},
         }

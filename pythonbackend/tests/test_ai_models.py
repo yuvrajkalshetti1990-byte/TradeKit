@@ -72,7 +72,10 @@ async def test_all_eight_tables_created(ai_db):
 @pytest.mark.asyncio
 async def test_predictions_columns_match_design_6_2(ai_db):
     """Design §6.2 column list, verbatim — minus the duplicate `status` the doc
-    declares twice (SQLite rejects that outright: 'duplicate column name')."""
+    declares twice (SQLite rejects that outright: 'duplicate column name') —
+    plus `factors_json` (post-6.2 additive column: the always-visible
+    "Factors" checklist, added via the idempotent ALTER TABLE migration in
+    apply_ai_schema so it lands on production too, not just a fresh DB)."""
     expected = {
         "id", "trading_date", "index_name", "phase", "run_seq", "trigger_type",
         "status", "superseded_by", "valid_until", "is_latest", "context_pack_id",
@@ -81,8 +84,8 @@ async def test_predictions_columns_match_design_6_2(ai_db):
         "strikes_json", "entry_window", "bias_whole_day", "trend_probability",
         "phase1_verdict", "rules_output_json", "llm_adjustments_json",
         "llm_disagreement", "risk_json", "reasoning", "evidence_json",
-        "degraded", "late_open_mode", "raw_request_ref", "raw_response_json",
-        "latency_ms", "created_at",
+        "factors_json", "degraded", "late_open_mode", "raw_request_ref",
+        "raw_response_json", "latency_ms", "created_at",
     }
     assert await _columns(ai_db, "ai_predictions") == expected
 
@@ -155,6 +158,34 @@ async def test_double_apply_is_a_noop(ai_db):
     after = {t: await _columns(ai_db, t) for t in AI_TABLES}
     assert before == after
     assert len(await aim.get_run_log("2026-07-27")) == 1
+
+
+@pytest.mark.asyncio
+async def test_added_column_migrates_onto_a_pre_existing_table(throwaway_db):
+    """The actual production scenario `AI_PREDICTIONS_ADDED_COLUMNS` exists
+    for: `ai_predictions` already exists WITHOUT `factors_json` (any table
+    created before this column was added to the DDL) — `CREATE TABLE IF NOT
+    EXISTS` alone would leave it missing forever. Simulated here by hand-
+    creating the table in its pre-factors_json shape, then applying the
+    CURRENT schema."""
+    import db.ai_models as aim
+
+    await throwaway_db.init_db()
+    async with throwaway_db.get_db_connection() as db:
+        await db.execute(
+            "CREATE TABLE ai_predictions (id INTEGER PRIMARY KEY, "
+            "trading_date TEXT, index_name TEXT, phase INTEGER, "
+            "is_latest INTEGER DEFAULT 0, evidence_json TEXT)"
+        )
+        await db.commit()
+
+    await aim.ensure_ai_tables()
+
+    assert "factors_json" in await _columns(throwaway_db, "ai_predictions")
+    # A second apply against a table that NOW has the column must still be a
+    # no-op, not an unhandled "duplicate column name" error.
+    await aim.ensure_ai_tables()
+    assert "factors_json" in await _columns(throwaway_db, "ai_predictions")
 
 
 # ── Lifecycle validator — the full 7×6 matrix (§6.5) ────────────────────────

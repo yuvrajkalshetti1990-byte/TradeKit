@@ -18,6 +18,17 @@ export interface AiEvidenceClaim {
   note?: string | null;
 }
 
+/** Always-visible "Factors" checklist (rules-engine facts, independent of
+ * whether the LLM ran). `agree` is null for a NEUTRAL directional factor,
+ * a non-directional prediction (FLAT/NO_TRADE), or an informational-only
+ * factor (IV Rank) — never fabricated to look one-sided. */
+export interface AiDirectionFactor {
+  label: string; // "PCR" | "Max Pain" | "Regime" | "IV Rank"
+  verdict: string; // "BULLISH" | "BEARISH" | "NEUTRAL" | "LOW" | "MID" | "HIGH"
+  displayValue: string | null;
+  agree: boolean | null;
+}
+
 export interface AiPrediction {
   id: number;
   tradingDate: string;
@@ -37,6 +48,7 @@ export interface AiPrediction {
   riskJson: Record<string, unknown> | null;
   reasoning: string | null;
   evidenceJson: AiEvidenceClaim[] | null;
+  factorsJson: AiDirectionFactor[] | null;
   degraded: boolean;
   lateOpenMode: boolean;
   llmDisagreement: boolean;
