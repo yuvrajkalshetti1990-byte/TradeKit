@@ -28,6 +28,7 @@ history, so there is nothing to conflict with).
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -466,6 +467,165 @@ async def fetch_and_build_context_pack(
             "vix_close": today_vix,
         })
     return pack_row
+
+
+# ── Lazy pack resolution: the pack is a CACHE, not a hard dependency ────────
+#
+# Design correction (post-deploy, 2026-07-27): every phase previously treated
+# a missing Context Pack as terminal (`SKIPPED_NO_PACK`), which made the
+# 15:45 post-close job a single point of failure — if it never ran (first
+# deploy, an outage, a restart across the window), the NEXT morning produced
+# no intelligence at all even though every underlying input was still
+# available. That is what happened on the first production session.
+#
+# A Context Pack is a PERFORMANCE OPTIMISATION ("Phase 1 needs zero heavy
+# work because Phase 0 already did it", design §9) — it is not the source of
+# truth. Everything in it is derivable on demand from the same inputs Phase 0
+# would have used. So a missing pack is now REBUILT from the previous trading
+# day's source data, persisted, and the phase continues. A phase skips only
+# when the underlying source data itself is genuinely unavailable.
+#
+# The rebuild deliberately reproduces what the missed post-close job WOULD
+# have produced (source = the previous trading day's close), rather than
+# improvising a different pack from mid-session data — so a rebuilt pack and
+# a scheduled pack are the same artifact, and downstream reasoning does not
+# have to care which path produced it.
+
+PACK_REBUILD_MAX_LOOKBACK_SESSIONS = 5
+PACK_REBUILD_TIMEOUT_SEC = 90.0  # design §13-M1 budget: "pack builds < 60 s NIFTY"
+
+JOB_PACK_LAZY_REBUILD = "PACK_LAZY_REBUILD"
+
+
+@dataclass(frozen=True)
+class PackResolution:
+    """Outcome of resolving a Context Pack for a (date, index)."""
+    pack: dict[str, Any] | None   # ai_context_packs ROW shape (payload_json is TEXT)
+    source: str                   # "EXISTING" | "REBUILT" | "UNAVAILABLE"
+    reason: str | None            # source date used, or why it is unavailable
+
+
+async def ensure_context_pack(
+    index_name: str,
+    trading_date: str,
+    timeout: float | None = PACK_REBUILD_TIMEOUT_SEC,
+    max_lookback_sessions: int = PACK_REBUILD_MAX_LOOKBACK_SESSIONS,
+) -> PackResolution:
+    """Return the pack for (trading_date, index), rebuilding it if missing.
+
+    Fast path (pack already stored) performs NO work and is never blocked by
+    `timeout` — a zero/negative budget only suppresses a *rebuild*.
+
+    Rebuild walks back up to `max_lookback_sessions` trading days looking for
+    a source day with usable Phase-0 inputs (a Strike Selection Master row is
+    the hard requirement). The first usable source day wins; the freshest
+    possible source is therefore always preferred.
+
+    Never raises: every failure resolves to PackResolution(pack=None, ...)
+    with a machine-readable reason, matching every other AI job's contract.
+    """
+    from db.ai_models import get_latest_context_pack, write_run_log
+
+    existing = await get_latest_context_pack(trading_date, index_name)
+    if existing is not None:
+        return PackResolution(existing, "EXISTING", None)
+
+    if timeout is not None and timeout <= 0:
+        logger.warning(
+            "AI_PACK_REBUILD_NO_BUDGET | index=%s | date=%s", index_name, trading_date,
+        )
+        return PackResolution(None, "UNAVAILABLE", "NO_TIME_BUDGET_FOR_REBUILD")
+
+    # Function-local import: scheduler owns Phase-0 input gathering and the
+    # trading-calendar helpers, and imports THIS module for the build. The
+    # cycle is real but resolved at call time, matching the existing
+    # phases.py -> scheduler._derive_today_gains precedent. Deliberately not
+    # "fixed" by moving those helpers: test_ai_scheduler.py monkeypatches
+    # `scheduler._is_market_day`, so relocating it would silently break the
+    # calendar mocking those tests depend on.
+    from app.ai_intel.scheduler import (
+        _Phase0InputsUnavailable, _gather_phase0_inputs, _previous_trading_date,
+    )
+
+    t0 = time.monotonic()
+    source_date = trading_date
+    failures: list[str] = []
+
+    for _ in range(max_lookback_sessions):
+        source_date = _previous_trading_date(index_name, source_date)
+        try:
+            inputs = await _gather_phase0_inputs(index_name, source_date, trading_date)
+        except _Phase0InputsUnavailable as exc:
+            failures.append(f"{source_date}:{exc}")
+            continue
+        except Exception as exc:  # a genuinely unexpected gather failure
+            failures.append(f"{source_date}:UNEXPECTED:{exc}")
+            continue
+
+        logger.info(
+            "AI_PACK_REBUILD_STARTED | index=%s | target=%s | source=%s",
+            index_name, trading_date, source_date,
+        )
+        try:
+            build = fetch_and_build_context_pack(revision=1, **inputs)
+            if timeout is not None:
+                await asyncio.wait_for(build, timeout=timeout)
+            else:
+                await build
+        except asyncio.TimeoutError:
+            logger.warning(
+                "AI_PACK_REBUILD_TIMEOUT | index=%s | target=%s | budget=%.1fs",
+                index_name, trading_date, timeout,
+            )
+            await _log_rebuild(write_run_log, trading_date, index_name, "TIMEOUT",
+                               f"source={source_date}", t0)
+            return PackResolution(None, "UNAVAILABLE", "REBUILD_TIMEOUT")
+        except Exception as exc:
+            logger.warning(
+                "AI_PACK_REBUILD_FAILED | index=%s | target=%s | source=%s | error=%s",
+                index_name, trading_date, source_date, exc,
+            )
+            await _log_rebuild(write_run_log, trading_date, index_name, "ERROR",
+                               f"source={source_date}: {exc}", t0)
+            return PackResolution(None, "UNAVAILABLE", f"REBUILD_FAILED:{exc}")
+
+        # Re-read through the DAO so the returned shape is byte-identical to
+        # the fast path (payload_json as stored TEXT, not the builder's dict).
+        rebuilt = await get_latest_context_pack(trading_date, index_name)
+        if rebuilt is None:  # defensive: build claimed success but nothing persisted
+            await _log_rebuild(write_run_log, trading_date, index_name, "ERROR",
+                               "BUILD_SUCCEEDED_BUT_PACK_NOT_FOUND", t0)
+            return PackResolution(None, "UNAVAILABLE", "REBUILD_NOT_PERSISTED")
+
+        logger.info(
+            "AI_PACK_REBUILT | index=%s | target=%s | source=%s | status=%s",
+            index_name, trading_date, source_date, rebuilt.get("status"),
+        )
+        await _log_rebuild(write_run_log, trading_date, index_name,
+                           rebuilt.get("status") or "REBUILT", f"source={source_date}", t0)
+        return PackResolution(rebuilt, "REBUILT", f"REBUILT_FROM:{source_date}")
+
+    reason = "NO_SOURCE_DATA_IN_LOOKBACK:" + "; ".join(failures) if failures else "NO_SOURCE_DATA"
+    logger.warning(
+        "AI_PACK_REBUILD_NO_SOURCE | index=%s | target=%s | looked_back=%d | detail=%s",
+        index_name, trading_date, max_lookback_sessions, reason,
+    )
+    await _log_rebuild(write_run_log, trading_date, index_name, "SKIPPED_NO_SOURCE_DATA", reason, t0)
+    return PackResolution(None, "UNAVAILABLE", reason)
+
+
+async def _log_rebuild(write_run_log, trading_date, index_name, status, error, t0) -> None:
+    """Audit every rebuild attempt in ai_run_log — the operator must be able
+    to see that a pack was reconstructed (and from which source day) rather
+    than silently appearing."""
+    try:
+        await write_run_log({
+            "run_date": trading_date, "job": JOB_PACK_LAZY_REBUILD,
+            "index_name": index_name, "status": status, "error": error,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        })
+    except Exception as exc:  # audit must never break the caller
+        logger.warning("AI_PACK_REBUILD_LOG_FAILED | error=%s", exc)
 
 
 async def _to_thread_call(fn, *args, **kwargs):

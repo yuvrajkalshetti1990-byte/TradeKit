@@ -11,4 +11,7 @@ pydantic>=2.5.0
 fyers-apiv3>=3.0.0
 kiteconnect>=5.0.0
 certifi>=2024.0.0
-anthropic==0.69.0
+# NOTE: no LLM vendor SDK is required. The AI engine's providers
+# (Anthropic/OpenAI/Gemini/Ollama) all speak plain HTTP via httpx above —
+# see app/ai_intel/llm/providers.py for why (one JSON POST each, and a
+# missing SDK previously degraded production silently).

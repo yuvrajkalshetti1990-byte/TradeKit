@@ -44,6 +44,12 @@ logger = logging.getLogger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
 PHASE1_DEADLINE_HHMM = (9, 11, 0)  # 09:11:00 IST — design's hard watchdog
 
+# Lazy-pack-rebuild budgeting (see context_builder's "Lazy pack resolution").
+# Phase 1 must never let a rebuild consume the LLM's own 20s + 12s retry
+# budget, so the rebuild gets at most (time-to-deadline - this reserve).
+PHASE1_LLM_BUDGET_RESERVE_SEC = 40.0
+PACK_REBUILD_MAX_BUDGET_SEC = 90.0
+
 
 def default_phase1_deadline(trading_date: str) -> datetime:
     d = date.fromisoformat(trading_date)
@@ -254,7 +260,7 @@ async def run_phase2(
     only bound needed (design does not specify a Phase-2 analogue of the
     09:11:00 watchdog)."""
     from db.ai_models import (
-        get_latest_context_pack, get_latest_prediction, insert_prediction,
+        get_latest_prediction, insert_prediction,
         mark_prediction_ready, transition_prediction, update_prediction_fields,
         write_run_log,
     )
@@ -264,10 +270,12 @@ async def run_phase2(
 
     async def _log_and_return(status: str, prediction_id: int | None = None,
                                degraded: bool | None = None,
-                               phase1_verdict: str | None = None) -> dict[str, Any]:
+                               phase1_verdict: str | None = None,
+                               error: str | None = None) -> dict[str, Any]:
         await write_run_log({
             "run_date": trading_date, "job": job_name, "index_name": index_name,
-            "status": status, "duration_ms": int((time.monotonic() - t0) * 1000),
+            "status": status, "error": error,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
         })
         return {"status": status, "prediction_id": prediction_id,
                 "degraded": degraded, "phase1_verdict": phase1_verdict}
@@ -276,10 +284,22 @@ async def run_phase2(
         logger.info("AI_PHASE2_SKIPPED_KILL_SWITCH | index=%s | date=%s", index_name, trading_date)
         return await _log_and_return("SKIPPED_KILL_SWITCH")
 
-    pack_row = await get_latest_context_pack(trading_date, index_name)
-    if pack_row is None:
-        logger.warning("AI_PHASE2_NO_PACK | index=%s | date=%s", index_name, trading_date)
-        return await _log_and_return("SKIPPED_NO_PACK")
+    # Pack is a cache, not a dependency — rebuild on demand (no external
+    # deadline bounds Phase 2, so it gets the full default budget).
+    from app.ai_intel.context_builder import ensure_context_pack
+    resolution = await ensure_context_pack(index_name, trading_date)
+    if resolution.pack is None:
+        logger.warning(
+            "AI_PHASE2_NO_PACK | index=%s | date=%s | reason=%s",
+            index_name, trading_date, resolution.reason,
+        )
+        return await _log_and_return("SKIPPED_NO_PACK", error=resolution.reason)
+    if resolution.source == "REBUILT":
+        logger.info(
+            "AI_PHASE2_PACK_REBUILT | index=%s | date=%s | %s",
+            index_name, trading_date, resolution.reason,
+        )
+    pack_row = resolution.pack
     pack = json.loads(pack_row["payload_json"])
 
     if run_seq is None:
@@ -340,8 +360,8 @@ async def run_phase2(
         verdict, verdict_reason, trigger_type,
     )
 
-    from app.ai_intel.llm.client import review as llm_review, MODEL_PHASE2
-    llm_outcome = await llm_review(rules_output, pack, model=MODEL_PHASE2, prompt_version="p2@v1")
+    from app.ai_intel.llm.client import review as llm_review
+    llm_outcome = await llm_review(rules_output, pack, phase="phase2", prompt_version="p2@v1")
 
     from app.ai_intel.calibration import get_calibrated_confidence
     calibrated_confidence, calibration_source = await get_calibrated_confidence(
@@ -435,7 +455,7 @@ async def run_phase1(
     09:08:15 fire (PRE_OPEN) — the same underlying logic, a different
     run-log identity so restart reconstruction can tell them apart."""
     from db.ai_models import (
-        get_latest_context_pack, insert_prediction, mark_prediction_ready,
+        insert_prediction, mark_prediction_ready,
         update_prediction_fields, write_run_log,
     )
     from app.ai_intel import safety
@@ -446,10 +466,12 @@ async def run_phase1(
 
     async def _log_and_return(status: str, prediction_id: int | None = None,
                                degraded: bool | None = None,
-                               late_open_mode: bool | None = None) -> dict[str, Any]:
+                               late_open_mode: bool | None = None,
+                               error: str | None = None) -> dict[str, Any]:
         await write_run_log({
             "run_date": trading_date, "job": job_name, "index_name": index_name,
-            "status": status, "duration_ms": int((time.monotonic() - t0) * 1000),
+            "status": status, "error": error,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
         })
         return {"status": status, "prediction_id": prediction_id,
                 "degraded": degraded, "late_open_mode": late_open_mode}
@@ -458,10 +480,29 @@ async def run_phase1(
         logger.info("AI_PHASE1_SKIPPED_KILL_SWITCH | index=%s | date=%s", index_name, trading_date)
         return await _log_and_return("SKIPPED_KILL_SWITCH")
 
-    pack_row = await get_latest_context_pack(trading_date, index_name)
-    if pack_row is None:
-        logger.warning("AI_PHASE1_NO_PACK | index=%s | date=%s", index_name, trading_date)
-        return await _log_and_return("SKIPPED_NO_PACK")
+    # The pack is a cache, not a hard dependency: rebuild it on demand if the
+    # post-close job never ran (design correction — see context_builder's
+    # "Lazy pack resolution" note). The rebuild budget is bounded by the
+    # ABSOLUTE remaining time to the 09:11:00 deadline minus a reserve for
+    # the LLM call, so a slow rebuild can never eat Phase 1's own watchdog.
+    from app.ai_intel.context_builder import ensure_context_pack
+    pack_budget = min(
+        PACK_REBUILD_MAX_BUDGET_SEC,
+        (deadline - datetime.now(_IST)).total_seconds() - PHASE1_LLM_BUDGET_RESERVE_SEC,
+    )
+    resolution = await ensure_context_pack(index_name, trading_date, timeout=pack_budget)
+    if resolution.pack is None:
+        logger.warning(
+            "AI_PHASE1_NO_PACK | index=%s | date=%s | reason=%s",
+            index_name, trading_date, resolution.reason,
+        )
+        return await _log_and_return("SKIPPED_NO_PACK", error=resolution.reason)
+    if resolution.source == "REBUILT":
+        logger.info(
+            "AI_PHASE1_PACK_REBUILT | index=%s | date=%s | %s",
+            index_name, trading_date, resolution.reason,
+        )
+    pack_row = resolution.pack
     pack = json.loads(pack_row["payload_json"])
 
     selected_strikes = await _gather_selected_strikes(index_name, trading_date)
@@ -518,10 +559,10 @@ async def run_phase1(
             index_name, trading_date, remaining,
         )
     else:
-        from app.ai_intel.llm.client import review as llm_review, MODEL_PHASE1
+        from app.ai_intel.llm.client import review as llm_review
         try:
             llm_outcome = await asyncio.wait_for(
-                llm_review(rules_output, pack, model=MODEL_PHASE1, prompt_version="p1@v1"),
+                llm_review(rules_output, pack, phase="phase1", prompt_version="p1@v1"),
                 timeout=remaining,
             )
         except asyncio.TimeoutError:

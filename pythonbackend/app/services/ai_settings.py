@@ -54,6 +54,14 @@ DEFAULTS: dict[str, Any] = {
     "modelTier": "BALANCED",
     "indices": ["NIFTY"],
     "confidenceDisplayFloor": 0.0,
+    # Provider is configuration, not code (design §12.1: "Model strings are
+    # config, never code"). ANTHROPIC stays the default so an existing
+    # deployment's behaviour is unchanged by upgrading.
+    "llmProvider": "ANTHROPIC",
+    # None -> use the selected provider's per-phase default (see
+    # app/ai_intel/llm/providers.DEFAULT_MODELS), honouring modelTier.
+    "llmModelPhase1": None,
+    "llmModelPhase2": None,
 }
 
 _BOOL_KEYS = (
@@ -136,6 +144,27 @@ def _validate_one(key: str, val: Any) -> Any:
             if v not in seen:
                 seen.append(v)
         return seen
+
+    if key == "llmProvider":
+        from app.ai_intel.llm.providers import SUPPORTED_PROVIDERS
+        up = str(val).upper()
+        if up not in SUPPORTED_PROVIDERS:
+            raise ValueError(
+                f"{key} must be one of {sorted(SUPPORTED_PROVIDERS)}, got {val!r}"
+            )
+        return up
+
+    if key in ("llmModelPhase1", "llmModelPhase2"):
+        # None/"" = "use the provider's default for this phase". Any other
+        # value is passed to the provider verbatim — deliberately NOT
+        # validated against an allowlist: model names change faster than this
+        # codebase ships, and an unknown name fails loudly at call time
+        # (degrading to rules-only) rather than being silently rejected here.
+        if val is None or val == "":
+            return None
+        if not isinstance(val, str):
+            raise ValueError(f"{key} must be a string or null, got {val!r}")
+        return val
 
     if key == "confidenceDisplayFloor":
         if not isinstance(val, (int, float)) or isinstance(val, bool) or not (0 <= val <= 1):

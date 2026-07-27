@@ -36,6 +36,9 @@ interface AiSettings {
   phase2MaxRerunsPerDay: number;
   timelineRescoresEnabled: boolean;
   modelTier: 'ECONOMY' | 'BALANCED';
+  llmProvider: 'ANTHROPIC' | 'OPENAI' | 'GEMINI' | 'OLLAMA';
+  llmModelPhase1: string | null;
+  llmModelPhase2: string | null;
   indices: string[];
   confidenceDisplayFloor: number;
 }
@@ -57,12 +60,16 @@ const DEFAULTS: AiSettings = {
   phase2MaxRerunsPerDay: 3,
   timelineRescoresEnabled: true,
   modelTier: 'BALANCED',
+  llmProvider: 'ANTHROPIC',
+  llmModelPhase1: null,
+  llmModelPhase2: null,
   indices: ['NIFTY'],
   confidenceDisplayFloor: 0,
 };
 
 const POLL_MS = 10000;
 const ALL_INDICES = ['NIFTY', 'BANKNIFTY', 'SENSEX'];
+const LLM_PROVIDERS = ['ANTHROPIC', 'OPENAI', 'GEMINI', 'OLLAMA'] as const;
 
 interface AiSettingsResponse {
   status: string;
@@ -270,6 +277,39 @@ export default function AiSettingsPanel() {
       {/* Model + indices */}
       <div className="bg-[#111827] border border-gray-700 rounded-lg p-4 space-y-3">
         <div className="text-gray-200 text-sm font-medium">Model &amp; Indices</div>
+        <div className="flex items-center gap-3 flex-wrap">
+          <label className="text-gray-400 text-sm w-44">LLM provider</label>
+          <div className="seg-dark">
+            {LLM_PROVIDERS.map((prov) => (
+              <button key={prov} onClick={() => markDirty('llmProvider', prov)}
+                className={s.llmProvider === prov ? 'on' : ''}>
+                {prov}
+              </button>
+            ))}
+          </div>
+        </div>
+        <p className="text-[11px] text-gray-500 -mt-1">
+          Set the matching API key in the backend <code>.env</code>
+          (<code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> /
+          <code>GEMINI_API_KEY</code>); Ollama is self-hosted and needs only
+          <code>OLLAMA_BASE_URL</code>. If the selected provider has no
+          credential, the engine publishes rules-only recommendations instead
+          of failing.
+        </p>
+        <div className="flex items-center gap-3">
+          <label className="text-gray-400 text-sm w-44">Phase 1 model</label>
+          <input type="text" value={s.llmModelPhase1 ?? ''}
+            placeholder="provider default"
+            onChange={(e) => markDirty('llmModelPhase1', e.target.value || null)}
+            className="bg-[#0f172a] border border-gray-700 rounded px-2 py-1 text-sm text-gray-200 w-64" />
+        </div>
+        <div className="flex items-center gap-3">
+          <label className="text-gray-400 text-sm w-44">Phase 2 model</label>
+          <input type="text" value={s.llmModelPhase2 ?? ''}
+            placeholder="provider default"
+            onChange={(e) => markDirty('llmModelPhase2', e.target.value || null)}
+            className="bg-[#0f172a] border border-gray-700 rounded px-2 py-1 text-sm text-gray-200 w-64" />
+        </div>
         <div className="flex items-center gap-3">
           <label className="text-gray-400 text-sm w-44">Model tier</label>
           <div className="seg-dark">

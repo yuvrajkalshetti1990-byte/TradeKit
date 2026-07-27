@@ -137,12 +137,14 @@ async def run_periodic_rescore(index_name: str, trading_date: str) -> dict[str, 
     if evidence is None:
         return {"status": "SKIPPED_NO_EVIDENCE"}
 
-    from db.ai_models import get_latest_context_pack
+    # Pack is a cache, not a dependency (see context_builder's "Lazy pack
+    # resolution") — a re-score can rebuild it on demand like any other phase.
+    from app.ai_intel.context_builder import ensure_context_pack
     import json
-    pack_row = await get_latest_context_pack(trading_date, index_name)
-    if pack_row is None:
-        return {"status": "SKIPPED_NO_PACK"}
-    pack = json.loads(pack_row["payload_json"])
+    resolution = await ensure_context_pack(index_name, trading_date)
+    if resolution.pack is None:
+        return {"status": "SKIPPED_NO_PACK", "reason": resolution.reason}
+    pack = json.loads(resolution.pack["payload_json"])
     chain_section = pack.get("chain") or {}
     price_section = pack.get("price") or {}
 
