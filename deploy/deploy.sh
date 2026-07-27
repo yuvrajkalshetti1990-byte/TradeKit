@@ -8,11 +8,15 @@
 # Pipeline:
 #   0. refuse to restart during NSE hours   --force-market-hours to override
 #   1. (optional) git pull                  --no-pull to skip
-#   2. restart the backend                  pm2 restart trading-backend
-#   3. wait until the backend is HEALTHY (polls GET / until HTTP 200)
-#   4. run scripts/pre_live_readiness.py — READ-ONLY certification
-#   5. capture the full report to deployment_logs/pre_live_readiness_<ts>.log
-#   6. exit non-zero if the readiness script fails
+#   2. sync Python dependencies             --no-deps to skip
+#   3. restart the backend                  pm2 restart trading-backend
+#   4. wait until the backend is HEALTHY (polls GET / until HTTP 200)
+#   5. run scripts/pre_live_readiness.py — READ-ONLY certification
+#   6. capture the full report to deployment_logs/pre_live_readiness_<ts>.log
+#   7. exit non-zero if the readiness script fails
+#
+# Optional: --with-frontend also rebuilds trading-ui and restarts the frontend
+# (off by default — this is the BACKEND pipeline; see step 2b).
 #
 # The readiness script is a DEPLOYMENT CERTIFICATION tool. It is deliberately NOT
 # wired into main.py, uvicorn startup, or the pm2 process itself: the trading
@@ -36,15 +40,21 @@ HEALTH_PATH="${HEALTH_PATH:-/}"
 HEALTH_TIMEOUT_SEC="${HEALTH_TIMEOUT_SEC:-90}"
 HEALTH_INTERVAL_SEC="${HEALTH_INTERVAL_SEC:-2}"
 LOG_DIR="${LOG_DIR:-${REPO_ROOT}/deployment_logs}"
+REQUIREMENTS="${REQUIREMENTS:-${REPO_ROOT}/pythonbackend/requirements.txt}"
+PM2_FRONTEND_NAME="${PM2_FRONTEND_NAME:-trading-frontend}"
 DO_PULL=1
+DO_DEPS=1
+DO_FRONTEND=0
 
 FORCE_MARKET_HOURS=0
 
 for arg in "$@"; do
   case "$arg" in
     --no-pull) DO_PULL=0 ;;
+    --no-deps) DO_DEPS=0 ;;
+    --with-frontend) DO_FRONTEND=1 ;;
     --force-market-hours) FORCE_MARKET_HOURS=1 ;;
-    -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "deploy.sh: unknown argument '$arg'" >&2; exit 2 ;;
   esac
 done
@@ -79,7 +89,7 @@ IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
 IST_DOW="$(TZ=Asia/Kolkata date +%u)"     # 1=Mon .. 7=Sun
 if [[ "${IST_DOW}" -le 5 && "${IST_HHMM}" > "0914" && "${IST_HHMM}" < "1531" ]]; then
   if [[ "${FORCE_MARKET_HOURS}" -ne 1 ]]; then
-    log "step 0/6  MARKET HOURS ($(TZ=Asia/Kolkata date +%H:%M) IST) — restart REFUSED"
+    log "step 0/7  MARKET HOURS ($(TZ=Asia/Kolkata date +%H:%M) IST) — restart REFUSED"
     cat >&2 <<EOF
 
   The NSE session is open (09:15-15:30 IST, Mon-Fri). Restarting the backend now
@@ -98,27 +108,72 @@ if [[ "${IST_DOW}" -le 5 && "${IST_HHMM}" > "0914" && "${IST_HHMM}" < "1531" ]];
 EOF
     fail "refusing to restart during market hours (override: --force-market-hours)"
   fi
-  log "step 0/6  MARKET HOURS — restart FORCED by operator (--force-market-hours)"
+  log "step 0/7  MARKET HOURS — restart FORCED by operator (--force-market-hours)"
 else
-  log "step 0/6  outside market hours ($(TZ=Asia/Kolkata date +%H:%M) IST) — safe to restart"
+  log "step 0/7  outside market hours ($(TZ=Asia/Kolkata date +%H:%M) IST) — safe to restart"
 fi
 
 # ── 1. Pull ──────────────────────────────────────────────────────────────────
 if [[ "${DO_PULL}" -eq 1 ]]; then
-  log "step 1/6  git pull"
+  log "step 1/7  git pull"
   git pull --ff-only
 else
-  log "step 1/6  git pull SKIPPED (--no-pull)"
+  log "step 1/7  git pull SKIPPED (--no-pull)"
 fi
 log "commit    $(git rev-parse --short HEAD)"
 
-# ── 2. Restart backend ───────────────────────────────────────────────────────
-log "step 2/6  pm2 restart ${PM2_BACKEND_NAME}"
+# ── 2. Sync Python dependencies ──────────────────────────────────────────────
+# The gap this closes (found 2026-07-27): the pipeline pulled code and restarted,
+# but never installed anything. A commit that ADDED a requirement therefore
+# deployed "successfully" with the dependency missing on the server. That is not
+# a loud failure — guarded imports mean the feature silently degrades while every
+# health check and the readiness gate still pass. The AI engine shipped a pinned
+# `anthropic` line that was never installed for exactly this reason, and would
+# have published rules-only forever while looking healthy.
+#
+# Installed into "${PY}" (the SAME interpreter pm2 runs the backend under), never
+# a system python, so the process that restarts below is the one that gets the
+# packages.
+#
+# NOT `--upgrade`, deliberately. Several requirements are floors (`>=`), and pip
+# without -U leaves an already-satisfied requirement completely alone — it only
+# installs what is missing or version-unsatisfied. A blanket upgrade on every
+# deploy could silently move fastapi/pydantic/numpy under a live trading process,
+# which is precisely the kind of unrequested change a deploy must never make.
+#
+# A failure here aborts BEFORE the restart (ERR trap), so a broken dependency set
+# can never take the running backend down with it.
+if [[ "${DO_DEPS}" -eq 1 ]]; then
+  if [[ -f "${REQUIREMENTS}" ]]; then
+    log "step 2/7  pip install -r ${REQUIREMENTS#${REPO_ROOT}/}"
+    "${PY}" -m pip install --disable-pip-version-check --no-input -r "${REQUIREMENTS}" \
+      2>&1 | sed 's/^/          /'
+    log "          dependencies satisfied"
+  else
+    fail "requirements file not found: ${REQUIREMENTS}"
+  fi
+else
+  log "step 2/7  dependency sync SKIPPED (--no-deps)"
+fi
+
+# ── 2b. Optional frontend rebuild ────────────────────────────────────────────
+# Off by default: this is the backend pipeline, and a Next.js build is slow and
+# unrelated to backend certification. Opt in when the deploy contains UI changes,
+# which otherwise require the documented manual `npm run build` step.
+if [[ "${DO_FRONTEND}" -eq 1 ]]; then
+  log "step 2b/7 rebuilding trading-ui (--with-frontend)"
+  ( cd "${REPO_ROOT}/trading-ui" && npm run build ) 2>&1 | tail -20 | sed 's/^/          /'
+  pm2 restart "${PM2_FRONTEND_NAME}" --update-env >/dev/null
+  log "          frontend rebuilt and ${PM2_FRONTEND_NAME} restarted"
+fi
+
+# ── 3. Restart backend ───────────────────────────────────────────────────────
+log "step 3/7  pm2 restart ${PM2_BACKEND_NAME}"
 pm2 restart "${PM2_BACKEND_NAME}" --update-env >/dev/null
 log "          restarted"
 
-# ── 3. Wait for health ───────────────────────────────────────────────────────
-log "step 3/6  waiting for health at ${BASE_URL}${HEALTH_PATH} (timeout ${HEALTH_TIMEOUT_SEC}s)"
+# ── 4. Wait for health ───────────────────────────────────────────────────────
+log "step 4/7  waiting for health at ${BASE_URL}${HEALTH_PATH} (timeout ${HEALTH_TIMEOUT_SEC}s)"
 deadline=$(( SECONDS + HEALTH_TIMEOUT_SEC ))
 healthy=0
 while (( SECONDS < deadline )); do
@@ -133,9 +188,9 @@ if [[ "${healthy}" -ne 1 ]]; then
 fi
 log "          healthy (HTTP 200)"
 
-# ── 4+5. Readiness certification, captured to the timestamped report ─────────
+# ── 5+6. Readiness certification, captured to the timestamped report ─────────
 # Never let a readiness failure trip the ERR trap before the report is written.
-log "step 4/6  running scripts/pre_live_readiness.py"
+log "step 5/7  running scripts/pre_live_readiness.py"
 set +e
 (
   echo "==============================================================="
@@ -154,16 +209,16 @@ set +e
 readiness_rc=$?
 set -e
 
-log "step 5/6  report stored -> ${REPORT}"
+log "step 6/7  report stored -> ${REPORT}"
 grep -E '^(PRE_LIVE_READINESS|RUNTIME|SCHEMA|MIGRATION|RECONCILIATION|BROKER|OVERALL|REASON)=' \
   "${REPORT}" | sed 's/^/          /' || true
 
-# ── 6. Gate ──────────────────────────────────────────────────────────────────
+# ── 7. Gate ──────────────────────────────────────────────────────────────────
 if [[ "${readiness_rc}" -ne 0 ]]; then
-  log "step 6/6  readiness FAILED (exit ${readiness_rc}) — full report follows"
+  log "step 7/7  readiness FAILED (exit ${readiness_rc}) — full report follows"
   sed 's/^/          /' "${REPORT}" >&2
   fail "DEPLOYMENT NOT CERTIFIED. Backend is running but NOT cleared for supervised LIVE validation. See ${REPORT}"
 fi
 
-log "step 6/6  readiness PASS"
+log "step 7/7  readiness PASS"
 log "DEPLOYMENT CERTIFIED — Overall PASS. Report: ${REPORT}"
