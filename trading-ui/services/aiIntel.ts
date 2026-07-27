@@ -2,7 +2,7 @@
  * Advisory-only, read-only except the rate-limited manual re-run trigger.
  * Never computes strategy state client-side (Architecture Law #1) — every
  * field here is exactly what the backend already decided. */
-import { getJson, postJson } from "./http";
+import { getJson, postJson, putJson, del } from "./http";
 
 export interface AiStrikeCandidate {
   label: string;
@@ -107,6 +107,10 @@ export interface AiStatusResponse {
   data: {
     masterEnabled: boolean;
     indices: string[];
+    llmProvider?: string;
+    llmReady?: boolean;
+    llmCredential?: AiCredentialStatus;
+    llmReadyReason?: string | null;
     circuitBreaker: {
       consecutiveFailures: number;
       open: boolean;
@@ -128,6 +132,37 @@ export function getAiPredictions(index: string, page = 1, pageSize = 20) {
   return getJson<AiPredictionsResponse>(
     `/api/v1/ai-intel/predictions?index=${encodeURIComponent(index)}&page=${page}&page_size=${pageSize}`,
   );
+}
+
+export interface AiCredentialStatus {
+  provider: string;
+  configured: boolean;
+  source: "STORE" | "ENV" | "NONE";
+  /** Masked hint only — the server never returns a raw secret. */
+  masked: string | null;
+}
+
+export interface AiCredentialsResponse {
+  status: string;
+  data: {
+    selectedProvider: string;
+    selectedProviderConfigured: boolean;
+    providers: AiCredentialStatus[];
+  };
+}
+
+export function getAiCredentials() {
+  return getJson<AiCredentialsResponse>(`/api/v1/ai-intel/credentials`);
+}
+
+/** Send a secret to the server. It is stored server-side and never echoed
+ *  back — the response carries only masked status. */
+export function putAiCredential(provider: string, value: string) {
+  return putJson(`/api/v1/ai-intel/credentials/${encodeURIComponent(provider)}`, { value });
+}
+
+export function deleteAiCredential(provider: string) {
+  return del(`/api/v1/ai-intel/credentials/${encodeURIComponent(provider)}`);
 }
 
 export function getAiStatus() {

@@ -93,6 +93,10 @@ pythonbackend/data/automation_settings.json
 # (written by PUT /api/v1/ai-intel/settings; committing it would re-bake
 # whatever masterEnabled/indices state a dev machine happened to be in).
 pythonbackend/data/ai_settings.json
+# LLM provider credentials written by Settings -> AI -> API Keys. SECRETS —
+# must never be committed. Stored 0600; see app/services/ai_credentials.py.
+pythonbackend/data/ai_credentials.json
+pythonbackend/data/ai_credentials.json.tmp
 # Runtime risk-config store (written by the Risk UI/API; machine-specific, not
 # source — committing it re-bakes dev-machine limits and shadows env in tests).
 pythonbackend/data/live_risk_config.json
