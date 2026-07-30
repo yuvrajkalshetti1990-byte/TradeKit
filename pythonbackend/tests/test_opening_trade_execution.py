@@ -170,6 +170,121 @@ async def test_ignore_logic_disabled_mode_inert():
     assert calls[0]["effective_price"] == 380.0
 
 
+# ── MarketOpenEntryService WIRING (the production tick-path caller) ────────
+# PR-review finding: the coordinator tests above supply opening_mode manually;
+# these tests prove the REAL caller (MarketOpenEntryService.on_tick) reads
+# config.openingTradeMode and threads opening_mode/opening_trade_price into
+# _execute_entry — i.e. the feature actually fires at runtime.
+
+
+class _EntryRecorder:
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    async def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+
+
+def _moe_runner(strike: StrikeState, config: StrategyConfig):
+    return SimpleNamespace(
+        config=config,
+        _mtm_halted={},
+        _entry_blocked_by_time_exit=lambda side, now: (False, ""),
+        _execute_entry=_EntryRecorder(),
+    )
+
+
+def _moe_strike() -> StrikeState:
+    s = _strike()
+    s.ce_session_tick_valid = True
+    s.pe_session_tick_valid = True
+    return s
+
+
+def _moe_cfg(mode: str, side: str = "SHORT") -> StrategyConfig:
+    cfg = StrategyConfig(index=IndexType.NIFTY)
+    if side == "SHORT":
+        cfg.long.enabled = False
+        cfg.short.enabled = True
+        cfg.short.ignore_logic = True
+        cfg.short.opening_trade_mode = mode
+        cfg.short.start_time = "09:15"
+    else:
+        cfg.short.enabled = False
+        cfg.long.enabled = True
+        cfg.long.ignore_logic = True
+        cfg.long.opening_trade_mode = mode
+        cfg.long.start_time = "09:15"
+        cfg.long.scope.s3 = True
+    return cfg
+
+
+MOE_TIME = datetime(2026, 7, 22, 9, 15, 30, tzinfo=IST)  # Wed, 30s after open
+
+
+async def _run_moe(mode: str, ce_ltp: float, pe_ltp: float, side: str = "SHORT"):
+    from app.strategy.market_open_entry_service import MarketOpenEntryService
+    from app.strategy.signal_engine import BarData
+
+    strike = _moe_strike()
+    runner = _moe_runner(strike, _moe_cfg(mode, side))
+    svc = MarketOpenEntryService(runner)
+    # Production (TickProcessor) always supplies a bar; the LONG eligibility
+    # path reads bar.ema/vwma/vwap. An empty BarData (all None/0.0) is the
+    # minimal honest stand-in — values are irrelevant to the ignore_logic gate.
+    await svc.on_tick(label=StrikeLabel.S3, strike=strike,
+                      strike_cfg=runner.config.strikes[2],  # S3
+                      bar=BarData(), ce_ltp=ce_ltp, pe_ltp=pe_ltp, now=MOE_TIME)
+    return runner._execute_entry.calls, strike, runner
+
+
+@pytest.mark.asyncio
+async def test_moe_wiring_both_golden():
+    """BOTH: wiring present, values byte-identical to pre-feature behavior."""
+    calls, strike, _ = await _run_moe("BOTH", 200.55, 180.45)
+    assert len(calls) == 1
+    _, kw = calls[0]
+    assert kw["opening_mode"] == "BOTH"
+    assert kw["opening_trade_price"] is None
+    assert kw["override_entry_price"] == pytest.approx(381.0)
+    assert kw["is_forced_entry"] is True
+    assert strike.forced_entry_used is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,leg_px", [("CE_ONLY", 200.55), ("PE_ONLY", 180.45)])
+async def test_moe_wiring_single_leg(mode, leg_px):
+    """The REAL caller threads the mode + the captured leg LTP; the combined
+    override (Pine anchor) is unchanged."""
+    calls, strike, _ = await _run_moe(mode, 200.55, 180.45)
+    assert len(calls) == 1
+    _, kw = calls[0]
+    assert kw["opening_mode"] == mode
+    assert kw["opening_trade_price"] == pytest.approx(leg_px)
+    assert kw["override_entry_price"] == pytest.approx(381.0)  # combined anchor
+    assert strike.forced_entry_used is True
+
+
+@pytest.mark.asyncio
+async def test_moe_wiring_long_side():
+    calls, _, _ = await _run_moe("CE_ONLY", 200.55, 180.45, side="LONG")
+    assert len(calls) == 1
+    _, kw = calls[0]
+    assert kw["opening_mode"] == "CE_ONLY"
+    assert kw["opening_trade_price"] == pytest.approx(200.55)
+
+
+@pytest.mark.asyncio
+async def test_moe_leg_price_unavailable_blocks():
+    """Missing leg LTP → BLOCKED_LEG_PRICE_UNAVAILABLE decision, no entry call,
+    latch consumed (existing forced-entry semantics)."""
+    calls, strike, runner = await _run_moe("CE_ONLY", 0.0, 180.45)
+    assert calls == []
+    assert strike.forced_entry_used is True
+    decisions = runner._moe_runtime.get("decisions", {})
+    assert decisions["S3:SHORT"]["outcome"] == "BLOCKED_LEG_PRICE_UNAVAILABLE"
+
+
 # ── select_leg_ltp integration shape used by the tick path ─────────────────
 
 
