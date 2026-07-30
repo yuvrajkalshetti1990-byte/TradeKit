@@ -73,6 +73,66 @@ async def _gather_selected_strikes(index_name: str, trading_date: str) -> list[f
     return [float(s["strike"]) for s in current["strikes"] if s.get("strike")]
 
 
+def _median_strike(strikes: list[float] | None) -> float | None:
+    """Opening ATM from the Strike Selection Master's S1–S5: the median of the
+    ladder IS the ATM by construction (ATM±offsets), and taking the median is
+    order-proof. None when the selection is absent/short."""
+    if not strikes or len(strikes) < 3:
+        return None
+    return sorted(strikes)[len(strikes) // 2]
+
+
+def _build_forecast_and_decision(
+    *,
+    pack: dict[str, Any],
+    rules_output: dict[str, Any],
+    calibrated_confidence: float | None,
+    calibration_source: str | None,
+    indicative_open: float | None,
+    opening_atm: float | None,
+) -> dict[str, Any]:
+    """Premium Forecast + Decision Engine hook (docs/IMPL_PLAN_AI_DECISION_ENGINE.md §5).
+
+    FAIL-OPEN by contract: any problem returns {} and the prediction persists
+    without the new fields — this hook can never break Phase 1's 09:11
+    deadline (pure math, no I/O) nor the existing pipeline. Deterministic and
+    LLM-free: inputs are the pack + the RULES output (+ calibration scalars),
+    never anything the LLM produced.
+    """
+    try:
+        from app.ai_intel.contracts import AIRecommendationResult, MarketAnalysisResult
+        from app.ai_intel.decision.decision_engine import compute_decision_score
+        from app.ai_intel.forecast.premium_forecast import build_premium_forecast
+
+        ma = MarketAnalysisResult.from_rules_output(
+            rules_output, calibrated_confidence, calibration_source,
+        )
+        pf = build_premium_forecast(
+            pack=pack, indicative_open=indicative_open, opening_atm=opening_atm,
+        )
+        if pf is None:
+            logger.info("AI_DECISION_SKIPPED_NO_FORECAST | forecast inputs unusable (fail-open)")
+            return {}
+        chain = pack.get("chain") or {}
+        price_section = pack.get("price") or {}
+        context = {
+            "priceRegime": (pack.get("regime") or {}).get("priceRegime"),
+            "ivRankValue": (chain.get("ivRank") or {}).get("value"),
+            "atrPts": (price_section.get("atrContext") or {}).get("atr"),
+        }
+        ds = compute_decision_score(ma, pf, context=context)
+        rec = AIRecommendationResult.from_decision_score(ds, ma, pf)
+        return {
+            "premium_forecast_json": pf.to_dict(),
+            "decision_json": rec.to_dict(),
+        }
+    except Exception as exc:  # noqa: BLE001 — advisory extra, never blocks the prediction
+        logger.warning(
+            "AI_DECISION_ENGINE_FAILED_OPEN | %s: %s", type(exc).__name__, exc,
+        )
+        return {}
+
+
 async def _next_phase2_run_seq(index_name: str, trading_date: str) -> int:
     """1 if Phase 2 hasn't run today yet, else (max existing run_seq) + 1.
     Shared by the scheduler's event-fire path and the manual re-run route —
@@ -387,6 +447,18 @@ async def run_phase2(
         risk_json["narrative"] = llm_outcome.risk_narrative
     merge_fields["risk_json"] = risk_json
 
+    # ── Premium Forecast + Decision Engine (deterministic, fail-open) ────────
+    # Phase 2 runs after the open: the ACTUAL spot is the forecast input and
+    # the selection's ATM (evidence) is the anchor — the contracts actually
+    # being traded (review Q3).
+    merge_fields.update(_build_forecast_and_decision(
+        pack=pack, rules_output=rules_output,
+        calibrated_confidence=merge_fields.get("confidence_calibrated"),
+        calibration_source=merge_fields.get("calibration_source"),
+        indicative_open=evidence.get("spot_price"),
+        opening_atm=evidence.get("atm_strike"),
+    ))
+
     await update_prediction_fields(prediction_id, merge_fields)
     superseded_same_phase = await mark_prediction_ready(prediction_id)
 
@@ -622,6 +694,15 @@ async def run_phase1(
             "risk_json": rules_output.get("risk_json") or {},
         }
         degraded = True
+
+    # ── Premium Forecast + Decision Engine (deterministic, fail-open) ────────
+    merge_fields.update(_build_forecast_and_decision(
+        pack=pack, rules_output=rules_output,
+        calibrated_confidence=merge_fields.get("confidence_calibrated"),
+        calibration_source=merge_fields.get("calibration_source"),
+        indicative_open=(open_snapshot["price"] if open_snapshot else None),
+        opening_atm=_median_strike(selected_strikes),
+    ))
 
     await update_prediction_fields(prediction_id, merge_fields)
     superseded_same_phase = await mark_prediction_ready(prediction_id)

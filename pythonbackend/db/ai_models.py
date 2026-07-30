@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS ai_predictions (
     reasoning              TEXT,
     evidence_json          TEXT,
     factors_json           TEXT,
+    premium_forecast_json  TEXT,
+    decision_json          TEXT,
     degraded               INTEGER DEFAULT 0,
     late_open_mode         INTEGER DEFAULT 0,
     raw_request_ref        TEXT,
@@ -239,6 +241,10 @@ AI_INDEX_DDL: tuple[str, ...] = (
 # PRAGMA, keeping this a single statement per column).
 AI_PREDICTIONS_ADDED_COLUMNS: tuple[str, ...] = (
     "factors_json TEXT",
+    # AI Decision Engine (docs/IMPL_PLAN_AI_DECISION_ENGINE.md §5) — nullable,
+    # additive; old rows/readers unaffected.
+    "premium_forecast_json TEXT",
+    "decision_json TEXT",
 )
 
 
@@ -475,11 +481,13 @@ _PREDICTION_COLUMNS: tuple[str, ...] = (
     "llm_adjustments_json", "llm_disagreement", "risk_json", "reasoning",
     "evidence_json", "factors_json", "degraded", "late_open_mode",
     "raw_request_ref", "raw_response_json", "latency_ms",
+    "premium_forecast_json", "decision_json",
 )
 
 _JSON_COLUMNS: frozenset[str] = frozenset({
     "strikes_json", "rules_output_json", "llm_adjustments_json", "risk_json",
     "evidence_json", "factors_json", "raw_response_json",
+    "premium_forecast_json", "decision_json",
 })
 
 
@@ -519,6 +527,9 @@ _UPDATABLE_PREDICTION_COLUMNS: frozenset[str] = frozenset({
     "llm_adjustments_json", "llm_disagreement", "risk_json", "reasoning",
     "evidence_json", "degraded", "late_open_mode", "raw_response_json",
     "latency_ms", "model",
+    # Decision Engine outputs — written ONLY by phases._build_forecast_and_decision
+    # (deterministic, never LLM-derived; isolation pinned by tests).
+    "premium_forecast_json", "decision_json",
 })
 
 

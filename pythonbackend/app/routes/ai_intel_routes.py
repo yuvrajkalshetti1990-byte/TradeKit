@@ -153,6 +153,7 @@ async def post_run_phase(phase: str, payload: dict[str, Any] = Body(...)) -> Any
 _JSON_PREDICTION_FIELDS = (
     "strikes_json", "rules_output_json", "llm_adjustments_json", "risk_json",
     "evidence_json", "factors_json",
+    "premium_forecast_json", "decision_json",
 )
 
 
@@ -186,6 +187,9 @@ def _serialize_prediction(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "reasoning": parsed.get("reasoning"),
         "evidenceJson": parsed.get("evidence_json"),
         "factorsJson": parsed.get("factors_json"),
+        # AI Decision Engine (additive — None on pre-feature rows).
+        "premiumForecast": parsed.get("premium_forecast_json"),
+        "decision": parsed.get("decision_json"),
         "degraded": bool(parsed.get("degraded")),
         "lateOpenMode": bool(parsed.get("late_open_mode")),
         "llmDisagreement": bool(parsed.get("llm_disagreement")),
