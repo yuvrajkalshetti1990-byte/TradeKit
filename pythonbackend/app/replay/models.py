@@ -277,6 +277,9 @@ class ReplayTrade:
     status: str = "OPEN"           # OPEN / CLOSED
     trusted: bool = False
     notes: str = ""
+    # Opening Trade Mode: STR (combined straddle, default) | CE | PE — non-STR only
+    # for the ignore_logic opening entry (docs/IMPL_PLAN_OPENING_TRADE_MODE.md).
+    option_type: str = "STR"
 
 
 @dataclass

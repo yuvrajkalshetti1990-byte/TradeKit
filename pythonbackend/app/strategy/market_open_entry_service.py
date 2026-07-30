@@ -259,14 +259,38 @@ class MarketOpenEntryService:
             return True
 
         entry_price = round(ce_ltp + pe_ltp, 2)  # live price at execution (approved)
+
+        # ── Opening Trade Mode (docs/IMPL_PLAN_OPENING_TRADE_MODE.md) ──────────
+        # override_entry_price stays the COMBINED price (Pine decision anchors
+        # ep/epLong/hh live on the synthetic series — audit v2.1 §9 Option A).
+        # The TRADE row prices at the selected leg's captured LTP. BOTH → both
+        # values identical to today (byte-identical behavior).
+        from app.strategy.config import opening_option_type
+        from app.strategy.leg_pricing import select_leg_ltp
+        from app.strategy.types import OptionType
+        _opening_mode = getattr(leg, "opening_trade_mode", "BOTH")
+        _opt_type = opening_option_type(_opening_mode)
+        _trade_price: float | None = None
+        if _opt_type is not OptionType.STR:
+            _leg_ltp = select_leg_ltp(_opt_type, ce_ltp, pe_ltp)
+            if _leg_ltp is None:
+                # Fail-closed: latch already consumed above (existing semantics).
+                self._decision(side=side, label=label, strike=strike, now=now,
+                               start_dt=start_dt, deadline=deadline,
+                               outcome="BLOCKED_LEG_PRICE_UNAVAILABLE",
+                               detail=f"openingTradeMode={_opening_mode} leg LTP missing")
+                return True
+            _trade_price = round(_leg_ltp, 2)
+
         dummy = SignalResult(buy=(side == "LONG"), sell=(side == "SHORT"),
                              trig="FORCED_TICK")
         self._decision(side=side, label=label, strike=strike, now=now,
                        start_dt=start_dt, deadline=deadline, outcome="ENTER",
                        detail="both legs session-valid and tick-fresh",
-                       entry_price=entry_price)
+                       entry_price=(_trade_price if _trade_price is not None else entry_price))
         await self._r._execute_entry(
             label, dummy, TradeSource.LIVE, now, bar,
             override_entry_price=entry_price, is_forced_entry=True,
+            opening_mode=_opening_mode, opening_trade_price=_trade_price,
         )
         return True

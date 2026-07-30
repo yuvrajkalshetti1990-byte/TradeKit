@@ -85,6 +85,8 @@ export default function StrategySettingsModal({
   const [maxShortTrades, setMaxShortTrades] = useState('0');
   const [shortStartTime, setShortStartTime] = useState('14:00');
   const [ignoreLogicShort, setIgnoreLogicShort] = useState(false);
+  // Opening Trade Mode — instrument of the ignore-logic opening entry only.
+  const [openingTradeModeShort, setOpeningTradeModeShort] = useState<'BOTH' | 'CE_ONLY' | 'PE_ONLY'>('BOTH');
   const [restrictShortScope, setRestrictShortScope] = useState(true);
   const [shortScope, setShortScope] = useState<ScopeMap>({
     s1: false, s2: true, s3: true, s4: true, s5: false
@@ -108,6 +110,7 @@ export default function StrategySettingsModal({
   const [maxLongTrades, setMaxLongTrades] = useState('1');
   const [longStartTime, setLongStartTime] = useState('09:15');
   const [ignoreLogicLong, setIgnoreLogicLong] = useState(true);
+  const [openingTradeModeLong, setOpeningTradeModeLong] = useState<'BOTH' | 'CE_ONLY' | 'PE_ONLY'>('BOTH');
   const [longAdx, setLongAdx] = useState('20');
   const [longTimeExit, setLongTimeExit] = useState(true);
 
@@ -177,6 +180,7 @@ export default function StrategySettingsModal({
           setMaxShortTrades(String(config.short.maxTrades || '0'));
           setShortStartTime(config.short.startTime || '09:15');
           setIgnoreLogicShort(config.short.ignoreLogic ?? false);
+          setOpeningTradeModeShort(config.short.openingTradeMode ?? 'BOTH');
           setRestrictShortScope(config.short.restrictScope ?? true);
           if (config.short.scope) setShortScope(config.short.scope);
           if (config.short.days) setShortDays(config.short.days);
@@ -205,6 +209,7 @@ export default function StrategySettingsModal({
           setMaxLongTrades(String(config.long.maxTrades || '1'));
           setLongStartTime(config.long.startTime || '09:30');
           setIgnoreLogicLong(config.long.ignoreLogic ?? true);
+          setOpeningTradeModeLong(config.long.openingTradeMode ?? 'BOTH');
           setLongAdx(String(config.long.adxThreshold || '20'));
           setRestrictLongScope(config.long.restrictScope ?? true);
           if (config.long.scope) setLongScope(config.long.scope);
@@ -332,6 +337,7 @@ export default function StrategySettingsModal({
         maxTrades: parseInt(maxShortTrades) || 0,
         startTime: shortStartTime,
         ignoreLogic: ignoreLogicShort,
+        openingTradeMode: openingTradeModeShort,
         restrictScope: restrictShortScope,
         scope: shortScope,
         days: shortDays,
@@ -356,6 +362,7 @@ export default function StrategySettingsModal({
         maxTrades: parseInt(maxLongTrades) || 0,
         startTime: longStartTime,
         ignoreLogic: ignoreLogicLong,
+        openingTradeMode: openingTradeModeLong,
         adxThreshold: parseFloat(longAdx) || 0,
         strictEntry: true,
         restrictScope: restrictLongScope,
@@ -660,6 +667,7 @@ export default function StrategySettingsModal({
                 maxShortTrades={maxShortTrades} setMaxShortTrades={setMaxShortTrades}
                 shortStartTime={shortStartTime} setShortStartTime={setShortStartTime}
                 ignoreLogicShort={ignoreLogicShort} setIgnoreLogicShort={setIgnoreLogicShort}
+                openingTradeModeShort={openingTradeModeShort} setOpeningTradeModeShort={setOpeningTradeModeShort}
                 restrictShortScope={restrictShortScope} setRestrictShortScope={setRestrictShortScope}
                 shortScope={shortScope} setShortScope={setShortScope}
                 shortTimeExit={shortTimeExit} setShortTimeExit={setShortTimeExit}
@@ -680,6 +688,7 @@ export default function StrategySettingsModal({
                 maxLongTrades={maxLongTrades} setMaxLongTrades={setMaxLongTrades}
                 longStartTime={longStartTime} setLongStartTime={setLongStartTime}
                 ignoreLogicLong={ignoreLogicLong} setIgnoreLogicLong={setIgnoreLogicLong}
+                openingTradeModeLong={openingTradeModeLong} setOpeningTradeModeLong={setOpeningTradeModeLong}
                 longAdx={longAdx} setLongAdx={setLongAdx}
                 longTimeExit={longTimeExit} setLongTimeExit={setLongTimeExit}
                 longExitTime={longExitTime} setLongExitTime={setLongExitTime}

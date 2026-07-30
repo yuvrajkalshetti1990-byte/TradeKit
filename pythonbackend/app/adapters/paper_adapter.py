@@ -87,6 +87,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         regime_str: str,
         mode_str: str,
         t_type: str,
+        option_type: Any = None,   # OptionType — STR (default) | CE | PE (opening trade mode)
     ) -> OrderResult:
         """Create + persist a PAPER strategy trade.
 
@@ -135,7 +136,9 @@ class PaperExecutionAdapter(ExecutionAdapter):
             index=runner.config.index,
             strike_label=label.value,
             strike_price=runner._get_strike_config(label).price,
-            option_type=OptionType.STR,
+            # Opening Trade Mode: CE/PE only for the ignore_logic opening entry
+            # (caller decides); STR default preserves today's behavior byte-identical.
+            option_type=option_type if option_type is not None else OptionType.STR,
             direction=TradeDirection.LONG if is_long else TradeDirection.SHORT,
             signal_type=stype,
             entry_price=effective_price,

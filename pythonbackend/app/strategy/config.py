@@ -16,6 +16,23 @@ from typing import Any
 
 from app.strategy.types import CalcMode, IndexType, BrokerType, SlippageMode
 
+# Opening-trade instrument modes (applies ONLY to the ignore_logic opening entry).
+# See docs/AUDIT_SINGLE_LEG_STRIKE_SELECTION.md (v2.1) and docs/IMPL_PLAN_OPENING_TRADE_MODE.md.
+OPENING_TRADE_MODES = ("BOTH", "CE_ONLY", "PE_ONLY")
+
+
+def opening_option_type(mode: str | None):
+    """Map an opening_trade_mode value to the trade instrument (OptionType).
+
+    BOTH / unknown / None -> OptionType.STR (combined synthetic straddle — today's behavior)
+    CE_ONLY -> OptionType.CE
+    PE_ONLY -> OptionType.PE
+    """
+    from app.strategy.types import OptionType
+    return {"CE_ONLY": OptionType.CE, "PE_ONLY": OptionType.PE}.get(
+        str(mode).strip().upper() if mode else "", OptionType.STR
+    )
+
 
 @dataclass
 class StrikeConfig:
@@ -78,6 +95,9 @@ class ShortStrategyConfig:
     max_trades: int = 0              # 0 = unlimited
     start_time: str = "09:15"        # HH:MM
     ignore_logic: bool = False       # Use start time instead of signal
+    # BOTH | CE_ONLY | PE_ONLY — instrument of the ignore_logic OPENING entry only.
+    # Consumed with forced_entry_used; every other entry is always the CE+PE straddle.
+    opening_trade_mode: str = "BOTH"
     restrict_scope: bool = True
     scope: ScopeConfig = field(default_factory=lambda: ScopeConfig(
         s1=False, s2=True, s3=True, s4=True, s5=False
@@ -106,6 +126,8 @@ class LongStrategyConfig:
     max_trades: int = 1              # 0 = unlimited
     start_time: str = "09:15"        # HH:MM
     ignore_logic: bool = True        # Use start time instead of signal
+    # BOTH | CE_ONLY | PE_ONLY — instrument of the ignore_logic OPENING entry only.
+    opening_trade_mode: str = "BOTH"
     adx_threshold: float = 20.0     # Min ADX for long entry
     strict_entry: bool = True        # Strict entry filter
     restrict_scope: bool = True
@@ -428,6 +450,7 @@ class StrategyConfig:
                 "maxTrades": self.short.max_trades,
                 "startTime": self.short.start_time,
                 "ignoreLogic": self.short.ignore_logic,
+                "openingTradeMode": self.short.opening_trade_mode,
                 "restrictScope": self.short.restrict_scope,
                 "scope": {
                     "s1": self.short.scope.s1,
@@ -464,6 +487,7 @@ class StrategyConfig:
                 "maxTrades": self.long.max_trades,
                 "startTime": self.long.start_time,
                 "ignoreLogic": self.long.ignore_logic,
+                "openingTradeMode": self.long.opening_trade_mode,
                 "adxThreshold": self.long.adx_threshold,
                 "strictEntry": self.long.strict_entry,
                 "restrictScope": self.long.restrict_scope,
@@ -626,6 +650,10 @@ class StrategyConfig:
                 setattr(config.short.days, _d, bool(short_days[_d]))
         if "ignoreLogic" in short:
             config.short.ignore_logic = bool(short["ignoreLogic"])
+        if "openingTradeMode" in short:
+            _otm = str(short["openingTradeMode"]).strip().upper()
+            # Defense-in-depth normalization; the PUT route rejects invalid values with 400.
+            config.short.opening_trade_mode = _otm if _otm in OPENING_TRADE_MODES else "BOTH"
         if "restrictScope" in short:
             config.short.restrict_scope = bool(short["restrictScope"])
             
@@ -674,6 +702,9 @@ class StrategyConfig:
                 setattr(config.long.days, _d, bool(long_days[_d]))
         if "ignoreLogic" in lng:
             config.long.ignore_logic = bool(lng["ignoreLogic"])
+        if "openingTradeMode" in lng:
+            _otm = str(lng["openingTradeMode"]).strip().upper()
+            config.long.opening_trade_mode = _otm if _otm in OPENING_TRADE_MODES else "BOTH"
         if "adxThreshold" in lng:
             config.long.adx_threshold = float(lng["adxThreshold"])
         if "strictEntry" in lng:

@@ -84,8 +84,20 @@ class EntryCoordinator:
         bar: BarData,
         override_entry_price: float | None = None,
         is_forced_entry: bool = False,
+        opening_mode: str | None = None,
+        opening_trade_price: float | None = None,
     ) -> None:
         """Canonical entry execution logic.
+
+        Opening Trade Mode (docs/IMPL_PLAN_OPENING_TRADE_MODE.md) — ``opening_mode``
+        is non-None ONLY for the ignore_logic opening entry (candle reason
+        ``*_entry_ignore_logic`` or the tick forced path). It selects the TRADE
+        instrument (STR/CE/PE) and the trade row's entry price. The Pine
+        decision anchors (strike.ep / epLong / hh) ALWAYS stay on the synthetic
+        straddle price — exit/SL/TGT decisions remain on the combined series
+        (audit v2.1 §9 Option A). ``opening_trade_price`` optionally carries the
+        exact captured leg LTP from the tick forced path; when absent the leg
+        price resolves from strike state. BOTH/None → byte-identical behavior.
 
         LIVE-21 — ``is_forced_entry`` (default False) is passed through to
         ExecutionService.execute_entry so the LIVE readiness gate can relax ONLY the
@@ -117,6 +129,33 @@ class EntryCoordinator:
         strike = self._r.strikes[label]
         is_long = signal.buy
         effective_price = override_entry_price if override_entry_price is not None else strike.close
+
+        # ── Opening Trade Mode: resolve the TRADE instrument + settlement price ──
+        # Decision anchors (ep/epLong/hh below) keep effective_price (combined
+        # synthetic) — Pine parity. Only the trade row prices at the leg.
+        from app.strategy.config import opening_option_type
+        from app.strategy.leg_pricing import resolve_trade_price
+        from app.strategy.types import OptionType
+        opt_type = opening_option_type(opening_mode) if opening_mode else OptionType.STR
+        if opt_type is OptionType.STR:
+            trade_entry_price = effective_price
+        else:
+            trade_entry_price = (
+                opening_trade_price
+                if opening_trade_price is not None
+                else resolve_trade_price(strike, opt_type)
+            )
+            if trade_entry_price is None or trade_entry_price <= 0:
+                # Fail-closed BEFORE any strike-state mutation: no trade, no rollback
+                # needed. forced_entry_used latch semantics inherited from callers
+                # (audit v2.1 R2 note — consumption on gate-fire is existing behavior).
+                logger.error(
+                    f"EXECUTION_BLOCKED | reason=LEG_PRICE_UNAVAILABLE | "
+                    f"action=DROP_TRADE | strike={label.value} | "
+                    f"openingMode={opening_mode} | optionType={opt_type.value} | "
+                    f"time={current_time.strftime('%H:%M:%S')} IST"
+                )
+                return
 
         # ── P0 generic strategy-scope guard (final, authoritative, label-agnostic) ──
         # Last gate before ANY strike-state mutation or DB trade creation. Catches
@@ -198,12 +237,13 @@ class EntryCoordinator:
             signal=signal,
             source=source,
             current_time=current_time,
-            effective_price=effective_price,
+            effective_price=trade_entry_price,
             bar=bar,
             regime_str=regime_str,
             mode_str=mode_str,
             t_type=t_type,
             is_forced_entry=is_forced_entry,
+            option_type=opt_type,
         )
         if not adapter_result.accepted:
             # Same Guard-B rollback semantics as before. Reset strike state to allow

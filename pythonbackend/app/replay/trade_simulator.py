@@ -218,7 +218,16 @@ def simulate_strike_trades(
                 current_time=dt, buy_cond=sig.buy,
             )
             if exit_result.should_exit:
-                _close(active, close, ts, exit_result.reason)
+                # Opening Trade Mode: a CE/PE opening trade settles at its leg's
+                # candle close (embeds exist in every synthetic candle); STR keeps
+                # the combined close byte-identical. Fallback to combined if the
+                # embed is missing (legacy fixture), documented in the impl plan.
+                _exit_px = close
+                if active.option_type == "CE" and ce_close > 0:
+                    _exit_px = ce_close
+                elif active.option_type == "PE" and pe_close > 0:
+                    _exit_px = pe_close
+                _close(active, _exit_px, ts, exit_result.reason)
                 lSig = 0
                 ep = None
                 active = None
@@ -238,6 +247,22 @@ def simulate_strike_trades(
             if allowed:
                 if reason == "short_entry_ignore_logic":
                     forced_entry_used = True
+                # Opening Trade Mode (ignore_logic opening entry only): the TRADE may
+                # be CE/PE priced from the candle's leg embeds; the decision anchor
+                # ep stays on the combined series (audit v2.1 §9 Option A — mirrors
+                # live). Missing leg embed → fail-closed skip; latch stays consumed
+                # (mirrors live LEG_PRICE_UNAVAILABLE semantics).
+                _ot = "STR"
+                _entry_px = close
+                if reason == "short_entry_ignore_logic":
+                    from app.strategy.config import opening_option_type
+                    _ot = opening_option_type(short_cfg.opening_trade_mode).value
+                    if _ot == "CE":
+                        _entry_px = ce_close
+                    elif _ot == "PE":
+                        _entry_px = pe_close
+                    if _ot != "STR" and _entry_px <= 0:
+                        continue
                 lSig = -1
                 ep = close
                 cnt_short += 1
@@ -247,9 +272,9 @@ def simulate_strike_trades(
                     index=config.index.value, label=label, strike=strike_price,
                     direction="SHORT", trade_type=t_type, entry_time=ts,
                     entry_signal=(sig.trig if reason != "short_entry_ignore_logic" else "IGNORE_LOGIC"),
-                    entry_price=round(close, 2), entry_price_source=fill_model,
+                    entry_price=round(_entry_px, 2), entry_price_source=fill_model,
                     lots=short_cfg.lots, lot_size=lot_size, fill_model=fill_model,
-                    status="OPEN", trusted=False,
+                    status="OPEN", trusted=False, option_type=_ot,
                 )
                 trades.append(active)
 
@@ -268,7 +293,13 @@ def simulate_strike_trades(
                 current_time=dt, panic_long=sig.panic_long,
             )
             if exit_result.should_exit:
-                _close(active, close, ts, exit_result.reason)
+                # Opening Trade Mode: leg-aware settlement (see short-exit note above).
+                _exit_px = close
+                if active.option_type == "CE" and ce_close > 0:
+                    _exit_px = ce_close
+                elif active.option_type == "PE" and pe_close > 0:
+                    _exit_px = pe_close
+                _close(active, _exit_px, ts, exit_result.reason)
                 lSigLong = 0
                 epLong = None
                 active = None
@@ -291,6 +322,18 @@ def simulate_strike_trades(
             if allowed:
                 if reason == "long_entry_ignore_logic":
                     forced_entry_used = True
+                # Opening Trade Mode: see the short-entry note above (Option A).
+                _ot = "STR"
+                _entry_px = close
+                if reason == "long_entry_ignore_logic":
+                    from app.strategy.config import opening_option_type
+                    _ot = opening_option_type(long_cfg.opening_trade_mode).value
+                    if _ot == "CE":
+                        _entry_px = ce_close
+                    elif _ot == "PE":
+                        _entry_px = pe_close
+                    if _ot != "STR" and _entry_px <= 0:
+                        continue
                 lSigLong = 2
                 epLong = close
                 cnt_long += 1
@@ -300,9 +343,9 @@ def simulate_strike_trades(
                     index=config.index.value, label=label, strike=strike_price,
                     direction="LONG", trade_type=t_type, entry_time=ts,
                     entry_signal=(sig.trig if reason != "long_entry_ignore_logic" else "IGNORE_LOGIC"),
-                    entry_price=round(close, 2), entry_price_source=fill_model,
+                    entry_price=round(_entry_px, 2), entry_price_source=fill_model,
                     lots=long_cfg.lots, lot_size=lot_size, fill_model=fill_model,
-                    status="OPEN", trusted=False,
+                    status="OPEN", trusted=False, option_type=_ot,
                 )
                 trades.append(active)
 
