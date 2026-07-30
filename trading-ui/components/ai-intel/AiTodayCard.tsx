@@ -50,6 +50,25 @@ function factorVerdictLabel(verdict: string): string {
   return verdict.charAt(0) + verdict.slice(1).toLowerCase();
 }
 
+function bandColor(band: string): string {
+  if (band === 'HIGH') return 'var(--bull)';
+  if (band === 'MEDIUM') return 'var(--amber)';
+  return 'var(--bear)'; // LOW
+}
+
+function riskBandColor(band: string): string {
+  // Risk semantics invert: LOW risk is good.
+  if (band === 'LOW') return 'var(--bull)';
+  if (band === 'MEDIUM') return 'var(--amber)';
+  return 'var(--bear)';
+}
+
+function outlookColor(outlook: string): string {
+  if (outlook === 'EXPANSION') return 'var(--bull)';
+  if (outlook === 'CONTRACTION') return 'var(--bear)';
+  return 'var(--text-mid)';
+}
+
 export default function AiTodayCard({
   phaseLabel,
   prediction,
@@ -58,6 +77,7 @@ export default function AiTodayCard({
   prediction: AiPrediction | null;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   if (!prediction) {
     return (
@@ -112,6 +132,146 @@ export default function AiTodayCard({
           </span>
         )}
       </div>
+
+      {/* ── FINAL RECOMMENDATION (Decision Engine — deterministic, no LLM).
+             The component breakdown is ALWAYS rendered (review output
+             requirement): never only the final number. ─────────────────── */}
+      {p.decision && (
+        <div
+          className="mb-3 p-3 rounded border"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-1)' }}
+        >
+          <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+            <span className="text-[9px] uppercase tracking-wider" style={{ color: 'var(--text-lo)' }}>
+              Final Recommendation
+            </span>
+            <span className="tk-pill tk-pill-dim" title="Computed by the deterministic Decision Engine from Market Analysis + Premium Forecast. No LLM involvement — every number below traces to a calculation (open Audit).">
+              DETERMINISTIC
+            </span>
+          </div>
+          <div className="flex items-center gap-4 flex-wrap mb-2">
+            <span className="text-lg font-bold" style={{ color: 'var(--text-hi)' }}>
+              {p.decision.strategyDisplay}
+            </span>
+            <span className="text-[14px] font-mono font-semibold" style={{ color: bandColor(p.decision.confidenceBand) }}>
+              {Math.round(p.decision.decisionConfidence * 100)}% ({p.decision.confidenceBand})
+            </span>
+          </div>
+          {/* Derived-From — mandatory component breakdown */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-x-4 gap-y-1 text-[11px] mb-2">
+            <div>
+              <span style={{ color: 'var(--text-lo)' }}>Market Analysis </span>
+              <span className="font-mono" style={{ color: 'var(--text-hi)' }}>
+                {Math.round(p.decision.derivedFrom.marketAnalysisConfidence * 100)}%
+              </span>
+            </div>
+            <div>
+              <span style={{ color: 'var(--text-lo)' }}>Premium Forecast </span>
+              <span className="font-mono" style={{ color: 'var(--text-hi)' }}>
+                {Math.round(p.decision.derivedFrom.premiumForecastConfidence * 100)}%
+              </span>
+            </div>
+            <div>
+              <span style={{ color: 'var(--text-lo)' }}>Agreement </span>
+              <span style={{ color: bandColor(p.decision.derivedFrom.modelAgreement) }}>
+                {p.decision.derivedFrom.modelAgreement}
+              </span>
+            </div>
+            <div>
+              <span style={{ color: 'var(--text-lo)' }}>Risk </span>
+              <span style={{ color: riskBandColor(p.decision.derivedFrom.riskAssessment) }}>
+                {p.decision.derivedFrom.riskAssessment}
+              </span>
+            </div>
+            <div>
+              <span style={{ color: 'var(--text-lo)' }}>Suitability </span>
+              <span style={{ color: bandColor(p.decision.derivedFrom.strategySuitability) }}>
+                {p.decision.derivedFrom.strategySuitability}
+              </span>
+            </div>
+          </div>
+          <div className="text-[11px] leading-snug mb-1" style={{ color: 'var(--text)' }}>
+            {p.decision.reason}
+          </div>
+          {p.decision.riskFactors.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-1">
+              {p.decision.riskFactors.map((r, i) => (
+                <span key={i} className="tk-pill tk-pill-warn" title={r.detail}>
+                  {r.label}
+                </span>
+              ))}
+            </div>
+          )}
+          <button
+            onClick={() => setAuditOpen((v) => !v)}
+            className="text-[11px] underline"
+            style={{ color: 'var(--accent)' }}
+          >
+            {auditOpen ? 'Hide audit' : 'Audit'}
+          </button>
+          {auditOpen && (
+            <div className="mt-2 text-[11px] font-mono">
+              <table className="w-full text-left">
+                <thead>
+                  <tr style={{ color: 'var(--text-lo)' }}>
+                    <th className="pr-2 font-normal">Strategy</th>
+                    <th className="pr-2 font-normal">Total</th>
+                    <th className="pr-2 font-normal">Dir</th>
+                    <th className="pr-2 font-normal">Prem</th>
+                    <th className="pr-2 font-normal">Agree</th>
+                    <th className="pr-2 font-normal">Risk−</th>
+                  </tr>
+                </thead>
+                <tbody style={{ color: 'var(--text)' }}>
+                  {p.decision.scores.map((s) => (
+                    <tr key={s.strategy} style={s.strategy === p.decision!.strategy ? { color: 'var(--text-hi)', fontWeight: 700 } : undefined}>
+                      <td className="pr-2">{s.display}</td>
+                      <td className="pr-2">{s.total.toFixed(3)}</td>
+                      <td className="pr-2">{s.dirFit.toFixed(3)}</td>
+                      <td className="pr-2">{s.premFit.toFixed(3)}</td>
+                      <td className="pr-2">{s.agreementTerm.toFixed(3)}</td>
+                      <td className="pr-2">{s.riskPenalty.toFixed(3)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="mt-1" style={{ color: 'var(--text-lo)' }}>
+                confidence = base {String((p.decision.audit as { confidenceComponents?: Record<string, unknown> }).confidenceComponents?.weightedBase ?? '—')}
+                {' × agree '}{String((p.decision.audit as { confidenceComponents?: Record<string, unknown> }).confidenceComponents?.agreementMultiplier ?? '—')}
+                {' × suit '}{String((p.decision.audit as { confidenceComponents?: Record<string, unknown> }).confidenceComponents?.suitabilityMultiplier ?? '—')}
+                {' = '}{String((p.decision.audit as { confidenceComponents?: Record<string, unknown> }).confidenceComponents?.final ?? '—')}
+                {' · params '}{p.decision.paramsVersion}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Premium Forecast (analytical model — never recommends) ───────── */}
+      {p.premiumForecast && (
+        <div className="flex items-center gap-4 flex-wrap mb-3 text-[11px]">
+          <span className="text-[9px] uppercase tracking-wider" style={{ color: 'var(--text-lo)' }}>
+            Premium Forecast
+          </span>
+          <span style={{ color: outlookColor(p.premiumForecast.premiumOutlook) }} className="font-semibold">
+            {p.premiumForecast.premiumOutlook}
+          </span>
+          <span className="font-mono" style={{ color: 'var(--text)' }}>
+            CE {p.premiumForecast.expectedCePremium.toFixed(2)} + PE {p.premiumForecast.expectedPePremium.toFixed(2)} = {p.premiumForecast.expectedCombinedPremium.toFixed(2)}
+          </span>
+          {p.premiumForecast.premiumChangePct != null && (
+            <span className="font-mono" style={{ color: outlookColor(p.premiumForecast.premiumOutlook) }}>
+              {p.premiumForecast.premiumChangePct >= 0 ? '+' : ''}{p.premiumForecast.premiumChangePct.toFixed(2)}%
+            </span>
+          )}
+          <span
+            className="tk-pill tk-pill-dim"
+            title={`Anchor ${p.premiumForecast.anchorStrike} (${p.premiumForecast.anchorSource}) · spot ${p.premiumForecast.expectedSpotOpen} (${p.premiumForecast.spotSource}) · confidence ${Math.round(p.premiumForecast.forecastConfidence * 100)}%${p.premiumForecast.dataFlags.length ? ' · ' + p.premiumForecast.dataFlags.join(', ') : ''}`}
+          >
+            ATM {p.premiumForecast.anchorStrike} · {Math.round(p.premiumForecast.forecastConfidence * 100)}%
+          </span>
+        </div>
+      )}
 
       <div className="flex items-center gap-4 mb-3 flex-wrap">
         <div className="flex items-center gap-2">

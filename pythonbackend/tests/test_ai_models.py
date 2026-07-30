@@ -73,9 +73,11 @@ async def test_all_eight_tables_created(ai_db):
 async def test_predictions_columns_match_design_6_2(ai_db):
     """Design §6.2 column list, verbatim — minus the duplicate `status` the doc
     declares twice (SQLite rejects that outright: 'duplicate column name') —
-    plus `factors_json` (post-6.2 additive column: the always-visible
-    "Factors" checklist, added via the idempotent ALTER TABLE migration in
-    apply_ai_schema so it lands on production too, not just a fresh DB)."""
+    plus the post-6.2 additive columns (each added via the idempotent ALTER
+    TABLE migration in apply_ai_schema so it lands on production too, not just
+    a fresh DB): `factors_json` (PR-140 Factors checklist) and
+    `premium_forecast_json` + `decision_json` (AI Decision Engine —
+    docs/IMPL_PLAN_AI_DECISION_ENGINE.md §5)."""
     expected = {
         "id", "trading_date", "index_name", "phase", "run_seq", "trigger_type",
         "status", "superseded_by", "valid_until", "is_latest", "context_pack_id",
@@ -84,7 +86,8 @@ async def test_predictions_columns_match_design_6_2(ai_db):
         "strikes_json", "entry_window", "bias_whole_day", "trend_probability",
         "phase1_verdict", "rules_output_json", "llm_adjustments_json",
         "llm_disagreement", "risk_json", "reasoning", "evidence_json",
-        "factors_json", "degraded", "late_open_mode", "raw_request_ref",
+        "factors_json", "premium_forecast_json", "decision_json",
+        "degraded", "late_open_mode", "raw_request_ref",
         "raw_response_json", "latency_ms", "created_at",
     }
     assert await _columns(ai_db, "ai_predictions") == expected

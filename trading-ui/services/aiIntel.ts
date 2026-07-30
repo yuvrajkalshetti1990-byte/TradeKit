@@ -29,6 +29,73 @@ export interface AiDirectionFactor {
   agree: boolean | null;
 }
 
+/** Premium Forecast (analytical only — the type has no strategy field by
+ * design; only the Decision Engine recommends). */
+export interface AiPremiumForecast {
+  expectedSpotOpen: number;
+  spotSource: string; // PREOPEN_INDICATIVE | GAP_MODEL
+  anchorStrike: number;
+  anchorSource: string; // ATM_FROM_STRIKE_MASTER | ATM_DERIVED_FROM_PREOPEN | ATM_STALE_EVENING
+  expectedCePremium: number;
+  expectedPePremium: number;
+  expectedCombinedPremium: number;
+  referenceCombinedPremium: number | null;
+  premiumChangePts: number | null;
+  premiumChangePct: number | null;
+  premiumOutlook: string; // EXPANSION | CONTRACTION | NEUTRAL
+  forecastConfidence: number;
+  drivers: Record<string, number | string | null>;
+  confidenceComponents: Record<string, unknown>;
+  dataFlags: string[];
+  paramsVersion: string;
+}
+
+export interface AiDecisionFactor {
+  label: string;
+  verdict: string;
+  displayValue: string | null;
+  contribution: number;
+}
+
+export interface AiRiskFactor {
+  label: string;
+  severity: string;
+  detail: string;
+}
+
+export interface AiStrategyScoreRow {
+  strategy: string;
+  display: string;
+  total: number;
+  dirFit: number;
+  premFit: number;
+  agreementTerm: number;
+  riskPenalty: number;
+}
+
+/** Final Recommendation — presentation model; `audit` embeds the full
+ * DecisionScore so every displayed number traces to its calculation. */
+export interface AiDecision {
+  strategy: string;
+  strategyDisplay: string; // the ONLY name the panel renders (friendly form)
+  decisionConfidence: number;
+  confidenceBand: string; // HIGH | MEDIUM | LOW
+  derivedFrom: {
+    marketAnalysisConfidence: number;
+    premiumForecastConfidence: number;
+    modelAgreement: string;
+    riskAssessment: string;
+    strategySuitability: string;
+  };
+  agreementLevel: string;
+  scores: AiStrategyScoreRow[];
+  decisionFactors: AiDecisionFactor[];
+  riskFactors: AiRiskFactor[];
+  reason: string;
+  audit: Record<string, unknown>;
+  paramsVersion: string;
+}
+
 export interface AiPrediction {
   id: number;
   tradingDate: string;
@@ -49,6 +116,8 @@ export interface AiPrediction {
   reasoning: string | null;
   evidenceJson: AiEvidenceClaim[] | null;
   factorsJson: AiDirectionFactor[] | null;
+  premiumForecast: AiPremiumForecast | null;
+  decision: AiDecision | null;
   degraded: boolean;
   lateOpenMode: boolean;
   llmDisagreement: boolean;
