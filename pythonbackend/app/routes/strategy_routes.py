@@ -380,6 +380,29 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
             ),
         }
 
+    # ── Opening Trade Mode: enum validation (audit v2.1 / IMPL_PLAN Phase 1) ──
+    # openingTradeMode applies ONLY to the ignore_logic opening entry. Invalid
+    # values are rejected explicitly: config NOT saved, runner NOT touched.
+    # (from_dict additionally normalizes unknown values to BOTH as defense-in-depth.)
+    from app.strategy.config import OPENING_TRADE_MODES
+    for _sec in ("short", "long"):
+        _otm = (request.config.get(_sec) or {}).get("openingTradeMode")
+        if _otm is not None and str(_otm).strip().upper() not in OPENING_TRADE_MODES:
+            logger.warning(
+                f"OPENING_TRADE_MODE_INVALID | index={index_str} | section={_sec} | "
+                f"value={_otm!r} | config NOT saved, runner NOT touched"
+            )
+            return {
+                "status": "error",
+                "code": "OPENING_TRADE_MODE_INVALID",
+                "message": (
+                    f"Invalid openingTradeMode {_otm!r} in '{_sec}'. "
+                    f"Allowed: {', '.join(OPENING_TRADE_MODES)}."
+                ),
+                "section": _sec,
+                "value": _otm,
+            }
+
     # ── LIVE-10E: merge-only persistence (configuration integrity) ──────────
     # Strategy Settings may modify ONLY Strategy-owned sections. Load the
     # existing saved config and overlay ONLY the owned keys from the payload, so

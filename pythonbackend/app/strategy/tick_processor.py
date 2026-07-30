@@ -459,10 +459,16 @@ class TickProcessor:
 
             # LTP already written above (before the warmup gate).
 
-            # Sync current_price for active trades on this strike so MTM P&L is live at tick frequency
+            # Sync current_price for active trades on this strike so MTM P&L is live at tick frequency.
+            # Opening Trade Mode: leg-aware — a CE/PE opening trade tracks its own leg's
+            # LTP, never the combined close (mirror of resolve_manual_ltp for manual rows).
+            # STR trades keep strike.close byte-identical. None → keep last price (skip tick).
+            from app.strategy.leg_pricing import resolve_trade_price
             for _trade in self._r.state.active_trades:
                 if _trade.is_active and _trade.strike_label == label:
-                    _trade.current_price = strike.close
+                    _px = resolve_trade_price(strike, _trade.option_type)
+                    if _px is not None:
+                        _trade.current_price = _px
 
             # Update intra-bar running high/low (None = no valid quote yet this bar)
             was_first_quote = strike.tick_high is None
@@ -702,7 +708,10 @@ class TickProcessor:
             strike = self._r.strikes.get(t.strike_label)
             if strike is None:
                 continue
-            exit_price = strike.close
+            # Opening Trade Mode: leg-aware settlement (floating_pnl is already
+            # leg-priced via the MTM sync above); STR keeps strike.close.
+            from app.strategy.leg_pricing import resolve_exit_price
+            exit_price = resolve_exit_price(strike, t, strike.close)
 
             # TARGET first (LOCKED DECISION 2).
             if target is not None and pnl >= target:

@@ -1181,9 +1181,11 @@ class StrategyRunner:
         bar: BarData,
         override_entry_price: float | None = None,
         is_forced_entry: bool = False,
+        opening_mode: str | None = None,
+        opening_trade_price: float | None = None,
     ) -> None:
         """Delegates to EntryCoordinator (Phase 7)."""
-        return await EntryCoordinator(self)._execute_entry(label, signal, source, current_time, bar, override_entry_price, is_forced_entry)
+        return await EntryCoordinator(self)._execute_entry(label, signal, source, current_time, bar, override_entry_price, is_forced_entry, opening_mode, opening_trade_price)
 
     def _entry_blocked_by_time_exit(
         self, direction: str, now: datetime
@@ -1633,7 +1635,10 @@ class StrategyRunner:
                 "message": f"Strike {strike_label} not found in active runner.",
             }
 
-        exit_price = strike.close
+        # Opening Trade Mode: CE/PE opening trades book at their leg's price;
+        # STR trades keep strike.close byte-identical (resolve_exit_price default).
+        from app.strategy.leg_pricing import resolve_exit_price
+        exit_price = resolve_exit_price(strike, trade, strike.close)
         if not exit_price or exit_price <= 0:
             return {
                 "status": "error",

@@ -512,10 +512,15 @@ class ExecutionService:
 
     def _build_live_legs(self, *, label, is_long: bool, intent: str,
                          time_tag: Any, execution_id: str | None = None,
-                         exit_qty_by_leg: dict[str, int] | None = None) -> list[dict[str, Any]]:
-        """Two-leg (CE, PE) order list. ENTRY side = BUY(long)/SELL(short); EXIT
-        side = opposite. Per-leg LIMIT price = that leg's live LTP (ce_close /
-        pe_close) — NEVER the synthetic straddle close. Raises on resolver failure."""
+                         exit_qty_by_leg: dict[str, int] | None = None,
+                         option_type: Any = None) -> list[dict[str, Any]]:
+        """Order-leg list for one strategy action. Default (STR/None): the classic
+        two-leg (CE, PE) straddle — byte-identical to pre-feature behavior.
+        Opening Trade Mode: option_type CE/PE builds a SINGLE leg (the opening
+        trade's instrument); a group of one is valid under the group-aware gate.
+        ENTRY side = BUY(long)/SELL(short); EXIT side = opposite. Per-leg LIMIT
+        price = that leg's live LTP (ce_close / pe_close) — NEVER the synthetic
+        straddle close. Raises on resolver failure."""
         strike = self._runner.strikes.get(label)
         strike_price = float(getattr(strike, "strike_price", 0) or 0)
         if strike_price <= 0:
@@ -535,9 +540,18 @@ class ExecutionService:
         direction = "LONG" if is_long else "SHORT"
         group_id = f"SR_{direction}_{intent}_{getattr(label,'value',label)}_{time_tag}"
         is_exit = str(intent).upper() == "EXIT"
+        # Opening Trade Mode: leg selection by instrument. STR/None → CE+PE pair
+        # (unchanged); CE/PE → single leg. group_id/correlation_id shapes unchanged.
+        from app.strategy.types import OptionType
+        _ot = option_type if isinstance(option_type, OptionType) else OptionType.STR
+        _pairs = [("CE", getattr(strike, "ce_close", None)),
+                  ("PE", getattr(strike, "pe_close", None))]
+        if _ot is OptionType.CE:
+            _pairs = _pairs[:1]
+        elif _ot is OptionType.PE:
+            _pairs = _pairs[1:]
         legs = []
-        for leg, price in (("CE", getattr(strike, "ce_close", None)),
-                           ("PE", getattr(strike, "pe_close", None))):
+        for leg, price in _pairs:
             ref = self._resolve_instrument(leg, strike_price)
             # EXIT: marketable LIMIT (#83) — crosses the spread so a close fills instead
             # of resting as a passive limit / leaving a stale order.
@@ -659,7 +673,8 @@ class ExecutionService:
 
     async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any,
                             is_forced_entry: bool = False, execution_id: str | None = None,
-                            exit_qty_by_leg: dict[str, int] | None = None) -> Any:
+                            exit_qty_by_leg: dict[str, int] | None = None,
+                            option_type: Any = None) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
         partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
@@ -692,7 +707,8 @@ class ExecutionService:
         try:
             legs = self._build_live_legs(label=label, is_long=is_long, intent=intent,
                                          time_tag=time_tag, execution_id=execution_id,
-                                         exit_qty_by_leg=exit_qty_by_leg)
+                                         exit_qty_by_leg=exit_qty_by_leg,
+                                         option_type=option_type)
         except ZerodhaResolutionError as exc:
             logger.error("LIVE_%s_SYMBOL_UNRESOLVED | reason=%s — fail closed, no order built",
                          intent, exc)
@@ -849,7 +865,11 @@ class ExecutionService:
                           "is_long": is_long, "forced": is_forced_entry})
         leg_result = await self._live_two_leg(
             label=label, is_long=is_long, intent="ENTRY", time_tag=kwargs.get("current_time"),
-            is_forced_entry=is_forced_entry, execution_id=execution_id)
+            is_forced_entry=is_forced_entry, execution_id=execution_id,
+            # Opening Trade Mode: CE/PE opening entry places a single leg; STR/None
+            # keeps the classic CE+PE pair. kwargs retains option_type for the
+            # trade-row creation below (paper adapter stamps it on the trade).
+            option_type=kwargs.get("option_type"))
         # 24A INVARIANT: no trades row, no position write, until BOTH legs ACKNOWLEDGED.
         if not getattr(leg_result, "accepted", False):
             return leg_result
@@ -961,10 +981,18 @@ class ExecutionService:
         # (see _build_live_legs). opening side = BUY for a long, SELL for a short.
         opening_side = "BUY" if entry_is_long else "SELL"
         exit_qty_by_leg = await self._opened_qty_by_leg(trade_id, opening_side=opening_side)
+        # Opening Trade Mode: exit legs mirror the trade's instrument (a CE-only
+        # opening trade exits ONE leg). STR/legacy/None → classic CE+PE pair.
+        # Defensive getattr chain: an exit must NEVER fail on this lookup — a
+        # missing runner.state / unknown trade falls back to the pre-feature
+        # two-leg behavior (and keeps fake-runner test harnesses working).
+        _trades = getattr(getattr(self._runner, "state", None), "active_trades", None) or []
+        _trade = next((t for t in _trades if t.trade_id == trade_id), None)
         leg_result = await self._live_two_leg(label=label, is_long=entry_is_long,
                                               intent="EXIT", time_tag=kwargs.get("exit_time"),
                                               execution_id=execution_id,
-                                              exit_qty_by_leg=exit_qty_by_leg)
+                                              exit_qty_by_leg=exit_qty_by_leg,
+                                              option_type=getattr(_trade, "option_type", None))
         if not getattr(leg_result, "accepted", False):
             return leg_result
         await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)

@@ -151,7 +151,10 @@ class MtmSupervisor:
             return {"status": "error", "code": "STRIKE_NOT_FOUND",
                     "message": f"Strike {strike_label} not found in active runner."}
 
-        exit_price = strike.close
+        # Opening Trade Mode: CE/PE opening trades settle at their leg's price;
+        # STR trades keep strike.close byte-identical (resolve_exit_price default).
+        from app.strategy.leg_pricing import resolve_exit_price
+        exit_price = resolve_exit_price(strike, trade, strike.close)
         if not exit_price or exit_price <= 0:
             return {"status": "error", "code": "MARKET_PRICE_UNAVAILABLE",
                     "message": (f"No valid market price for {strike_label.value} (close={exit_price}). "
