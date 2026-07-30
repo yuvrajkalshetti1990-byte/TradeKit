@@ -87,26 +87,32 @@ export default function AiRunStatus({
       </div>
 
       {status.recentRunLog?.length > 0 && (
-        <table className="w-full mt-2">
-          <thead>
-            <tr>
-              <th className="tk-th text-left">Job</th>
-              <th className="tk-th text-left">Status</th>
-              <th className="tk-th text-left">Error</th>
-            </tr>
-          </thead>
-          <tbody>
-            {status.recentRunLog.slice(0, 8).map((row, i) => (
-              <tr key={i} className="tk-tr">
-                <td className="tk-td">{row.job}</td>
-                <td className="tk-td">{row.status}</td>
-                <td className="tk-td" style={{ color: row.error ? 'var(--bear)' : 'var(--text-lo)' }}>
-                  {row.error ?? '—'}
-                </td>
+        <div className="overflow-x-auto">
+          <table className="w-full mt-2">
+            <thead>
+              <tr>
+                <th className="tk-th text-left">Job</th>
+                <th className="tk-th text-left">Status</th>
+                <th className="tk-th text-left">Error</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {status.recentRunLog.slice(0, 8).map((row, i) => (
+                <tr key={i} className="tk-tr">
+                  <td className="tk-td">{row.job}</td>
+                  <td className="tk-td">{row.status}</td>
+                  <td
+                    className="tk-td truncate max-w-[320px]"
+                    title={row.error ?? undefined}
+                    style={{ color: row.error ? 'var(--bear)' : 'var(--text-lo)' }}
+                  >
+                    {row.error ?? '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );
