@@ -38,6 +38,8 @@ interface Props {
   setShortStartTime: (v: string) => void;
   ignoreLogicShort: boolean;
   setIgnoreLogicShort: (v: boolean) => void;
+  openingTradeModeShort: 'BOTH' | 'CE_ONLY' | 'PE_ONLY';
+  setOpeningTradeModeShort: (v: 'BOTH' | 'CE_ONLY' | 'PE_ONLY') => void;
   restrictShortScope: boolean;
   setRestrictShortScope: (v: boolean) => void;
   shortScope: ScopeMap;
@@ -69,6 +71,7 @@ export default function ShortStrategySection({
   maxShortTrades, setMaxShortTrades,
   shortStartTime, setShortStartTime,
   ignoreLogicShort, setIgnoreLogicShort,
+  openingTradeModeShort, setOpeningTradeModeShort,
   restrictShortScope, setRestrictShortScope,
   shortScope, setShortScope,
   shortTimeExit, setShortTimeExit,
@@ -150,6 +153,30 @@ export default function ShortStrategySection({
             className="w-4 h-4 ml-4"
           />
           <label className="text-[#d1d4dc]">Ignore logic - Consider start time</label>
+        </div>
+
+        {/* Opening Trade Mode — visually subordinate to the Ignore Logic checkbox;
+            applies ONLY to the one-shot opening trade that checkbox creates. */}
+        <div
+          className={`flex items-center gap-2 ml-[140px] ${ignoreLogicShort ? '' : 'opacity-45'}`}
+          title={ignoreLogicShort ? 'Instrument of the opening trade only; later entries are always CE+PE' : "Enable 'Ignore logic - Consider start time' to use this"}
+        >
+          <span className="text-[#787b86] text-xs">Opening trade:</span>
+          {(['BOTH', 'CE_ONLY', 'PE_ONLY'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={!ignoreLogicShort}
+              onClick={() => setOpeningTradeModeShort(mode)}
+              className={`px-2 py-0.5 text-xs rounded border ${
+                openingTradeModeShort === mode
+                  ? 'bg-[#2962ff] border-[#2962ff] text-white'
+                  : 'bg-[#2a2e39] border-[#3a3e49] text-[#d1d4dc]'
+              } ${ignoreLogicShort ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+            >
+              {mode === 'BOTH' ? 'BOTH' : mode === 'CE_ONLY' ? 'CE' : 'PE'}
+            </button>
+          ))}
         </div>
 
         {/* Restrict Scope */}

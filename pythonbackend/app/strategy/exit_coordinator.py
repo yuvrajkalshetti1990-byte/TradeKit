@@ -67,7 +67,15 @@ class ExitCoordinator:
         # capture_drift + current_trade_id clear + EXIT_EVIDENCE log. Behavior is
         # byte-identical: same exit price source (strike.close at this instant),
         # same realized_pnl formula, same DB CLOSED row shape, same API/UI contract.
-        exit_price = strike.close
+        # Opening Trade Mode: CE/PE opening trades settle at their leg's price;
+        # STR trades keep strike.close byte-identical (resolve_exit_price default).
+        # Defensive getattr chain: an exit must NEVER fail on this lookup — a
+        # missing runner.state / unknown trade falls back to the pre-feature
+        # behavior (same precedent as execution_service._live_exit).
+        from app.strategy.leg_pricing import resolve_exit_price
+        _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
+        _trade = next((t for t in _trades if t.trade_id == trade_id), None)
+        exit_price = resolve_exit_price(strike, _trade, strike.close)
         adapter_result = await self._r.execution_service.execute_exit(
             trade_id=trade_id,
             label=label,
@@ -135,8 +143,13 @@ class ExitCoordinator:
             # check-then-mutate order so was_short remains accurate in the edge-case
             # fallback below).
             was_short = bool(strike.has_short)
-            exit_price = strike.close
             trade_id = strike.current_trade_id
+            # Opening Trade Mode: leg-aware settlement; STR keeps strike.close.
+            # Defensive lookup (see _execute_exit note).
+            from app.strategy.leg_pricing import resolve_exit_price
+            _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
+            _trade = next((t for t in _trades if t.trade_id == trade_id), None)
+            exit_price = resolve_exit_price(strike, _trade, strike.close)
 
             # Strike-state reset (engine-stop semantics, identical to prior inline code).
             if was_short:
@@ -200,8 +213,14 @@ class ExitCoordinator:
             else:
                 strike.lSigLong = 0
             strike.xt = now
+            # Opening Trade Mode: leg-aware settlement; STR keeps strike.close.
+            # Defensive lookup (see _execute_exit note).
+            from app.strategy.leg_pricing import resolve_exit_price
+            _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
+            _trade = next((t for t in _trades if t.trade_id == trade_id), None)
             result = await self._r.execution_service.execute_exit(
-                trade_id=trade_id, label=label, exit_price=strike.close,
+                trade_id=trade_id, label=label,
+                exit_price=resolve_exit_price(strike, _trade, strike.close),
                 exit_time=now, exit_reason=ExitReason.SQUARE_OFF, source=None,
                 resolution_type=None, resolved_session_id=None,
                 build_snapshot=False, do_capture_drift=False, emit_log=False,
@@ -246,8 +265,11 @@ class ExitCoordinator:
             strike.lSigLong = 0
         strike.xt = now
         strike.sl_safe = False
+        # Opening Trade Mode: leg-aware settlement; STR keeps strike.close.
+        from app.strategy.leg_pricing import resolve_exit_price
         result = await self._r.execution_service.execute_exit(
-            trade_id=trade_id, label=strike_label, exit_price=strike.close,
+            trade_id=trade_id, label=strike_label,
+            exit_price=resolve_exit_price(strike, trade, strike.close),
             exit_time=now, exit_reason=ExitReason.SQUARE_OFF, source=None,
             resolution_type=None, resolved_session_id=None,
             build_snapshot=False, do_capture_drift=False, emit_log=False,

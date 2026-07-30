@@ -300,8 +300,14 @@ class BarProcessor:
                         # reset to flat before the exception surfaces), so nothing partial
                         # is left for later dispatches. Happy path unchanged (the success
                         # log runs in the else-branch exactly as before).
+                        # Opening Trade Mode: leg override applies ONLY to the
+                        # ignore-logic opening entry (consumed via forced_entry_used).
+                        _opening_mode = (
+                            self._r.config.short.opening_trade_mode
+                            if reason == "short_entry_ignore_logic" else None
+                        )
                         try:
-                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar, opening_mode=_opening_mode)
                         except Exception as _disp_exc:
                             logger.error(
                                 f"ENTRY_DISPATCH_FAILED | side=SHORT | strike={label.value} | "
@@ -421,8 +427,13 @@ class BarProcessor:
                         # A3 per-dispatch isolation: call / log / continue (see the SHORT
                         # site above). _execute_entry is atomic-or-rolled-back; a failure
                         # here does not abort the remaining strikes. Happy path unchanged.
+                        # Opening Trade Mode: leg override for the ignore-logic opening entry only.
+                        _opening_mode = (
+                            self._r.config.long.opening_trade_mode
+                            if reason == "long_entry_ignore_logic" else None
+                        )
                         try:
-                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar)
+                            await self._r._execute_entry(label, signal, TradeSource.LIVE, current_time, bar, opening_mode=_opening_mode)
                         except Exception as _disp_exc:
                             logger.error(
                                 f"ENTRY_DISPATCH_FAILED | side=LONG | strike={label.value} | "
@@ -1394,7 +1405,12 @@ class BarProcessor:
                                     )
                                     continue
                                 strike.forced_entry_used = True
-                            await self._r._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
+                            # Opening Trade Mode: replay-only path (non-replay deferred above).
+                            _bf_opening_mode = (
+                                self._r.config.short.opening_trade_mode
+                                if _bf_reason == "short_entry_ignore_logic" else None
+                            )
+                            await self._r._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar, opening_mode=_bf_opening_mode)
 
                     exited_long = False
                     if strike.has_long:
@@ -1451,8 +1467,12 @@ class BarProcessor:
                                     )
                                     continue
                                 strike.forced_entry_used = True
-                            await self._r._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar)
-        
+                            _bf_long_opening_mode = (
+                                self._r.config.long.opening_trade_mode
+                                if _bf_long_reason == "long_entry_ignore_logic" else None
+                            )
+                            await self._r._execute_entry(label, signal, TradeSource.BACKFILL, bar_time, bar, opening_mode=_bf_long_opening_mode)
+
         self._r.state.is_warming_up = False
 
         # ── FORENSIC: final state entering live trading ──────────────────────────

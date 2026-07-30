@@ -24,6 +24,8 @@ interface Props {
   setLongTimeExit: (v: boolean) => void;
   longExitTime: ExitTimeValue;
   setLongExitTime: React.Dispatch<React.SetStateAction<ExitTimeValue>>;
+  openingTradeModeLong: 'BOTH' | 'CE_ONLY' | 'PE_ONLY';
+  setOpeningTradeModeLong: (v: 'BOTH' | 'CE_ONLY' | 'PE_ONLY') => void;
   restrictLongScope: boolean;
   setRestrictLongScope: (v: boolean) => void;
   longScope: ScopeMap;
@@ -47,6 +49,7 @@ export default function LongStrategySection({
   maxLongTrades, setMaxLongTrades,
   longStartTime, setLongStartTime,
   ignoreLogicLong, setIgnoreLogicLong,
+  openingTradeModeLong, setOpeningTradeModeLong,
   longAdx, setLongAdx,
   longTimeExit, setLongTimeExit,
   longExitTime, setLongExitTime,
@@ -127,6 +130,30 @@ export default function LongStrategySection({
             className="w-4 h-4 ml-4"
           />
           <label className="text-[#d1d4dc]">Ignore logic - Consider start time</label>
+        </div>
+
+        {/* Opening Trade Mode — visually subordinate to the Ignore Logic checkbox;
+            applies ONLY to the one-shot opening trade that checkbox creates. */}
+        <div
+          className={`flex items-center gap-2 ml-[140px] ${ignoreLogicLong ? '' : 'opacity-45'}`}
+          title={ignoreLogicLong ? 'Instrument of the opening trade only; later entries are always CE+PE' : "Enable 'Ignore logic - Consider start time' to use this"}
+        >
+          <span className="text-[#787b86] text-xs">Opening trade:</span>
+          {(['BOTH', 'CE_ONLY', 'PE_ONLY'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={!ignoreLogicLong}
+              onClick={() => setOpeningTradeModeLong(mode)}
+              className={`px-2 py-0.5 text-xs rounded border ${
+                openingTradeModeLong === mode
+                  ? 'bg-[#2962ff] border-[#2962ff] text-white'
+                  : 'bg-[#2a2e39] border-[#3a3e49] text-[#d1d4dc]'
+              } ${ignoreLogicLong ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+            >
+              {mode === 'BOTH' ? 'BOTH' : mode === 'CE_ONLY' ? 'CE' : 'PE'}
+            </button>
+          ))}
         </div>
 
         {/* ADX */}

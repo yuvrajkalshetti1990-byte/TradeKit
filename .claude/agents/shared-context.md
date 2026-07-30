@@ -156,16 +156,17 @@ Do not regress these fixes:
    Valid market session: Monday-Friday, 09:15-15:30 IST.
 3. `bootstrap_from_series` must replay from an empty `IndicatorSnapshot`.
    Do not reintroduce `seed_recursive_state` plus partial replay.
-4. EMA and VWMA lengths are config-owned across Settings UI, saved config,
+4. Opening Trade Mode (openingTradeMode: BOTH | CE_ONLY | PE_ONLY, short/long sections) affects ONLY the ignore_logic opening entry's execution instrument (trade option_type + pricing via app/strategy/leg_pricing.py). Signals, indicators, exit decisions, and the Pine anchors (ep/epLong/hh) remain on the synthetic straddle. Consumption rides forced_entry_used. BOTH must stay byte-identical to pre-feature behavior.
+5. EMA and VWMA lengths are config-owned across Settings UI, saved config,
    bootstrap, live warmup, incremental update, chart replay, and UI display.
-5. Forced 09:15 entries must use first valid CE/PE session ticks, not a drifting
+6. Forced 09:15 entries must use first valid CE/PE session ticks, not a drifting
    latest cache. Valid tick requires `ltt >= session open`,
    `vol_traded_today > 0`, finite positive `ltp`.
-6. Charts consume backend-owned candles and backend-owned indicator series.
+7. Charts consume backend-owned candles and backend-owned indicator series.
    No frontend indicator recalculation, mock prices, random candles, or
    hardcoded indicators.
-7. Execution labels must remain honest: current engine is PAPER with live data.
-8. Removed Settings fields must not return unless real runtime/chart consumers
+8. Execution labels must remain honest: current engine is PAPER with live data.
+9. Removed Settings fields must not return unless real runtime/chart consumers
    exist: Start Date, End Date, Strategy Tag, Tag Color, Strategy Lag, Lag Mode.
 
 ## BlastContext Gate (mandatory before reading broad files)
