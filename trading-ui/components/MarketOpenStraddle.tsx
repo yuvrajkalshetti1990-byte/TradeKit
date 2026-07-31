@@ -113,13 +113,18 @@ export default function MarketOpenStraddle() {
       </div>
 
       <div className="tk-table-wrap" style={{ overflowX: 'auto' }}>
-        <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 1180 }}>
+        <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 1520 }}>
           <thead>
             <tr>
               <th className={th} style={cellStyle('left')}>Date</th>
               <th className={th} style={cellStyle('right')}>Gap</th>
               <th className={th} style={cellStyle('right')}>Spot Open</th>
               <th className={th} style={cellStyle('right')}>ATM</th>
+              <th className={th} style={cellStyle('right')}>Y.CE Close</th>
+              <th className={th} style={cellStyle('right')}>Y.PE Close</th>
+              <th className={th} style={cellStyle('right')}>Y.Close (Total)</th>
+              <th className={th} style={cellStyle('right')}>T.CE Open</th>
+              <th className={th} style={cellStyle('right')}>T.PE Open</th>
               <th className={th} style={cellStyle('right')}>Entry</th>
               <th className={th} style={cellStyle('right')}>1m P&L</th>
               <th className={th} style={cellStyle('right')}>3m P&L</th>
@@ -141,6 +146,11 @@ export default function MarketOpenStraddle() {
                 <td style={{ ...cellStyle('right'), color: pnlColor(r.gapPts) }}>{fmtNum(r.gapPts)}</td>
                 <td style={cellStyle('right')}>{fmtNum(r.spotOpen)}</td>
                 <td style={cellStyle('right')}>{r.atmStrike ?? '—'}</td>
+                <td style={cellStyle('right')}>{fmtNum(r.yCeClose)}</td>
+                <td style={cellStyle('right')}>{fmtNum(r.yPeClose)}</td>
+                <td style={cellStyle('right')}>{fmtNum(r.yTotal)}</td>
+                <td style={cellStyle('right')}>{fmtNum(r.tCeOpen)}</td>
+                <td style={cellStyle('right')}>{fmtNum(r.tPeOpen)}</td>
                 <td style={{ ...cellStyle('right'), fontWeight: 700 }}>{fmtNum(r.entryTotal)}</td>
                 <td style={{ ...cellStyle('right'), color: pnlColor(r.pnl1m), fontWeight: 600 }}>{fmtMoney(r.pnl1m)}</td>
                 <td style={{ ...cellStyle('right'), color: pnlColor(r.pnl3m), fontWeight: 600 }}>{fmtMoney(r.pnl3m)}</td>
@@ -173,7 +183,7 @@ export default function MarketOpenStraddle() {
             ))}
             {loaded && rows.length === 0 && (
               <tr>
-                <td colSpan={16} style={{ ...cellStyle('center'), color: 'var(--text-lo)', padding: '24px 10px' }}>
+                <td colSpan={21} style={{ ...cellStyle('center'), color: 'var(--text-lo)', padding: '24px 10px' }}>
                   No straddle reports yet for {index}. Rows are generated at 09:20 IST each market day
                   (or via <code>scripts/daily_straddle_report.py</code>).
                 </td>

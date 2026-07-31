@@ -24,6 +24,8 @@ export interface StraddleReportRow {
   gapPts: number | null;
   spotOpen: number | null;
   atmStrike: number | null;
+  yCeClose: number | null;
+  yPeClose: number | null;
   yTotal: number | null;
   tCeOpen: number | null;
   tPeOpen: number | null;
