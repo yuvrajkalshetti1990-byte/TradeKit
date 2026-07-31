@@ -80,36 +80,76 @@ function findFactor(row: StraddleReportRow, label: string): StraddleAiFactor | u
   return (row.aiFactors ?? []).find((f) => f.label === label);
 }
 
+// F&O stocks supported by the report (fast-follow list — each entry needs its
+// lot_size/step verified against a live Fyers option chain before being added
+// to app/services/straddle_report_service.py::INSTRUMENTS on the backend).
+const FNO_STOCKS = [{ symbol: 'BAJFINANCE', label: 'Bajaj Finance' }] as const;
+
 export default function MarketOpenStraddle() {
+  const [mode, setMode] = useState<'index' | 'stock'>('index');
   const [index, setIndex] = useState<string>('NIFTY');
+  const [stock, setStock] = useState<string>(FNO_STOCKS[0].symbol);
   const [rows, setRows] = useState<StraddleReportRow[]>([]);
   const [loaded, setLoaded] = useState(false);
 
+  const symbol = mode === 'index' ? index : stock;
+
   usePolling(
     async (isCancelled) => {
-      const res = await getStraddleReport(index, 30);
+      const res = await getStraddleReport(symbol, 30);
       if (isCancelled()) return;
       setRows(res?.rows ?? []);
       setLoaded(true);
     },
     REFRESH_MS,
-    { deps: [index] },
+    { deps: [symbol] },
   );
 
   const th = 'tk-th';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-        <div>
-          <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-hi)' }}>
-            Market-Open Straddle · AI vs Reality
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-lo)' }}>
-            09:15 ATM short straddle — what the AI predicted vs how the market reacted. AI factors are NIFTY-only.
-          </div>
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+        <div className="seg-dark">
+          <button
+            onClick={() => setMode('index')}
+            className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
+            style={mode === 'index' ? { background: 'var(--accent)', color: '#fff' } : { color: 'var(--text-mid)' }}
+          >
+            Index
+          </button>
+          <button
+            onClick={() => setMode('stock')}
+            className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
+            style={mode === 'stock' ? { background: 'var(--accent)', color: '#fff' } : { color: 'var(--text-mid)' }}
+          >
+            F&O Stocks
+          </button>
         </div>
-        <IndexSelector value={index} onChange={setIndex} />
+        {mode === 'index' ? (
+          <IndexSelector value={index} onChange={setIndex} />
+        ) : (
+          <div className="seg-dark">
+            {FNO_STOCKS.map((s) => (
+              <button
+                key={s.symbol}
+                onClick={() => setStock(s.symbol)}
+                className="px-3 py-1 text-sm font-medium rounded-md transition-colors"
+                style={stock === s.symbol ? { background: 'var(--accent)', color: '#fff' } : { color: 'var(--text-mid)' }}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div>
+        <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-hi)' }}>
+          Market-Open Straddle · AI vs Reality
+        </div>
+        <div style={{ fontSize: 11, color: 'var(--text-lo)' }}>
+          09:15 ATM short straddle — what the AI predicted vs how the market reacted. AI factors are NIFTY-only.
+        </div>
       </div>
 
       <div className="tk-table-wrap" style={{ overflowX: 'auto' }}>
@@ -184,7 +224,7 @@ export default function MarketOpenStraddle() {
             {loaded && rows.length === 0 && (
               <tr>
                 <td colSpan={21} style={{ ...cellStyle('center'), color: 'var(--text-lo)', padding: '24px 10px' }}>
-                  No straddle reports yet for {index}. Rows are generated at 09:20 IST each market day
+                  No straddle reports yet for {symbol}. Rows are generated at 09:20 IST each market day
                   (or via <code>scripts/daily_straddle_report.py</code>).
                 </td>
               </tr>

@@ -44,17 +44,18 @@ _PE = "NSE:NIFTY2680724000PE"
 
 async def _fake_history(symbol, resolution="1", range_from=None, range_to=None):
     """Daily-close ('D') and today-1min ('1') candle fixtures keyed by symbol.
-    Any *-INDEX symbol is treated as the spot (same fixture for all indices)."""
-    is_index = "-INDEX" in symbol
+    Any *-INDEX or *-EQ (F&O-stock) symbol is treated as the spot underlying
+    (same fixture for all — the lot_size, not the spot, is what differs)."""
+    is_spot = "-INDEX" in symbol or symbol.endswith("-EQ")
     if resolution == "D":
-        if is_index:
+        if is_spot:
             prev = 23990.0
         else:
             prev = {_CE: 130.0, _PE: 140.0}.get(symbol)
         return [{"date": "d", "open": prev, "high": prev, "low": prev,
                  "close": prev, "volume": 0}] if prev is not None else []
     # resolution == "1": today's 1-min candles
-    if is_index:
+    if is_spot:
         return [{"date": "t", "open": 24010.0, "high": 24010.0, "low": 24010.0,
                  "close": 24010.0, "volume": 0}]
     if symbol == _CE:
@@ -136,13 +137,27 @@ async def test_non_nifty_has_no_ai_fields(report_db, monkeypatch):
     assert payload["aiPredictionId"] is None
 
 
+async def test_bajfinance_fno_stock_uses_its_lot_and_no_ai(report_db, monkeypatch):
+    svc = _patch_service(monkeypatch)
+    payload = await svc.build_report_for_index("BAJFINANCE", date(2026, 8, 7))
+    # F&O stock: actuals computed with BAJFINANCE lot_size=1250, step=10
+    assert payload is not None
+    assert payload["indexName"] == "BAJFINANCE"
+    assert payload["lotSize"] == 1250
+    assert payload["entryTotal"] == 253.0          # 125 + 128
+    assert payload["pnl1m"] == 11.0 * 1250          # (253 - 242) * 1250
+    # AI runs NIFTY-only — a stock never carries factors
+    assert payload["aiDirection"] is None
+    assert payload["aiFactors"] is None
+
+
 # ── Persistence round-trip + idempotency ────────────────────────────────────
 async def test_generate_persists_and_upsert_idempotent(report_db, monkeypatch):
     import db.straddle_report_models as srm
     svc = _patch_service(monkeypatch)
 
     summary = await svc.generate_and_persist(date(2026, 8, 7))
-    assert set(summary["written"]) == {"NIFTY", "BANKNIFTY", "SENSEX"}
+    assert set(summary["written"]) == {"NIFTY", "BANKNIFTY", "SENSEX", "BAJFINANCE"}
 
     rows = await srm.get_straddle_reports("NIFTY", limit=10)
     assert len(rows) == 1
