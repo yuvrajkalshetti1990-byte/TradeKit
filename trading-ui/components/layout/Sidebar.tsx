@@ -186,7 +186,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     <aside
       style={{ background: 'var(--bg-1)', borderRight: '1px solid var(--line)' }}
       className={`
-        fixed top-14 left-0 bottom-0 z-50 w-56
+        fixed top-14 lg:top-24 left-0 bottom-0 z-50 w-56
         transition-[transform,width] duration-200
         ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}
         lg:translate-x-0 ${isSidebarVisible ? 'lg:w-56' : 'lg:w-14'}

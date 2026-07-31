@@ -113,7 +113,11 @@ const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => 
             open overlays the content instead of reflowing it — that is what
             removes the 224px jump the old show/hide toggle caused. Do not make
             this padding conditional on isSidebarVisible again. */}
-        <main className="flex-1 pt-14 min-h-screen bg-zinc-50 lg:pl-14">
+        {/* Navbar is h-14 (56px) everywhere, plus an h-10 (40px) tabs row at lg+.
+            pt must track that total: 56px below lg, 96px (pt-24) at lg+. If you
+            change the navbar row heights, change these three offsets together —
+            here, Sidebar's `top-*`, and the dashboard rail's sticky `top-*`. */}
+        <main className="flex-1 pt-14 lg:pt-24 min-h-screen bg-zinc-50 lg:pl-14">
           <div className="w-full px-1">
             {children}
           </div>

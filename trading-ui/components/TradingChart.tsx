@@ -168,6 +168,15 @@ const TRADE_MARKER_STYLES: Record<TradeMarker['type'], {
 
 const toUnixSec = (iso: string): number => Math.floor(new Date(iso).getTime() / 1000);
 
+/**
+ * Chart height from container WIDTH (not viewport width) — the container is what
+ * actually constrains the drawing, and it is already observed by a ResizeObserver,
+ * so this needs no window listener and no extra state. Replaces a hardcoded 320px
+ * that applied at every size: too tall for a phone, far too short for a desktop.
+ */
+const chartHeightFor = (width: number): number =>
+  width < 640 ? 300 : width < 1024 ? 360 : 440;
+
 const TradingChart = ({ className = "", style = {} }: { className?: string; style?: React.CSSProperties }) => {
   const [activeIndex, setActiveIndex] = useState<'NIFTY' | 'SENSEX' | 'BANKNIFTY'>('NIFTY');
   const [activeLabel, setActiveLabel] = useState<'S1' | 'S2' | 'S3' | 'S4' | 'S5'>('S3');
@@ -270,7 +279,7 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
           timeFormatter: istFormatter,
         },
         width: container.clientWidth,
-        height: 320,
+        height: chartHeightFor(container.clientWidth),
       });
 
       chartRef.current = chart;
@@ -393,10 +402,13 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
         );
       }
 
-      // Responsive resize
+      // Responsive resize. Height now tracks width too (chartHeightFor) — without
+      // this, dragging a window across a breakpoint would keep the height chosen
+      // at mount, e.g. a 440px desktop chart left towering over a 500px viewport.
       const ro = new ResizeObserver(entries => {
         if (!cancelled && entries.length > 0) {
-          chart.applyOptions({ width: entries[0].contentRect.width });
+          const w = entries[0].contentRect.width;
+          chart.applyOptions({ width: w, height: chartHeightFor(w) });
         }
       });
       ro.observe(container);
@@ -436,70 +448,94 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
 
   return (
     <div className={`bg-[#0f172a] border border-gray-700 rounded-lg overflow-hidden ${className}`} style={style}>
-      {/* Header */}
-      <div className="bg-[#1e293b] p-3 border-b border-gray-700">
-        {/* Chart title */}
-        <div className="flex items-baseline gap-2 mb-2">
-          <span className="text-sm font-semibold text-white">
-            {activeIndex} {activeLabel}{activeLabel === 'S3' ? ' ATM' : ''} Straddle
-          </span>
-          {chartData?.strikePrice && (
-            <span className="text-xs text-gray-400">₹{chartData.strikePrice.toLocaleString()}</span>
-          )}
+      {/* Header.
+
+          Layout only — every control below keeps the exact state and handler it
+          had before. Previously all three groups sat in one
+          `justify-between flex-wrap` row, so at mid widths the selectors and the
+          status cluster wrapped unpredictably and the price/countdown could jump
+          to a second line. Now: an identity line (what am I looking at + the live
+          number) and a controls line (what do I want to look at + refresh), each
+          with a fixed reading order. */}
+      <div className="bg-[#1e293b] px-3 py-2.5 border-b border-gray-700 space-y-2.5">
+
+        {/* Identity + live readout */}
+        <div className="flex items-baseline justify-between gap-3 flex-wrap">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="text-sm font-semibold text-white truncate">
+              {activeIndex} {activeLabel}{activeLabel === 'S3' ? ' ATM' : ''} Straddle
+            </span>
+            {chartData?.strikePrice && (
+              <span className="text-xs text-gray-400 shrink-0">₹{chartData.strikePrice.toLocaleString()}</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {!loading && !error && latestClose !== null && (
+              <span className="text-base font-bold text-white font-mono leading-none">
+                {latestClose.toLocaleString()}
+              </span>
+            )}
+            <div className="flex items-baseline gap-1.5 leading-none">
+              <span className="text-[10px] uppercase tracking-wide text-gray-500">Next</span>
+              <span className="text-sm font-bold text-cyan-400 font-mono">{formatCountdown(countdown)}</span>
+            </div>
+          </div>
         </div>
 
-        <div className="flex items-center justify-between flex-wrap gap-3">
+        {/* Controls */}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-3 flex-wrap">
 
-          {/* Index selector */}
-          <div className="flex gap-1">
-            {(['NIFTY', 'SENSEX', 'BANKNIFTY'] as const).map(idx => (
-              <button
-                key={idx}
-                onClick={() => setActiveIndex(idx)}
-                className={`px-3 py-1 text-xs font-semibold rounded transition-colors ${
-                  activeIndex === idx ? 'bg-blue-600 text-white' : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-                }`}
-              >
-                {idx}
-              </button>
-            ))}
-          </div>
-
-          {/* Strike selector */}
-          <div className="flex gap-1">
-            {(['S1', 'S2', 'S3', 'S4', 'S5'] as const).map(lbl => (
-              <button
-                key={lbl}
-                onClick={() => setActiveLabel(lbl)}
-                className={`px-2 py-1 text-xs rounded transition-colors ${
-                  activeLabel === lbl
-                    ? lbl === 'S3' ? 'bg-orange-600 text-white' : 'bg-green-700 text-white'
-                    : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-                }`}
-              >
-                {lbl}{lbl === 'S3' ? ' ATM' : ''}
-              </button>
-            ))}
-          </div>
-
-          {/* Status + countdown */}
-          <div className="flex items-center gap-3">
-            {loading && <span className="text-xs text-yellow-400 animate-pulse">Loading…</span>}
-            {!loading && error && <span className="text-xs text-red-400">{error}</span>}
-            {!loading && !error && chartData && (
-              <span className="text-xs text-gray-400">{chartData.totalBars} bars · {chartData.timeframeMins}m</span>
-            )}
-            {!loading && !error && latestClose !== null && (
-              <span className="text-sm font-bold text-white">{latestClose.toLocaleString()}</span>
-            )}
-            <div className="text-center border-l border-gray-600 pl-3">
-              <div className="text-xs text-gray-400">Next 3m</div>
-              <div className="text-sm font-bold text-cyan-400">{formatCountdown(countdown)}</div>
+            {/* Index selector */}
+            <div className="flex gap-1">
+              {(['NIFTY', 'SENSEX', 'BANKNIFTY'] as const).map(idx => (
+                <button
+                  key={idx}
+                  onClick={() => setActiveIndex(idx)}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded transition-colors ${
+                    activeIndex === idx ? 'bg-blue-600 text-white' : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                  }`}
+                >
+                  {idx}
+                </button>
+              ))}
             </div>
+
+            <span className="w-px h-4 bg-gray-600 hidden sm:block" />
+
+            {/* Strike selector — S3 is ATM by definition (never inferred from spot) */}
+            <div className="flex gap-1">
+              {(['S1', 'S2', 'S3', 'S4', 'S5'] as const).map(lbl => (
+                <button
+                  key={lbl}
+                  onClick={() => setActiveLabel(lbl)}
+                  title={lbl === 'S3' ? 'S3 is always ATM' : `Strike ${lbl}`}
+                  className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
+                    activeLabel === lbl
+                      ? lbl === 'S3' ? 'bg-orange-600 text-white' : 'bg-green-700 text-white'
+                      : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                  }`}
+                >
+                  {lbl}{lbl === 'S3' ? ' ATM' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Status + refresh */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {loading && <span className="text-[11px] text-yellow-400 animate-pulse">Loading…</span>}
+            {!loading && error && <span className="text-[11px] text-red-400">{error}</span>}
+            {!loading && !error && chartData && (
+              <span className="text-[11px] text-gray-400 font-mono">
+                {chartData.totalBars} bars · {chartData.timeframeMins}m
+              </span>
+            )}
             <button
               onClick={fetchChartData}
               disabled={loading}
-              className="px-2 py-1 text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white rounded transition-colors"
+              className="px-2.5 py-1 text-[11px] bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white rounded transition-colors"
             >
               Refresh
             </button>

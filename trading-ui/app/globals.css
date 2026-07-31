@@ -302,3 +302,12 @@ body {
 @media (max-width: 1024px) {
   .dashboard-grid { grid-template-columns: 1fr; }
 }
+
+/* Navbar chip row overflow guard.
+   The chip row hides items progressively (see HeaderMarketSummary), but at an
+   unanticipated width it must still scroll rather than wrap — a wrapped row
+   grows the fixed navbar taller and desynchronises every pt-*/top-* offset that
+   assumes 56/96px. Scrollbar chrome is hidden because the row is short and the
+   bar would sit on top of the chips. */
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
