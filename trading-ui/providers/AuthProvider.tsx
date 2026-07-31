@@ -15,6 +15,14 @@ import { getAuthStatus } from "@/services/broker";
 interface AuthState {
   connected: boolean;
   broker: string | null;
+  /** Per-broker connectivity, from the SAME /auth/status response as `connected`
+   *  — no extra request. Retained so the header can colour a Fyers and a Zerodha
+   *  chip independently; `connected` alone cannot say which broker is dead.
+   *  Asymmetric semantics — see AuthStatusResponse in services/broker.ts. */
+  fyersConnected: boolean;
+  zerodhaConnected: boolean;
+  /** Zerodha login session exists but may lack trading authorization (LIVE-17). */
+  zerodhaLoginSessionValid: boolean;
   /** Raw brokerCapabilities blob — shape is owned by the consumer that renders it. */
   capabilities: unknown;
   /** False until the first response lands (success or failure). */
@@ -38,6 +46,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AuthState>({
     connected: false,
     broker: null,
+    fyersConnected: false,
+    zerodhaConnected: false,
+    zerodhaLoginSessionValid: false,
     capabilities: null,
     loaded: false,
   });
@@ -61,6 +72,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setState({
         connected: json.connected ?? false,
         broker: json.broker ?? null,
+        fyersConnected: json.fyersConnected ?? false,
+        zerodhaConnected: json.zerodhaConnected ?? false,
+        zerodhaLoginSessionValid: json.zerodhaLoginSessionValid ?? false,
         capabilities: json.brokerCapabilities ?? null,
         loaded: true,
       });

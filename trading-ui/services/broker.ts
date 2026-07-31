@@ -11,6 +11,23 @@ export interface AuthStatusResponse {
   connected?: boolean;
   broker?: string | null;
   brokerCapabilities?: unknown;
+  /** Per-broker connectivity. Already returned by /auth/status (auth_routes.py)
+   *  — previously discarded by the provider, so the UI could say "a broker is
+   *  disconnected" but never WHICH one. Additive: `connected` is unchanged and
+   *  remains the single source for the aggregate.
+   *
+   *  NOT symmetric — do not render these with one shared label:
+   *    fyersConnected  = access token present.
+   *    zerodhaConnected = liveReady from the Broker Capability Authority, i.e.
+   *      login AND the protected trading endpoints. LIVE-17: Zerodha's profile
+   *      endpoint can return 200 while orders/trades/positions return 403. */
+  fyersConnected?: boolean;
+  zerodhaConnected?: boolean;
+  /** Diagnostic: Zerodha login/profile session exists. NEVER sufficient for LIVE —
+   *  it must not gate `connected`. Retained by the backend precisely so the UI can
+   *  distinguish "logged in but trading not authorized" from "not logged in",
+   *  which are different problems with different fixes. */
+  zerodhaLoginSessionValid?: boolean;
   [k: string]: unknown;
 }
 

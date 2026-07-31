@@ -352,10 +352,12 @@ function HomeInner() {
                     />
                   </div>
 
-                  {/* RIGHT: control rail. Sticky at top-16 (64px) which clears the
-                      fixed h-14 (56px) navbar, so the engine toggle, execution mode
-                      and MTM stay reachable while the tables scroll. */}
-                  <aside className="w-[320px] xl:w-[360px] shrink-0 sticky top-16 self-start flex flex-col gap-2">
+                  {/* RIGHT: control rail. Sticks 104px from the viewport top, which
+                      clears the fixed navbar (h-14 row + h-10 tabs row = 96px at lg+)
+                      with 8px of breathing room, so the engine toggle, execution mode
+                      and MTM stay reachable while the tables scroll. This tree is
+                      desktop-only, so the lg+ height is the only case to clear. */}
+                  <aside className="w-[320px] xl:w-[360px] shrink-0 sticky top-[104px] self-start flex flex-col gap-2">
 
                     {/* Status LEDs — same three facts the TICK/MOE/Last Data chips
                         showed, same sources (strategyStatus.lastDataReceivedAt,
@@ -557,8 +559,15 @@ function HomeInner() {
           ) : (
             <>
               {activeTab === 'charts' && (
-                <div className="animate-in fade-in zoom-in-95 duration-500">
-                  <TradingChart />
+                // Constrained width + padding. The chart was previously flush to
+                // the viewport edges at any size, so on a wide monitor the candles
+                // stretched to ~2000px and the 3-min bars became unreadably sparse.
+                // The chart derives its own height from the width it is given
+                // (chartHeightFor), so capping the width also fixes the aspect.
+                <div className="animate-in fade-in zoom-in-95 duration-500 px-1 sm:px-2 py-1">
+                  <div className="mx-auto w-full max-w-[1600px]">
+                    <TradingChart />
+                  </div>
                 </div>
               )}
 
