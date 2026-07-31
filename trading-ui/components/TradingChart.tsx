@@ -177,6 +177,40 @@ const toUnixSec = (iso: string): number => Math.floor(new Date(iso).getTime() / 
 const chartHeightFor = (width: number): number =>
   width < 640 ? 300 : width < 1024 ? 360 : 440;
 
+/** Hoisted out of TradingChart so CandleCountdown can use it. Same formatting. */
+const formatCountdown = (s: number) => {
+  const m = Math.floor(s / 60);
+  return `${m}:${(s % 60).toString().padStart(2, '0')}`;
+};
+
+/**
+ * Countdown to the next 3-min candle close.
+ *
+ * PERFORMANCE: this owns its own 1s interval deliberately. It used to be
+ * `countdown` state on TradingChart itself, which meant the parent re-rendered
+ * ONCE PER SECOND — re-running the whole subtree including the executed-trade
+ * log and every expanded detail block, all to repaint four characters. Isolating
+ * the ticking state here means the second-by-second render is scoped to this
+ * span, and nothing else in the chart re-renders between data fetches. That is
+ * strictly better than memoising the children, which would still re-render the
+ * parent and merely skip the subtrees.
+ */
+const CandleCountdown = React.memo(function CandleCountdown() {
+  const [countdown, setCountdown] = useState(0);
+  usePolling(() => {
+    const now = new Date();
+    const elapsed = (now.getMinutes() % 3) * 60 + now.getSeconds();
+    setCountdown(180 - (elapsed % 180));
+  }, 1000, { enabled: true });
+
+  return (
+    <div className="flex items-baseline gap-1.5 leading-none">
+      <span className="text-[10px] uppercase tracking-wide text-gray-500">Next</span>
+      <span className="text-sm font-bold text-cyan-400 font-mono">{formatCountdown(countdown)}</span>
+    </div>
+  );
+});
+
 const TradingChart = ({ className = "", style = {} }: { className?: string; style?: React.CSSProperties }) => {
   const [activeIndex, setActiveIndex] = useState<'NIFTY' | 'SENSEX' | 'BANKNIFTY'>('NIFTY');
   const [activeLabel, setActiveLabel] = useState<'S1' | 'S2' | 'S3' | 'S4' | 'S5'>('S3');
@@ -184,7 +218,8 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
-  const [countdown, setCountdown] = useState(0);
+  // `countdown` moved into <CandleCountdown/> — it ticked every second and took
+  // the whole component's render with it. See the component's note above.
   const [selectedMarkerKey, setSelectedMarkerKey] = useState<string | null>(null);
 
   const chartContainerRef = useRef<HTMLDivElement>(null);
@@ -192,14 +227,6 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
   const chartRef = useRef<any>(null);
 
   useEffect(() => { setMounted(true); }, []);
-
-  // Countdown to next 3-min candle close
-  // Phase 10: shared polling hook — identical semantics (immediate + 1s while mounted).
-  usePolling(() => {
-    const now = new Date();
-    const elapsed = (now.getMinutes() % 3) * 60 + now.getSeconds();
-    setCountdown(180 - (elapsed % 180));
-  }, 1000, { enabled: mounted });
 
   const fetchChartData = useCallback(async () => {
     setLoading(true);
@@ -430,11 +457,6 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
     };
   }, [mounted, chartData]);
 
-  const formatCountdown = (s: number) => {
-    const m = Math.floor(s / 60);
-    return `${m}:${(s % 60).toString().padStart(2, '0')}`;
-  };
-
   const latest = chartData?.indicators[chartData.indicators.length - 1] ?? null;
   const latestClose = chartData?.candles[chartData.candles.length - 1]?.close ?? null;
 
@@ -476,10 +498,7 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
                 {latestClose.toLocaleString()}
               </span>
             )}
-            <div className="flex items-baseline gap-1.5 leading-none">
-              <span className="text-[10px] uppercase tracking-wide text-gray-500">Next</span>
-              <span className="text-sm font-bold text-cyan-400 font-mono">{formatCountdown(countdown)}</span>
-            </div>
+            <CandleCountdown />
           </div>
         </div>
 
@@ -543,6 +562,24 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
         </div>
       </div>
 
+      {/* ── Modular body ────────────────────────────────────────────────────
+          At xl+ the chart takes the left column and its metadata (indicator
+          readout + executed trades) moves into a fixed 320px right column.
+          Below xl everything stacks exactly as before.
+
+          Why: the readout and trade log used to sit UNDER the chart at full
+          width, so on a desktop they consumed the vertical space the candles
+          needed, and a long trade log pushed the chart off-screen entirely.
+          Side-by-side, the chart keeps its height and the log scrolls in its
+          own column.
+
+          `min-w-0` on the chart column is load-bearing: without it the grid
+          track resolves to the canvas's intrinsic width and overflows instead
+          of shrinking. The existing ResizeObserver re-fits width AND height
+          (chartHeightFor) when the column width changes, so no extra wiring. */}
+      <div className="xl:grid xl:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="min-w-0 xl:border-r xl:border-gray-700">
+
       {/* Chart area */}
       {error ? (
         <div className="h-80 flex flex-col items-center justify-center text-gray-400 gap-2">
@@ -562,9 +599,15 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
         <div ref={chartContainerRef} className="w-full" />
       )}
 
+        </div>
+
+        {/* Right column at xl+, stacked below the chart under it. Scrolls
+            independently so a long trade log never dictates the card height. */}
+        <aside className="min-w-0 xl:max-h-[560px] xl:overflow-y-auto">
+
       {/* Indicator summary panel */}
       {latest && !error && (
-        <div className="bg-[#1e293b] border-t border-gray-700 p-3">
+        <div className="bg-[#1e293b] border-t border-gray-700 xl:border-t-0 p-3">
           {/* Overlay legend with current values */}
           {chartData?.visuals && (
             <div className="flex gap-4 text-xs mb-2 flex-wrap">
@@ -599,7 +642,9 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
             </div>
           )}
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+          {/* 4 columns while full-width (lg, stacked); back to 2 at xl+ where
+              this block lives in the 320px right column and 4 would crush. */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-2 gap-x-4 gap-y-1 text-xs">
             <div className="space-y-1">
               <div className="flex justify-between">
                 <span className="text-gray-400">EMA:</span>
@@ -668,10 +713,12 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
         </div>
       )}
 
-      {/* Executed Trade Log — backend-owned, reason-only (no reconstructed conditions) */}
+      {/* Executed Trade Log — backend-owned, reason-only (no reconstructed conditions).
+          Header is sticky so the "Executed Trades" label stays visible while the
+          right column scrolls at xl+. */}
       {chartData?.tradeMarkers && chartData.tradeMarkers.length > 0 && (
         <div className="border-t border-gray-700">
-          <div className="bg-[#1e293b] px-3 py-2 flex items-center justify-between">
+          <div className="bg-[#1e293b] px-3 py-2 flex items-center justify-between xl:sticky xl:top-0 xl:z-10">
             <span className="text-xs font-semibold text-gray-300">
               Executed Trades — {chartData.label}
             </span>
@@ -867,6 +914,9 @@ const TradingChart = ({ className = "", style = {} }: { className?: string; styl
           </div>
         </div>
       )}
+
+        </aside>
+      </div>
     </div>
   );
 };
