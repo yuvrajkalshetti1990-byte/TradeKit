@@ -108,7 +108,7 @@ const Navbar: React.FC<NavbarProps> = ({
             onClick={onSidebarToggle}
             className="hidden lg:flex p-2 rounded-md transition-colors"
             style={{ color: 'var(--text-mid)' }}
-            title={isSidebarVisible ? 'Hide Sidebar' : 'Show Sidebar'}
+            title={isSidebarVisible ? 'Collapse sidebar to icons' : 'Pin sidebar open'}
           >
             <MoreVertical size={20} />
           </button>

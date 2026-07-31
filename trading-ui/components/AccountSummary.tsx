@@ -8,8 +8,6 @@ import {
 } from '@/services/strategy';
 import { useMtmProtection } from '@/hooks/useMtmProtection';
 import { useBookTrade } from '@/hooks/useBookTrade';
-import { getBrokerAccountsRaw } from '@/services/broker';
-import AccountSelectorBar, { type BrokerAccount } from './AccountSelectorBar';
 import RowRiskControls from './RowRiskControls';
 import AccountTriggerPopup from './AccountTriggerPopup';
 
@@ -223,13 +221,15 @@ const AccountSummary = ({
   });
   const savingScope = savingStrategy ? 'strategy' : null;
   const resettingScope = resettingStrategy ? 'strategy' : null;
-  // Broker accounts are owned by Settings > Broker Routing. This component only
-  // READS the masked/public list from /api/v1/broker/accounts — it never creates,
-  // edits, or stores broker accounts (and never holds any secret/token).
-  const [accounts, setAccounts] = useState<BrokerAccount[]>([]);
-  const [accountsLoaded, setAccountsLoaded] = useState(false);
-  const [activeAccountId, setActiveAccountId] = useState<string>('');
-  
+  // (Removed) broker-account selector state. The AccountSelectorBar it fed was
+  // inert: `activeAccountId` was written by the dropdown and read by nothing —
+  // no request, no filter, no P&L scoping — three of its four buttons were
+  // permanently disabled, and its "Execution: PAPER" label was a hardcoded
+  // string that kept reading PAPER while LIVE was selected. Broker accounts are
+  // owned by Settings > Broker Routing; real execution state is shown by the
+  // dashboard rail's Execution Status. The GET /api/v1/broker/accounts call that
+  // populated it is gone with it.
+
   // Trigger popup state
   const [triggerPopup, setTriggerPopup] = useState<{
     show: boolean;
@@ -428,30 +428,10 @@ const AccountSummary = ({
     setEngineRunning(strategyStatus.engineRunning || false);
   }, [strategyStatus]);
 
-  // Read-only: load masked broker accounts from Broker Routing. No creation,
-  // no secrets, no broker order calls. Falls back cleanly if the selected
-  // account disappears or none are configured. Must run BEFORE the `!mounted`
-  // early return below — otherwise hook order changes between renders (React #310).
-  useEffect(() => {
-    let cancelled = false;
-    getBrokerAccountsRaw()
-      .then((r) => r.json())
-      .then((j) => {
-        if (cancelled) return;
-        const list: BrokerAccount[] = Array.isArray(j?.data) ? j.data : [];
-        setAccounts(list);
-        setActiveAccountId((prev) =>
-          list.some((a) => a.id === prev) ? prev : (list[0]?.id ?? '')
-        );
-        setAccountsLoaded(true);
-      })
-      .catch(() => {
-        if (!cancelled) setAccountsLoaded(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  // (Removed) the /api/v1/broker/accounts loader that fed AccountSelectorBar.
+  // Deleted outright rather than moved — the hooks around it keep their relative
+  // order, so the React #310 hazard the old comment warned about (a hook running
+  // after the `!mounted` early return) is unaffected.
 
   // BOOK — one shared implementation (useBookTrade) drives this and PinePnLTable.
   const { bookingId, bookResult, book: handleBook } = useBookTrade({
@@ -615,13 +595,6 @@ const AccountSummary = ({
 
   return (
     <div className={`tk-table-wrap ${className}`}>
-      <AccountSelectorBar
-        accounts={accounts}
-        accountsLoaded={accountsLoaded}
-        activeAccountId={activeAccountId}
-        onSelectAccount={setActiveAccountId}
-      />
-
       {bookResult && (
         <div className={`px-3 py-1.5 text-[11px] font-semibold border-b border-gray-800 ${
           bookResult.startsWith('✅') ? 'bg-green-900/30 text-green-300' : 'bg-red-900/30 text-red-300'

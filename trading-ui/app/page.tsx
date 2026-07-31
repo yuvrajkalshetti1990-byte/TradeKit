@@ -1,14 +1,15 @@
 'use client'
 
-import { useState, useRef, useEffect } from "react";
+import { Suspense, useState, useRef, useEffect } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useAuth } from "@/providers/AuthProvider";
-import { useIndexQuotes, useMarketHealth, useRefreshQuotes, useSelectedIndex } from "@/providers/MarketProvider";
+import { useMarketHealth, useRefreshQuotes, useSelectedIndex } from "@/providers/MarketProvider";
 import { useMtmSummary, useStrategyStatus } from "@/providers/StrategyProvider";
-import { startEngine } from "@/services/strategy";
 import { useMtmProtection } from "@/hooks/useMtmProtection";
 import { IndexSelector } from "@/components/ui/IndexSelector";
 import MainLayout from "@/components/layout/MainLayout";
+import HeaderTabs, { type DashboardView } from "@/components/layout/HeaderTabs";
 import StrikePricesTable from "@/components/StrikePricesTable";
 import OngoingTradesTable from "@/components/OngoingTradesTable";
 import AccountSummary from "@/components/AccountSummary";
@@ -101,8 +102,34 @@ function formatLastData(isoString: string | null | undefined): string {
   return diffMin >= 10 ? `${time} (${diffMin}m ago)` : time;
 }
 
+/**
+ * useSearchParams() forces this subtree to be client-rendered; without a Suspense
+ * boundary Next refuses to prerender the route at build time. The boundary is the
+ * whole page because the view param decides which tree renders.
+ */
 export default function Home() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'charts' | 'ai' | 'validation'>('dashboard');
+  return (
+    <Suspense fallback={null}>
+      <HomeInner />
+    </Suspense>
+  );
+}
+
+function HomeInner() {
+  // Dashboard view is URL-derived, not local state. `?view=charts|ai|validation`
+  // on `/`, absent = dashboard. This is what lets HeaderTabs render the same tab
+  // strip on /trades and /backtest — the tabs are plain links, so they mean the
+  // same thing from every route, and a view is now bookmarkable.
+  //
+  // Deriving (rather than mirroring into useState) removes a whole class of
+  // desync: there is no second copy of the truth to fall out of step with the URL.
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const rawView = searchParams.get('view');
+  const activeTab: DashboardView =
+    rawView === 'charts' || rawView === 'ai' || rawView === 'validation' ? rawView : 'dashboard';
+  const goToValidation = () => router.push('/?view=validation');
+
   // Mount the mobile tree OR the desktop tree — never both. Previously both were
   // rendered and one was hidden with CSS, so every polling component ran twice.
   // null until mounted (no viewport on the server): render neither tree.
@@ -125,12 +152,14 @@ export default function Home() {
   // Phase 3: cross-navigation from the Broker Routing readiness gate's Reconciliation
   // blocker → the Validation tab's Reconcile & Recover action. The settings modal
   // (owned by MainLayout) dispatches `tk:open-validation`; here we switch to the
-  // Validation tab. Desktop-only surface — the mobile tree has no tab system.
+  // Validation tab. Now a router push rather than a setState, so the URL and the
+  // rendered view can never disagree. Desktop-only surface — the mobile tree has
+  // no tab system.
   useEffect(() => {
-    const open = () => setActiveTab('validation');
+    const open = () => router.push('/?view=validation');
     window.addEventListener('tk:open-validation', open);
     return () => window.removeEventListener('tk:open-validation', open);
-  }, []);
+  }, [router]);
 
   // Phase 3: the selected index is a Market fact, owned by MarketProvider — not by
   // this page (Law 3). The providers key their polls off the same value, so status,
@@ -182,20 +211,10 @@ export default function Home() {
     refresh: refreshMtmSummary,
   });
 
-  // Index summary (NIFTY / BankNifty / VIX) from the read-only market-quotes endpoint.
-  // This is informational-only and intentionally independent of the strategy engine:
-  // /api/v1/market/index-quotes attempts a FYERS quote refresh from pre-open (09:00)
-  // onward and does NOT gate on engineRunning or the 09:15 NORMAL_OPEN boundary, so the
-  // header updates during PRE_OPEN_COLLECTION / PRE_OPEN_REFERENCE. Strategy entries are
-  // still blocked by the backend until 09:15 — this display changes no trading behavior.
-  // Phase 3: MarketProvider owns the single /market/index-quotes poll. This page
-  // renders BankNifty + VIX from it (Navbar renders NIFTY from the same payload).
-  // Phase B (audit #16): DERIVED from the provider payload — no useEffect+setState
-  // mirror. The manual button refreshes the provider's own state (useRefreshQuotes),
-  // so every consumer of the payload updates together.
-  const quotes = useIndexQuotes() as Record<string, { ltp?: number | null; changePercent?: number | null } | undefined> | null;
-  const bankNiftyPrice = quotes?.bankNifty?.ltp ?? null;
-  const vixPrice = quotes?.vix?.ltp ?? null;
+  // BankNifty / VIX rendering moved to components/layout/HeaderMarketSummary so it
+  // appears on every page, not just the dashboard. This page keeps only the manual
+  // refresh action, which refreshes the provider's own state so every consumer of
+  // the payload (Navbar NIFTY, header summary) updates together.
   const refreshQuotes = useRefreshQuotes();
 
   // Manual Refresh Market Data — read-only quote refresh. Enabled regardless of
@@ -214,174 +233,23 @@ export default function Home() {
   };
 
   // Phase 3: StrategyProvider owns the single /strategy/status poll (2s).
-  // Phase B (audit #16): derived, not mirrored. `timeframe` follows the backend
-  // config echo — after a timeframe change the badge updates on the next status
-  // tick (≤2s) instead of an optimistic local set.
   const strategyStatus = useStrategyStatus() as StrategyStatusShape | null;
-  const timeframe = strategyStatus?.config?.timeframe_minutes?.toString() ?? '3';
 
-  const handleTimeframeChange = async (newTf: string) => {
-    if ((strategyStatus?.activeTrades ?? 0) > 0) {
-      alert("❌ Cannot change timeframe while trades are active. Please square off first.");
-      return;
-    }
-
-    const confirmRestart = confirm(`Changing timeframe to ${newTf}m will restart the engine for ${selectedIndex}. Continue?`);
-    if (!confirmRestart) return;
-
-    try {
-      // Start with new config (backend handles stop if already running)
-      const res = await startEngine({
-        index: selectedIndex,
-        config: { timeframe_minutes: parseInt(newTf) }
-      });
-      const result = await res.json();
-      if (result.status === 'success') {
-        // Badge follows the backend config echo on the next /status tick (≤2s).
-        alert(`✅ Engine restarting with ${newTf}m timeframe...`);
-      } else {
-        alert(`Failed to change timeframe: ${result.message}`);
-      }
-    } catch (error) {
-      alert(`Error changing timeframe: ${error}`);
-    }
-  };
-
+  // The timeframe display moved to HeaderMarketSummary and handleTimeframeChange to
+  // components/strategy-settings/TimeframeControl (Strategy Settings → Inputs). It
+  // restarts the engine, so it no longer sits in the header as a bare dropdown.
 
   if (!mounted) {
     return null; // Prevent hydration mismatch
   }
 
-  // Dashboard view tabs — rendered in the top TradeKit header next to the title.
-  // Same activeTab state + setActiveTab handler; only the render location moved.
-  const navTabs = (
-    <div className="flex gap-1 bg-gray-800 rounded-lg p-1 ml-2">
-      <button
-        onClick={() => setActiveTab('dashboard')}
-        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'dashboard'
-            ? 'bg-blue-600 text-white'
-            : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-      >
-        📋 Dashboard
-      </button>
-      <button
-        onClick={() => setActiveTab('charts')}
-        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'charts'
-            ? 'bg-blue-600 text-white'
-            : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-      >
-        📊 Charts
-      </button>
-      <button
-        onClick={() => setActiveTab('ai')}
-        title="AI Market Intelligence — advisory-only. Never auto-executed; the only action is a human clicking 'Use AI strikes', which posts through the existing manual strike-selection endpoint."
-        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'ai'
-            ? 'bg-blue-600 text-white'
-            : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-      >
-        🤖 AI
-      </button>
-      {/* Phase D (audit #19): /trades is the single trades surface — this is a
-          navigation link, not a second in-page history view. */}
-      <a
-        href="/trades"
-        title="Trades — Pine P&L, active/history ledgers and full session history"
-        className="px-3 py-1 text-sm font-medium rounded-md transition-colors text-gray-300 hover:text-white hover:bg-gray-700"
-      >
-        🗂 Trades
-      </a>
-      <button
-        onClick={() => setActiveTab('validation')}
-        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors ${activeTab === 'validation'
-            ? 'bg-blue-600 text-white'
-            : 'text-gray-300 hover:text-white hover:bg-gray-700'
-          }`}
-      >
-        ⚖️ Validation
-      </button>
-    </div>
-  );
-
-  // Dashboard market/engine summary — appended after NIFTY in the header pill so
-  // NIFTY / BANKNIFTY / VIX stay adjacent, then engine status, then timeframe.
-  const navSummary = (
-    <>
-      <div>
-        <span style={{ color: 'var(--text-mid)' }}>BANK NIFTY: </span>
-        <span style={{ color: bankNiftyPrice ? 'var(--accent)' : 'var(--text-lo)', fontFamily: 'JetBrains Mono, monospace', fontWeight: bankNiftyPrice ? 600 : 400 }}>
-          {bankNiftyPrice?.toLocaleString('en-IN') || '--'}
-        </span>
-      </div>
-      <span style={{ color: 'var(--line)' }}>|</span>
-      <div>
-        <span style={{ color: 'var(--text-mid)' }}>VIX: </span>
-        <span style={{ color: vixPrice ? 'var(--amber)' : 'var(--text-lo)', fontFamily: 'JetBrains Mono, monospace', fontWeight: vixPrice ? 600 : 400 }}>
-          {vixPrice?.toFixed(2) || '--'}
-        </span>
-      </div>
-      <span style={{ color: 'var(--line)' }}>|</span>
-      {/* Engine Status Badge — safety-critical, color-coded */}
-      {strategyStatus === null ? (
-        <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Loading engine status">
-          ◌ LOADING
-        </span>
-      ) : strategyStatus.engineRunning ? (
-        strategyStatus.isWarmingUp ? (
-          <span className="flex items-center gap-1 bg-orange-600/20 text-orange-400 px-2 py-0.5 rounded border border-orange-600/30 font-bold animate-pulse" title="Engine is gathering data bars">
-            ⏳ WARMING UP
-          </span>
-        ) : strategyStatus.marketOpen ? (
-          strategyStatus.executionMode === 'LIVE' ? (
-            <span className="flex items-center gap-1 bg-red-600/25 text-red-400 px-2 py-0.5 rounded border border-red-600/40 font-bold" title="LIVE selected — routing authority. Signals place real broker orders when readiness is met, otherwise are rejected (never paper-traded).">
-              ● LIVE
-            </span>
-          ) : (
-            <span className="flex items-center gap-1 bg-green-600/20 text-green-400 px-2 py-0.5 rounded border border-green-600/30 font-bold" title="Engine active — PAPER simulation with live market data. No real broker orders are placed.">
-              ● PAPER · Live Data
-            </span>
-          )
-        ) : (
-          <span className="flex items-center gap-1 bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded border border-blue-600/30 font-bold" title="Engine active but market is currently closed">
-            🌙 MARKET CLOSED
-          </span>
-        )
-      ) : strategyStatus.invariant_breach ? (
-        <span className="flex items-center gap-1 bg-red-600/20 text-red-400 px-2 py-0.5 rounded border border-red-600/30 font-bold" title="Engine halted — invariant breach">
-          ● HALTED
-        </span>
-      ) : (
-        <span className="flex items-center gap-1 bg-gray-600/20 text-gray-400 px-2 py-0.5 rounded border border-gray-600/30 font-bold" title="Engine is stopped">
-          ■ STOPPED
-        </span>
-      )}
-      <span style={{ color: 'var(--line)' }}>|</span>
-      {/* Timeframe Selector — destructive control: changing it RESTARTS the engine
-          (Phase D, audit #18: amber warning styling so it no longer reads as a
-          cosmetic dropdown; behavior unchanged — same confirm + restart path). */}
-      <div
-        className="flex items-center gap-1 bg-amber-600/20 text-amber-400 px-2 py-0.5 rounded border border-amber-600/40 font-bold"
-        title="⚠ Changing the timeframe RESTARTS the engine for the selected index. Blocked while trades are active."
-      >
-        <span className="text-[10px] opacity-70">⚠ TF:</span>
-        <select
-          value={timeframe}
-          onChange={(e) => handleTimeframeChange(e.target.value)}
-          className="bg-transparent border-none focus:outline-none text-xs cursor-pointer"
-        >
-          <option value="1" className="bg-[#1e293b]">1m</option>
-          <option value="3" className="bg-[#1e293b]">3m</option>
-          <option value="5" className="bg-[#1e293b]">5m</option>
-          <option value="15" className="bg-[#1e293b]">15m</option>
-        </select>
-      </div>
-    </>
-  );
+  // View tabs now live in components/layout/HeaderTabs and are rendered by
+  // MainLayout for EVERY page, so /trades and /backtest keep the same nav. Passing
+  // activeView lets the highlight follow this page's URL-derived view.
+  const navTabs = <HeaderTabs activeView={activeTab} />;
 
   return (
-    <MainLayout headerNav={navTabs} headerSummary={navSummary}>
+    <MainLayout headerNav={navTabs}>
       <div className="bg-[#0b1220] min-h-screen text-white p-1 select-none">
 
         {/* Mobile mini status — Navbar's date/connection pill is hidden below md,
@@ -510,7 +378,7 @@ export default function Home() {
                         ●
                       </span>
                       <button
-                        onClick={() => setActiveTab('validation')}
+                        onClick={goToValidation}
                         disabled={!moeEnabled}
                         className={`text-[13px] leading-none ${moeEnabled ? 'text-amber-400' : 'text-gray-700 cursor-default'}`}
                         title={moeEnabled
@@ -720,7 +588,7 @@ export default function Home() {
           onClose={() => setShowQTPPopup(false)}
           initialPosition={qtpOpenPos}
           validationActive={activeTab === 'validation'}
-          onOpenValidation={() => setActiveTab('validation')}
+          onOpenValidation={goToValidation}
         />
       </div>
     </MainLayout>
