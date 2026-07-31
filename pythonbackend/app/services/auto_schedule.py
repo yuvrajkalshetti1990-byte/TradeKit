@@ -35,6 +35,14 @@ logger = logging.getLogger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
 _TICK_SECONDS = 20  # loop cadence; events fire on the first tick at/after their time
 
+# Daily straddle-report ledger (advisory analytics). Hardcoded like the ai_intel
+# scheduler's fixed times — deliberately NOT in automation_settings so the report
+# runs every market day independent of the auto-start/auto-select toggles.
+# 09:20: the first three 1-min option candles exist (09:15/16/17), so 1-min & 3-min
+# P&L are computable. 15:45: post-close, after the AI evaluator has scored the day.
+STRADDLE_REPORT_TIME_IST = "09:20"
+STRADDLE_ENRICH_TIME_IST = "15:45"
+
 
 class _SchedulerState:
     def __init__(self) -> None:
@@ -287,6 +295,38 @@ async def _reconstruct_fired(index: str, today: str) -> None:
         pass  # best-effort reconstruction; never block the tick
 
 
+async def _maybe_fire_straddle_report(now: datetime, today: str) -> list[str]:
+    """Fire daily straddle-report generation (09:20) and outcome enrichment
+    (15:45). Independent of the auto-start/auto-select toggles — an analytics
+    ledger runs every market day. Fail-open: never raises into the tick loop.
+    Idempotent per day via `_state.fired`; a mid-day restart re-firing is harmless
+    (the service upserts the same row)."""
+    actions: list[str] = []
+    now_min = now.hour * 60 + now.minute
+
+    report_key = f"straddle_report:{today}"
+    if report_key not in _state.fired and now_min >= _hhmm_to_min(STRADDLE_REPORT_TIME_IST):
+        _state.fired.add(report_key)
+        actions.append("straddle_report")
+        try:
+            from app.services.straddle_report_service import generate_and_persist
+            await generate_and_persist(now.date())
+        except Exception as exc:
+            logger.warning(f"STRADDLE_REPORT_FIRE_ERROR | {type(exc).__name__}: {exc}")
+
+    enrich_key = f"straddle_enrich:{today}"
+    if enrich_key not in _state.fired and now_min >= _hhmm_to_min(STRADDLE_ENRICH_TIME_IST):
+        _state.fired.add(enrich_key)
+        actions.append("straddle_enrich")
+        try:
+            from app.services.straddle_report_service import enrich_with_outcome
+            await enrich_with_outcome(now.date())
+        except Exception as exc:
+            logger.warning(f"STRADDLE_ENRICH_FIRE_ERROR | {type(exc).__name__}: {exc}")
+
+    return actions
+
+
 async def run_tick(now: datetime | None = None) -> dict[str, Any]:
     """One scheduler evaluation. Safe to call repeatedly. Returns actions taken."""
     now = now or _now()
@@ -295,6 +335,11 @@ async def run_tick(now: datetime | None = None) -> dict[str, Any]:
     settings = au.load_settings()
     index = settings.get("defaultIndex", "NIFTY")
     actions: list[str] = []
+
+    # Advisory straddle-report ledger — market-day gated, but independent of the
+    # automation-enabled gate below so it runs even when auto-start/select are off.
+    if _is_market_day(index, now):
+        actions.extend(await _maybe_fire_straddle_report(now, today))
 
     if not (settings.get("autoStartEngineEnabled") or settings.get("autoStrikeSelectionEnabled")):
         return {"actions": actions, "reason": "automation_disabled"}

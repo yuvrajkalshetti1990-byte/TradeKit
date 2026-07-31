@@ -5,6 +5,7 @@ import { useStrategyTrades } from '@/providers/StrategyProvider';
 import MainLayout from '@/components/layout/MainLayout';
 import PinePnLTable from '@/components/PinePnLTable';
 import TradingHistory from '@/components/TradingHistory';
+import MarketOpenStraddle from '@/components/MarketOpenStraddle';
 
 // Phase A (audit H1/H2/H6/H7): this page renders ONLY backend truth.
 // Phase B (audit #9): rows come from StrategyProvider — the single
@@ -31,7 +32,7 @@ interface Trade {
 }
 
 const TradesPage = () => {
-  const [activeTab, setActiveTab] = useState<'pine' | 'active' | 'history' | 'full'>('pine');
+  const [activeTab, setActiveTab] = useState<'pine' | 'active' | 'history' | 'full' | 'straddle'>('pine');
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const allTrades = (useStrategyTrades() ?? []) as any[];
@@ -95,7 +96,7 @@ const TradesPage = () => {
         <div className="mb-6">
           <h1 className="text-3xl font-bold text-white mb-2">My Trades</h1>
           <div className="flex items-center space-x-6 text-sm">
-            {activeTab !== 'pine' && (
+            {activeTab !== 'pine' && activeTab !== 'straddle' && (
               <span className="text-gray-400">
                 Total P&L:
                 <span className={`ml-1 font-bold ${getTotalPnL() >= 0 ? 'text-green-400' : 'text-red-400'}`}>
@@ -112,7 +113,7 @@ const TradesPage = () => {
         {/* Tabs */}
         <div className="mb-6">
           <div className="flex space-x-1 bg-gray-800 p-1 rounded-lg w-fit">
-            {(['pine', 'active', 'history', 'full'] as const).map((tab) => (
+            {(['pine', 'active', 'history', 'full', 'straddle'] as const).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
@@ -125,6 +126,7 @@ const TradesPage = () => {
                 {tab === 'pine' ? 'Pine P&L' :
                  tab === 'active' ? `Active Ledger (${activeTrades.length})` :
                  tab === 'history' ? `History Ledger (${tradeHistory.length})` :
+                 tab === 'straddle' ? 'Straddle Report' :
                  'Full History'}
               </button>
             ))}
@@ -142,6 +144,14 @@ const TradesPage = () => {
             audit #19: /trades is the single trades surface) */}
         {activeTab === 'full' && (
           <TradingHistory />
+        )}
+
+        {/* Market-Open Straddle report — AI factor snapshot vs actual market
+            reaction. Read-only ledger from /api/v1/backtest/straddle-report. */}
+        {activeTab === 'straddle' && (
+          <div className="mb-6">
+            <MarketOpenStraddle />
+          </div>
         )}
 
         {/* Ledger Trades Table — read-only view of backend trade truth */}
