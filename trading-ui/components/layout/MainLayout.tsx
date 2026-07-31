@@ -3,18 +3,8 @@
 import React, { useState, useEffect } from "react";
 import Navbar from "./Navbar";
 import Sidebar from "./Sidebar";
-import LoginModal from "../LoginModal";
 import TradingSettingsModal from "../TradingSettingsModal";
 import StrategySettingsModal from "../StrategySettingsModal";
-
-interface User {
-  id: number;
-  firstName: string;
-  lastName: string;
-  email: string;
-  plan: string;
-  avatar?: string;
-}
 
 type Props = {
   children: React.ReactNode;
@@ -28,19 +18,17 @@ type Props = {
 
 const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [isStrategyOpen, setIsStrategyOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSidebarVisible, setIsSidebarVisible] = useState(true);
-  const [user, setUser] = useState<User | null>(null);
 
-  // Load user from localStorage on component mount
-  useEffect(() => {
-    const savedUser = localStorage.getItem('tradingUser');
-    if (savedUser) {
-      setUser(JSON.parse(savedUser));
-    }
-  }, []);
+  // The `tradingUser` localStorage identity, LoginModal mount and Navbar avatar
+  // dropdown were removed as dead product surface: the header Sign In button was
+  // the only entry point, `tradingUser` was read nowhere outside this file, and
+  // nothing downstream gated on it. The AI Trading Assistant it also fronted has
+  // an independent mount in Sidebar.tsx, so no capability was lost. Broker
+  // authentication is unrelated and untouched — that is Fyers/Zerodha OAuth via
+  // AuthProvider and /auth/status, not this.
 
   // Phase 3: when the Broker Routing readiness gate links to the Validation tab's
   // recovery action, close this settings modal so the tab underneath is visible.
@@ -51,18 +39,6 @@ const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => 
     return () => window.removeEventListener('tk:open-validation', close);
   }, []);
 
-  const handleLogin = (userData: User) => {
-    setUser(userData);
-    localStorage.setItem('tradingUser', JSON.stringify(userData));
-    setIsLoginOpen(false);
-  };
-
-  const handleLogout = () => {
-    setUser(null);
-    localStorage.removeItem('tradingUser');
-    localStorage.removeItem('tradingSettings');
-  };
-
   return (
     <div className="min-h-screen bg-zinc-900">
       <Navbar
@@ -71,9 +47,6 @@ const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => 
         isMobileMenuOpen={isMobileMenuOpen}
         isSidebarVisible={isSidebarVisible}
         onSidebarToggle={() => setIsSidebarVisible(!isSidebarVisible)}
-        user={user || undefined}
-        onLogin={() => setIsLoginOpen(true)}
-        onLogout={handleLogout}
         headerNav={headerNav}
         headerSummary={headerSummary}
       />
@@ -103,13 +76,6 @@ const MainLayout: React.FC<Props> = ({ children, headerNav, headerSummary }) => 
           onClick={() => setIsMobileMenuOpen(false)}
         />
       )}
-
-      {/* Login Modal */}
-      <LoginModal 
-        isOpen={isLoginOpen}
-        onClose={() => setIsLoginOpen(false)}
-        onLogin={handleLogin}
-      />
 
       {/* Trading Settings Modal */}
       <TradingSettingsModal 

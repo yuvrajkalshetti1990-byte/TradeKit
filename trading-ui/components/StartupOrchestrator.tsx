@@ -18,7 +18,7 @@ import {
 import {
   Play, CheckCircle2, Loader2, AlertCircle, RefreshCw,
   Key, ExternalLink, ShieldCheck, ChevronDown, ChevronUp,
-  OctagonX, ShieldAlert,
+  OctagonX, ShieldAlert, Power,
 } from 'lucide-react';
 
 interface StartupStatus {
@@ -711,7 +711,7 @@ const StartupOrchestrator = ({
   // page status badge next to this control, so it is not duplicated here.
   if (compact) {
     return (
-      <div className="flex flex-col items-end gap-2">
+      <div className="flex flex-col items-stretch gap-2 w-full">
         <div className="flex items-center gap-2">
           {status.state === 'ERROR' && (
             <button onClick={() => setStatus({ state: 'IDLE', message: 'Stopped' })}
@@ -720,44 +720,79 @@ const StartupOrchestrator = ({
             </button>
           )}
 
-          {isRunning ? (
-            <button onClick={stopEngine} disabled={isProcessing}
-              className="px-4 py-1.5 bg-gray-700 hover:bg-red-600/80 text-white rounded-lg text-sm font-bold transition-all flex items-center gap-2 disabled:opacity-50">
-              <RefreshCw size={15} className={isProcessing ? 'animate-spin' : ''} />
-              Stop Engine
-            </button>
-          ) : isAuth ? (
+          {isAuth ? (
             // Expired-session card below carries the single "Login with Fyers"
-            // CTA — render no duplicate button in the header row.
+            // CTA — render no duplicate control in the header row.
             null
           ) : (
-            <button
-              onClick={startEngine}
-              disabled={isProcessing || isStarting || isLoading}
-              title={
-                isStarting || isProcessing ? 'Engine starting...' :
-                  isLoading ? undefined :
-                    'Engine can be started before market open'
-              }
-              className={`px-4 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-2 ${isProcessing || isStarting || isLoading
-                  ? 'bg-gray-700 text-gray-500 cursor-not-allowed opacity-50'
-                  : 'bg-blue-600 hover:bg-blue-500 text-white'
-                }`}>
-              {isStarting
-                ? <><Loader2 size={15} className="animate-spin" /> Starting…</>
-                : <><Play size={15} fill="currentColor" /> Start Engine</>}
-            </button>
+            // Engine ON/OFF toggle. Asymmetric by design: ON is one click (starting
+            // is safe and is deliberately allowed pre-market for 07:00 warmup — the
+            // `!marketOpen` gate is NOT reintroduced here), OFF requires an explicit
+            // confirmation. A mid-session stop drops the tick and candle loops and
+            // forces rehydration on restart; RCA-2026-07-16 traced orphaned trades
+            // and a naked leg to exactly that churn, so a one-click stop is not an
+            // acceptable trade for the space saved. `confirm()` matches the existing
+            // house pattern for destructive engine actions (the timeframe-change
+            // restart in page.tsx); LiveConfirmModal is LIVE-readiness-specific and
+            // is not a general-purpose dialog.
+            <div
+              className={`flex items-center rounded-lg overflow-hidden border text-sm font-bold select-none ${isProcessing || isStarting || isLoading ? 'opacity-50 border-gray-700' : 'border-gray-600'
+                }`}
+              role="group"
+              aria-label="Engine power"
+            >
+              <button
+                onClick={() => {
+                  if (!isRunning) return;
+                  if (!confirm(
+                    `Stop the ${selectedIndex} engine?\n\n` +
+                    `The tick and candle loops halt immediately and the engine rehydrates from the database on restart. ` +
+                    `Any open positions are NOT squared off by this action.`
+                  )) return;
+                  stopEngine();
+                }}
+                disabled={!isRunning || isProcessing || isStarting || isLoading}
+                title={isRunning ? 'Stop the engine (asks for confirmation)' : 'Engine is already stopped'}
+                className={`px-3 py-1.5 transition-all flex items-center gap-1.5 disabled:cursor-not-allowed ${!isRunning
+                    ? 'bg-gray-700/60 text-gray-400'
+                    : 'text-gray-400 hover:bg-red-600/80 hover:text-white'
+                  }`}
+              >
+                {isProcessing && isRunning
+                  ? <RefreshCw size={14} className="animate-spin" />
+                  : <Power size={14} />}
+                OFF
+              </button>
+              <button
+                onClick={() => { if (!isRunning) startEngine(); }}
+                disabled={isRunning || isProcessing || isStarting || isLoading}
+                title={
+                  isStarting || isProcessing ? 'Engine starting...' :
+                    isRunning ? 'Engine is running' :
+                      'Start the engine — allowed before market open for warmup'
+                }
+                className={`px-3 py-1.5 transition-all flex items-center gap-1.5 border-l border-gray-600 disabled:cursor-not-allowed ${isRunning
+                    ? 'bg-green-600/25 text-green-300'
+                    : 'text-gray-400 hover:bg-blue-600 hover:text-white'
+                  }`}
+              >
+                {isStarting
+                  ? <Loader2 size={14} className="animate-spin" />
+                  : <Play size={14} fill="currentColor" />}
+                ON
+              </button>
+            </div>
           )}
         </div>
 
         {/* Error detail */}
         {status.state === 'ERROR' && status.details && (
-          <div className="text-xs text-red-300 text-right max-w-xs">{status.details}</div>
+          <div className="text-xs text-red-300 max-w-full break-words">{status.details}</div>
         )}
 
         {/* Fyers auth panel — drops below the bar only when login is required */}
         {isAuth && (
-          <div className="flex flex-col gap-3 w-full max-w-md">
+          <div className="flex flex-col gap-3 w-full">
             <div className="flex flex-col gap-2 p-4 bg-orange-500/10 border border-orange-500/20 rounded-xl">
               <p className="text-sm text-orange-200/80">
                 Your Fyers session expired. Click below to log in — it opens in a new tab. Come back here after and the engine will start automatically.
@@ -814,9 +849,11 @@ const StartupOrchestrator = ({
           </div>
         )}
 
-        {/* Execution Mode panel in compact mode — only when exec mode data is available */}
+        {/* Execution Mode panel in compact mode — only when exec mode data is available.
+            `max-w-md` dropped: the rail is the width constraint now, and the cap made
+            the panel narrower than its own container at xl. */}
         {execMode && (
-          <div className="w-full max-w-md">
+          <div className="w-full">
             <ExecutionModePanel />
           </div>
         )}

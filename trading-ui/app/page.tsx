@@ -397,204 +397,6 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Command + workspace bar (desktop). The TradeKit header now owns the view
-            tabs and the full market/engine summary (date / Fyers / PAPER / NIFTY /
-            BANKNIFTY / VIX / status / TF). LEFT workspace = muted Last Data chip +
-            T.MTM (ACCOUNT) panel; RIGHT = engine + action cluster. Index
-            NIFTY/SENSEX/BANKNIFTY tabs sit directly above the strike table. */}
-        {isMobile === false && (
-        <div className="flex items-start justify-between gap-3 mb-3">
-
-          {/* LEFT workspace */}
-          <div className="flex flex-col gap-2 min-w-0 flex-1">
-
-            {/* Last Data — compact muted freshness chip. View tabs, engine status,
-                timeframe and BankNifty/VIX now live in the top TradeKit header. */}
-            <div className="flex items-center">
-              <span
-                className="inline-flex items-center gap-1 text-[11px] text-gray-500 bg-gray-800/40 border border-gray-700/50 rounded px-2 py-0.5"
-                title="Time of the most recent live data bar received from the engine (set once per 3-min candle). Shows Waiting… until the first bar arrives."
-              >
-                ⏱ Last Data: {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}
-              </span>
-
-              {/* P0 promotion (Phase 6): tick-feed health, always visible — was
-                  buried in the Validation tab. Grey = unknown (no health payload
-                  yet), green = usable, red = feed not usable. Read-only. */}
-              <span
-                className={`ml-2 inline-flex items-center gap-1 text-[11px] rounded px-2 py-0.5 border ${
-                  tickUsable === null
-                    ? 'text-gray-500 bg-gray-800/40 border-gray-700/50'
-                    : tickUsable
-                      ? 'text-green-400 bg-green-900/20 border-green-700/40'
-                      : 'text-red-400 bg-red-900/20 border-red-700/40'
-                }`}
-                title="Live tick-feed health (market-data/health → tickFeed.usable). Full detail lives in the Validation tab."
-              >
-                ● TICK {tickUsable === null ? '—' : tickUsable ? 'OK' : 'STALE'}
-              </span>
-
-              {/* P0 promotion (Phase 6): market-open entry armed state — was only
-                  visible inside the Validation tab. Shown only when configured. */}
-              {moeEnabled && (
-                <button
-                  onClick={() => setActiveTab('validation')}
-                  className="ml-2 inline-flex items-center gap-1 text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-0.5"
-                  title="Market-open entry is configured. Click for the full per-strike decision state in the Validation tab."
-                >
-                  ◔ MOE ARMED
-                </button>
-              )}
-            </div>
-
-            {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP combined.
-                Moved into the left workspace (replaces low-value Last Data space). */}
-            <div className="tmtm-pill min-w-0 self-start">
-              {/* Row 1: label + display values + toggle */}
-              <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-                <div className="flex flex-col">
-                  <span className="text-gray-300 font-bold text-[9px] tracking-wider">T.MTM (ACCOUNT)</span>
-                  <span className="text-gray-500 text-[8px]">Strategy + Manual/QTP</span>
-                </div>
-                <span className={`font-bold tabular-nums ${
-                  !mtmSummary ? 'text-gray-500' :
-                  mtmSummary.account.protection.halted ? 'text-red-400' :
-                  mtmSummary.account.totalMtm >= 0 ? 'text-green-400' : 'text-red-400'
-                }`}>
-                  {mtmSummary ? (mtmSummary.account.totalMtm >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.account.totalMtm).toLocaleString('en-IN') : '—'}
-                </span>
-                {mtmSummary && (
-                  <>
-                    <span className="text-gray-500 whitespace-nowrap">
-                      Pk <span className="text-blue-400">₹{Math.round(mtmSummary.account.protection.highestMtm).toLocaleString('en-IN')}</span>
-                    </span>
-                    {mtmSummary.account.protection.activeStop != null && (
-                      <span className="text-gray-500 whitespace-nowrap">
-                        Stop <span className="text-orange-400">₹{Math.round(mtmSummary.account.protection.activeStop).toLocaleString('en-IN')}</span>
-                      </span>
-                    )}
-                  </>
-                )}
-                <button
-                  onClick={() => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, enabled: !c.enabled })); }}
-                  className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
-                    accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
-                  }`}
-                >
-                  {accountTopCfg.enabled ? '● ON' : '○ OFF'}
-                </button>
-                <button
-                  onClick={() => setShowAccountMtmConfig(v => !v)}
-                  title={showAccountMtmConfig ? 'Hide protection config' : 'Edit protection config (Target / Trigger / Jump / SL)'}
-                  className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
-                    showAccountMtmConfig ? 'bg-blue-700 text-blue-200' : 'bg-gray-700 text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  ⚙ {showAccountMtmConfig ? 'HIDE' : 'CONFIG'}
-                </button>
-                {mtmSummary?.account?.protection?.halted && (
-                  <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
-                )}
-              </div>
-              {/* Row 1.5: saved protection config */}
-              {showAccountMtmConfig && mtmSummary?.account?.savedConfig && (
-                <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
-                  <span className="text-gray-600">Saved:</span>
-                  <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
-                  <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.account.savedConfig.trailTrigger != null ? '₹' + mtmSummary.account.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
-                  <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.account.savedConfig.trailJump != null ? '₹' + mtmSummary.account.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
-                  <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
-                </div>
-              )}
-              {/* Row 2: editable config inputs + save/reset (behind the ⚙ toggle) */}
-              {showAccountMtmConfig && (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <div className="flex items-center gap-1">
-                  <span className="text-gray-500">Target</span>
-                  <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
-                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
-                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-                </div>
-                <div className="flex items-center gap-1">
-                  <span className="text-gray-500">Trigger</span>
-                  <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
-                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
-                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-                </div>
-                <div className="flex items-center gap-1">
-                  <span className="text-gray-500">Jump</span>
-                  <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
-                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
-                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-                </div>
-                <div className="flex items-center gap-1">
-                  <span className="text-gray-500">SL</span>
-                  <input type="number" value={accountTopCfg.mtmSl}
-                    onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
-                    className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
-                </div>
-                <button
-                  onClick={saveAccountMtm}
-                  disabled={savingAccount}
-                  className="btn-save disabled:opacity-50"
-                >
-                  {savingAccount ? '…' : 'SAVE'}
-                </button>
-                <button
-                  onClick={resetAccountMtm}
-                  disabled={resettingAccount}
-                  className="btn-reset disabled:opacity-50"
-                  title="Reset ACCOUNT MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
-                >
-                  {resettingAccount ? '…' : 'RESET'}
-                </button>
-                {saveAccountError && (
-                  <span className="text-[9px] text-red-400">{saveAccountError}</span>
-                )}
-              </div>
-              )}
-            </div>
-          </div>
-
-          {/* RIGHT command cluster — Row 1 Start/Stop · Row 2 Square Off All · Row 3 QTP | Refresh */}
-          <div className="flex flex-col items-end gap-2 flex-shrink-0">
-            {/* Row 1: Start/Stop Engine (primary) */}
-            <StartupOrchestrator compact selectedIndex={selectedIndex} />
-
-            {/* Row 2: Square Off All (disabled/handler unchanged) */}
-            <button
-              disabled
-              title="Paper square-off backend ownership pending. No broker orders are placed."
-              className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center gap-2"
-            >
-              ⚡ Square Off All
-            </button>
-
-            {/* Row 3: QTP | Refresh Market Data */}
-            <div className="flex items-center gap-2 justify-end">
-              <button
-                onClick={() => {
-                  setQtpOpenPos({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
-                  setShowQTPPopup(true);
-                }}
-                title="Future PAPER manual entry panel. LIVE orders are not supported yet."
-                className="qtp-cta flex items-center gap-2"
-              >
-                🎯 QTP
-              </button>
-
-              <button
-                onClick={handleRefreshMarketData}
-                disabled={isRefreshingMarketData}
-                title="Read-only: fetches fresh NIFTY / BankNifty / VIX quotes. Does not restart the engine or change trades. Works after market close (shows stale/closed data honestly)."
-                className={`ghostbtn flex items-center gap-2 ${isRefreshingMarketData ? 'cursor-not-allowed opacity-50' : ''}`}
-              >
-                🔄 {isRefreshingMarketData ? 'Refreshing…' : 'Refresh Market Data'}
-              </button>
-            </div>
-          </div>
-        </div>
-        )}
 
         {/* MOBILE TREE — mounted only when isMobile === true. Never mounted
             alongside the desktop tree (that double-mount made every polling
@@ -643,22 +445,37 @@ export default function Home() {
         <div>
           {activeTab === 'dashboard' ? (
             <>
-              {/* Trading Tables Section */}
+              {/* Trading Tables Section.
+
+                  Layout change: the former full-width command bar above this grid
+                  is gone. Its LEFT column (Last Data + TICK + MOE chips, ~70px)
+                  sat beside a RIGHT column carrying the whole ExecutionModePanel
+                  (~400px) under `items-start` — the short column never stretched,
+                  and that height delta was the empty band above the strike table.
+                  Controls now live in the rail on the right of THIS grid, so the
+                  tables start at the top of the workspace and the rail's height is
+                  absorbed by content instead of whitespace.
+
+                  Every control below keeps its original handler, state and
+                  disabled logic. Nothing was rewired — only re-parented. */}
               <div>
-                {/* Index Selector — sits directly above the main strike table */}
-                <div className="flex mb-2">
-                  <IndexSelector value={selectedIndex} onChange={setSelectedIndex} />
-                </div>
+                <div className="flex gap-3 mb-2 items-start">
 
-                {/* Strike Prices Table and Account Summary - Side by Side */}
-                <div className="flex gap-2 mb-2">
-                  {/* Strike Prices Table - Left (60%) */}
-                  <div className="w-[60%]">
+                  {/* LEFT: stacked tables. `min-w-0` is load-bearing — a flex child
+                      defaults to min-width:auto, so the strike table's intrinsic
+                      width would push the rail off-screen (the current horizontal
+                      overflow). Both tables keep their own overflow-x-auto
+                      wrappers, so widening the strike table from 60% to ~flex-1
+                      strictly reduces internal scrolling. */}
+                  <div className="flex-1 min-w-0 flex flex-col gap-2">
+
+                    {/* Index Selector — unchanged, still directly above the table */}
+                    <div className="flex">
+                      <IndexSelector value={selectedIndex} onChange={setSelectedIndex} />
+                    </div>
+
                     <StrikePricesTable />
-                  </div>
 
-                  {/* Account Summary - Right (40%) */}
-                  <div className="w-[40%]">
                     <AccountSummary
                       index={selectedIndex}
                       mtmSummary={mtmSummary}
@@ -666,9 +483,201 @@ export default function Home() {
                       strategyStatus={strategyStatus}
                     />
                   </div>
+
+                  {/* RIGHT: control rail. Sticky at top-16 (64px) which clears the
+                      fixed h-14 (56px) navbar, so the engine toggle, execution mode
+                      and MTM stay reachable while the tables scroll. */}
+                  <aside className="w-[320px] xl:w-[360px] shrink-0 sticky top-16 self-start flex flex-col gap-2">
+
+                    {/* Status LEDs — same three facts the TICK/MOE/Last Data chips
+                        showed, same sources (strategyStatus.lastDataReceivedAt,
+                        marketHealth.tickFeed.usable, marketOpenEntry.enabled),
+                        compressed to dots with the full text on hover. These were
+                        deliberately promoted out of the Validation tab as P0 safety
+                        indicators, so they are shrunk — never hidden. */}
+                    <div className="flex items-center gap-2 bg-gray-800/40 border border-gray-700/50 rounded px-2 py-1">
+                      <span
+                        className={`text-[13px] leading-none ${
+                          tickUsable === null ? 'text-gray-600'
+                            : tickUsable ? 'text-green-400'
+                              : 'text-red-500 animate-pulse'
+                        }`}
+                        title={`Live tick feed: ${
+                          tickUsable === null ? 'unknown — no health payload yet'
+                            : tickUsable ? 'OK' : 'STALE — feed not usable'
+                        }. Full detail in the Validation tab.`}
+                      >
+                        ●
+                      </span>
+                      <button
+                        onClick={() => setActiveTab('validation')}
+                        disabled={!moeEnabled}
+                        className={`text-[13px] leading-none ${moeEnabled ? 'text-amber-400' : 'text-gray-700 cursor-default'}`}
+                        title={moeEnabled
+                          ? 'Market-open entry is ARMED. Click for the per-strike decision state in the Validation tab.'
+                          : 'Market-open entry is not configured.'}
+                      >
+                        ●
+                      </button>
+                      <span
+                        className="text-[10px] text-gray-500 tabular-nums ml-auto truncate"
+                        title="Time of the most recent live data bar received from the engine (set once per candle). Shows Waiting… until the first bar arrives."
+                      >
+                        {strategyStatus === null ? '--:--:--' : formatLastData(strategyStatus?.lastDataReceivedAt)}
+                      </span>
+                    </div>
+
+                    {/* Engine ON/OFF toggle + Execution Mode panel */}
+                    <StartupOrchestrator compact selectedIndex={selectedIndex} />
+
+                    {/* ACCOUNT MTM Protection — editable; Strategy+Manual/QTP
+                        combined. Markup moved verbatim from the old command bar;
+                        the dirtyAccountRef guard that stops the 5s MTM poll from
+                        overwriting unsaved input is intact. */}
+                    <div className="tmtm-pill min-w-0">
+                      {/* Row 1: label + display values + toggle */}
+                      <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                        <div className="flex flex-col">
+                          <span className="text-gray-300 font-bold text-[9px] tracking-wider">T.MTM (ACCOUNT)</span>
+                          <span className="text-gray-500 text-[8px]">Strategy + Manual/QTP</span>
+                        </div>
+                        <span className={`font-bold tabular-nums ${
+                          !mtmSummary ? 'text-gray-500' :
+                          mtmSummary.account.protection.halted ? 'text-red-400' :
+                          mtmSummary.account.totalMtm >= 0 ? 'text-green-400' : 'text-red-400'
+                        }`}>
+                          {mtmSummary ? (mtmSummary.account.totalMtm >= 0 ? '+' : '') + '₹' + Math.round(mtmSummary.account.totalMtm).toLocaleString('en-IN') : '—'}
+                        </span>
+                        {mtmSummary && (
+                          <>
+                            <span className="text-gray-500 whitespace-nowrap">
+                              Pk <span className="text-blue-400">₹{Math.round(mtmSummary.account.protection.highestMtm).toLocaleString('en-IN')}</span>
+                            </span>
+                            {mtmSummary.account.protection.activeStop != null && (
+                              <span className="text-gray-500 whitespace-nowrap">
+                                Stop <span className="text-orange-400">₹{Math.round(mtmSummary.account.protection.activeStop).toLocaleString('en-IN')}</span>
+                              </span>
+                            )}
+                          </>
+                        )}
+                        <button
+                          onClick={() => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, enabled: !c.enabled })); }}
+                          className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                            accountTopCfg.enabled ? 'bg-green-700 text-green-200' : 'bg-gray-600 text-gray-400'
+                          }`}
+                        >
+                          {accountTopCfg.enabled ? '● ON' : '○ OFF'}
+                        </button>
+                        <button
+                          onClick={() => setShowAccountMtmConfig(v => !v)}
+                          title={showAccountMtmConfig ? 'Hide protection config' : 'Edit protection config (Target / Trigger / Jump / SL)'}
+                          className={`text-[9px] px-1.5 py-0.5 rounded font-bold transition-colors ${
+                            showAccountMtmConfig ? 'bg-blue-700 text-blue-200' : 'bg-gray-700 text-gray-400 hover:text-gray-200'
+                          }`}
+                        >
+                          ⚙ {showAccountMtmConfig ? 'HIDE' : 'CONFIG'}
+                        </button>
+                        {mtmSummary?.account?.protection?.halted && (
+                          <span className="text-[9px] text-red-400 font-bold">HALTED — All entries blocked</span>
+                        )}
+                      </div>
+                      {/* Row 1.5: saved protection config */}
+                      {showAccountMtmConfig && mtmSummary?.account?.savedConfig && (
+                        <div className="flex flex-wrap gap-x-3 mb-1 text-[9px]">
+                          <span className="text-gray-600">Saved:</span>
+                          <span className="text-gray-500">Tgt <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmTarget != null ? '₹' + mtmSummary.account.savedConfig.mtmTarget.toLocaleString('en-IN') : '—'}</span></span>
+                          <span className="text-gray-500">Trg <span className="text-gray-300">{mtmSummary.account.savedConfig.trailTrigger != null ? '₹' + mtmSummary.account.savedConfig.trailTrigger.toLocaleString('en-IN') : '—'}</span></span>
+                          <span className="text-gray-500">Jmp <span className="text-gray-300">{mtmSummary.account.savedConfig.trailJump != null ? '₹' + mtmSummary.account.savedConfig.trailJump.toLocaleString('en-IN') : '—'}</span></span>
+                          <span className="text-gray-500">SL <span className="text-gray-300">{mtmSummary.account.savedConfig.mtmSl ? '₹' + mtmSummary.account.savedConfig.mtmSl.toLocaleString('en-IN') : '—'}</span></span>
+                        </div>
+                      )}
+                      {/* Row 2: editable config inputs + save/reset (behind the ⚙ toggle) */}
+                      {showAccountMtmConfig && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-gray-500">Target</span>
+                          <input type="number" value={accountTopCfg.mtmTarget ?? ''} placeholder="—"
+                            onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmTarget: e.target.value === '' ? null : Number(e.target.value) })); }}
+                            className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className="text-gray-500">Trigger</span>
+                          <input type="number" value={accountTopCfg.trailTrigger ?? ''} placeholder="—"
+                            onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailTrigger: e.target.value === '' ? null : Number(e.target.value) })); }}
+                            className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className="text-gray-500">Jump</span>
+                          <input type="number" value={accountTopCfg.trailJump ?? ''} placeholder="—"
+                            onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, trailJump: e.target.value === '' ? null : Number(e.target.value) })); }}
+                            className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className="text-gray-500">SL</span>
+                          <input type="number" value={accountTopCfg.mtmSl}
+                            onChange={e => { dirtyAccountRef.current = true; setAccountTopCfg(c => ({ ...c, mtmSl: Number(e.target.value) })); }}
+                            className="w-14 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-gray-100 text-[10px]" />
+                        </div>
+                        <button
+                          onClick={saveAccountMtm}
+                          disabled={savingAccount}
+                          className="btn-save disabled:opacity-50"
+                        >
+                          {savingAccount ? '…' : 'SAVE'}
+                        </button>
+                        <button
+                          onClick={resetAccountMtm}
+                          disabled={resettingAccount}
+                          className="btn-reset disabled:opacity-50"
+                          title="Reset ACCOUNT MTM state — clears halt, peak and active stop, and also clears the saved Target / Trigger / Jump / SL config."
+                        >
+                          {resettingAccount ? '…' : 'RESET'}
+                        </button>
+                        {saveAccountError && (
+                          <span className="text-[9px] text-red-400">{saveAccountError}</span>
+                        )}
+                      </div>
+                      )}
+                    </div>
+
+                    {/* Square Off All — kept VISIBLE and disabled, per the UI
+                        honesty rule: a control with no backend owner is shown with
+                        a tooltip explaining why, never silently removed and never
+                        faked. Handler and disabled state unchanged. */}
+                    <button
+                      disabled
+                      title="Paper square-off backend ownership pending. No broker orders are placed."
+                      className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center justify-center gap-2 w-full"
+                    >
+                      ⚡ Square Off All
+                    </button>
+
+                    {/* QTP | Refresh Market Data */}
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          setQtpOpenPos({ x: window.innerWidth / 2 - 350, y: window.innerHeight / 2 - 250 });
+                          setShowQTPPopup(true);
+                        }}
+                        title="Future PAPER manual entry panel. LIVE orders are not supported yet."
+                        className="qtp-cta flex items-center justify-center gap-2 flex-1"
+                      >
+                        🎯 QTP
+                      </button>
+
+                      <button
+                        onClick={handleRefreshMarketData}
+                        disabled={isRefreshingMarketData}
+                        title="Read-only: fetches fresh NIFTY / BankNifty / VIX quotes. Does not restart the engine or change trades. Works after market close (shows stale/closed data honestly)."
+                        className={`ghostbtn flex items-center justify-center gap-2 flex-1 ${isRefreshingMarketData ? 'cursor-not-allowed opacity-50' : ''}`}
+                      >
+                        🔄 {isRefreshingMarketData ? 'Refreshing…' : 'Refresh'}
+                      </button>
+                    </div>
+                  </aside>
                 </div>
 
-                {/* Full-width below grid: Manual PAPER Trades */}
+                {/* Full-width below grid: Manual PAPER Trades — unchanged */}
                 <OngoingTradesTable
                   engineRunning={strategyStatus?.engineRunning || false}
                   index={selectedIndex}
