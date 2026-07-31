@@ -306,8 +306,11 @@ body {
 /* Navbar chip row overflow guard.
    The chip row hides items progressively (see HeaderMarketSummary), but at an
    unanticipated width it must still scroll rather than wrap — a wrapped row
-   grows the fixed navbar taller and desynchronises every pt-*/top-* offset that
-   assumes 56/96px. Scrollbar chrome is hidden because the row is short and the
-   bar would sit on top of the chips. */
+   grows the fixed navbar taller and desynchronises every padding-top and top
+   offset that assumes 56px (mobile) or 96px (lg+). Scrollbar chrome is hidden
+   because the row is short and the bar would sit on top of the chips.
+   NOTE: no asterisk-slash sequences in this comment — an earlier version wrote
+   the Tailwind class prefixes as "pt-<star>/top-<star>", and that inner
+   asterisk-slash closed the comment early, leaking the rest as literal CSS. */
 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
