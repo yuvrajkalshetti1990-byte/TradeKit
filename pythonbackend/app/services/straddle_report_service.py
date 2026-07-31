@@ -38,11 +38,18 @@ from db.straddle_report_models import (
 
 logger = logging.getLogger(__name__)
 
-# Indices only (v1). BAJFINANCE / F&O stocks are a fast-follow.
+# Indices + the first F&O stock (BAJFINANCE). More stocks are a fast-follow —
+# each needs its lot_size/step verified against a live Fyers option chain
+# (lot sizes are periodically revised by NSE and are NOT in the local index-only
+# symbol master extract, so they cannot be derived automatically here).
+# BAJFINANCE verified live 2026-07-31: spot NSE:BAJFINANCE-EQ, real strikes seen
+# 1080/1090 (step=10), lot_size=1250 (post 4:1 bonus + 2:1 split adjustment,
+# effective 2025-06-16 — cross-checked against two independent sources).
 INSTRUMENTS: dict[str, dict[str, Any]] = {
     "NIFTY": {"symbol": "NSE:NIFTY50-INDEX", "lot_size": 65, "step": 50},
     "BANKNIFTY": {"symbol": "NSE:NIFTYBANK-INDEX", "lot_size": 15, "step": 100},
     "SENSEX": {"symbol": "BSE:SENSEX-INDEX", "lot_size": 10, "step": 100},
+    "BAJFINANCE": {"symbol": "NSE:BAJFINANCE-EQ", "lot_size": 1250, "step": 10},
 }
 
 
