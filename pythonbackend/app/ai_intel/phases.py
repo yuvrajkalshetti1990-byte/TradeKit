@@ -42,7 +42,10 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 _IST = ZoneInfo("Asia/Kolkata")
-PHASE1_DEADLINE_HHMM = (9, 11, 0)  # 09:11:00 IST — design's hard watchdog
+PHASE1_DEADLINE_HHMM = (9, 13, 0)  # 09:13:00 IST — hard watchdog (moved from
+# 09:11:00 when the Phase 1 fire shifted 09:08:15 → 09:10:00 so the pre-open
+# prediction anchors to today's ~09:08 Strike Selection Master; keeps ~3 min of
+# budget and still lands before the 09:14 pre-open late-cutoff).
 
 # Lazy-pack-rebuild budgeting (see context_builder's "Lazy pack resolution").
 # Phase 1 must never let a rebuild consume the LLM's own 20s + 12s retry
@@ -583,6 +586,25 @@ async def run_phase1(
     if selected_strikes is None:
         logger.warning("AI_PHASE1_NO_SELECTION | index=%s | date=%s", index_name, trading_date)
         return await _log_and_return("SKIPPED_NO_SELECTION")
+
+    # Re-anchor the pack's ATM to today's Strike Selection Master S3 (the strike
+    # we will actually trade) so the pre-open prediction AND the AI-vs-Master
+    # agreement strip predict on that strike. The pack was built at 15:45 the
+    # prior day, anchored to that day's S3; today's master (written ~09:08) can
+    # differ. Phase 2 already uses master S3 — this closes the pre-open gap.
+    # Surgical (only ATM-anchored fields move); fail-open (keeps the stored pack).
+    master_atm = _median_strike(selected_strikes)
+    pack_atm = (pack.get("chain") or {}).get("atmStrike")
+    if (master_atm is not None and pack_atm is not None
+            and float(master_atm) != float(pack_atm)):
+        from app.ai_intel.context_builder import reanchor_pack_to_master_atm
+        reanchored = await reanchor_pack_to_master_atm(
+            pack, index_name, trading_date, float(master_atm),
+            selected_strikes, new_revision=int(pack_row.get("revision") or 1) + 1,
+        )
+        if reanchored is not None:
+            pack_row = reanchored
+            pack = reanchored["payload_json"]
 
     from app.ai_intel.features.preopen_source import fetch_indicative_open
     open_snapshot = await fetch_indicative_open(index_name)
