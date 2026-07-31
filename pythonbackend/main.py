@@ -123,6 +123,16 @@ async def _ai_schema_step() -> None:
     await ensure_ai_tables()
 
 
+async def _straddle_report_schema_step() -> None:
+    # Daily Market-Open Straddle Report — advisory-only analytics subsystem.
+    # Creates the additive `daily_straddle_reports` table; zero ALTER TABLE on
+    # existing tables. Applied HERE (not from the FROZEN db/database.py::init_db),
+    # mirroring _ai_schema_step. Wrapped in _startup_step so a failed schema logs
+    # and boots anyway — analytics must never block trading startup.
+    from db.straddle_report_models import ensure_straddle_report_tables
+    await ensure_straddle_report_tables()
+
+
 async def _daily_reset_step() -> None:
     # LIVE-20 — daily source-of-truth reset. BEFORE any recovery scan or
     # reconciliation, archive prior-IST-session unresolved live_orders so yesterday's
@@ -225,6 +235,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     await ensure_manual_trades_table()
     await _startup_step("AI_SCHEMA_STARTUP", _ai_schema_step)
+    await _startup_step("STRADDLE_REPORT_SCHEMA_STARTUP", _straddle_report_schema_step)
     # Token auto-refresh FIRST: everything below (reconciliation, recovery,
     # scheduler) talks to the broker, and both 2026-07-10/07-13 market opens
     # died on an expired token. With a stored refresh_token + FYERS_PIN this
