@@ -61,7 +61,10 @@ _REFINEMENT_TRIGGER_STATUSES = frozenset({"PARTIAL", "MISSING", "ERROR", "SKIPPE
 # fires up to a minute early/late) — these three use _hhmmss_to_seconds, NOT
 # the minute-only _hhmm_to_min above.
 PHASE1_COOKIE_PREWARM_TIME_IST = "09:05:00"
-PHASE1_FIRE_TIME_IST = "09:08:15"
+PHASE1_FIRE_TIME_IST = "09:10:00"  # moved from 09:08:15 so the pre-open Phase 1
+# fires AFTER the ~09:08 Strike Selection Master write and anchors the prediction
+# to today's S3 (phases.reanchor_pack_to_master_atm). Hard watchdog is 09:13:00
+# (phases.PHASE1_DEADLINE_HHMM); still before the 09:14 pre-open late-cutoff.
 PHASE1_LATE_OPEN_REARM_TIME_IST = "09:15:30"
 PHASE1_LATE_CUTOFF_TIME_IST = "09:14:00"  # design §9 missed-window policy
 

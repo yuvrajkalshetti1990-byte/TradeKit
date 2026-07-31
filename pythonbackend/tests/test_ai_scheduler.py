@@ -330,7 +330,7 @@ async def test_cookie_prewarm_does_not_fire_before_0905(ai_db):
 
 
 @pytest.mark.asyncio
-async def test_phase1_fires_exactly_once_at_090815(ai_db, monkeypatch):
+async def test_phase1_fires_exactly_once_at_0910(ai_db, monkeypatch):
     calls = []
 
     async def _spy(index, today, **kw):
@@ -340,17 +340,17 @@ async def test_phase1_fires_exactly_once_at_090815(ai_db, monkeypatch):
     from app.ai_intel import phases
     monkeypatch.setattr(phases, "run_phase1", _spy)
 
-    r1 = await sch.run_tick(now=_dt_sec(9, 8, 15))
+    r1 = await sch.run_tick(now=_dt_sec(9, 10, 0))  # PHASE1_FIRE_TIME_IST
     assert "phase1" in r1["actions"]["NIFTY"]
     assert calls == ["NIFTY"]
 
-    r2 = await sch.run_tick(now=_dt_sec(9, 9, 0))
+    r2 = await sch.run_tick(now=_dt_sec(9, 11, 0))
     assert "phase1" not in r2["actions"]["NIFTY"]
     assert calls == ["NIFTY"]  # not re-fired
 
 
 @pytest.mark.asyncio
-async def test_phase1_does_not_fire_before_090815(ai_db, monkeypatch):
+async def test_phase1_does_not_fire_before_0910(ai_db, monkeypatch):
     called = False
 
     async def _spy(*a, **kw):
@@ -360,7 +360,7 @@ async def test_phase1_does_not_fire_before_090815(ai_db, monkeypatch):
     from app.ai_intel import phases
     monkeypatch.setattr(phases, "run_phase1", _spy)
 
-    result = await sch.run_tick(now=_dt_sec(9, 8, 14))
+    result = await sch.run_tick(now=_dt_sec(9, 9, 59))
     assert "phase1" not in result["actions"]["NIFTY"]
     assert called is False
 
@@ -412,7 +412,7 @@ async def test_late_open_rearm_fires_only_when_armed(ai_db, monkeypatch):
     from app.ai_intel import phases
     monkeypatch.setattr(phases, "run_phase1", _phase1_normal)
 
-    await sch.run_tick(now=_dt_sec(9, 8, 15))  # not late_open_mode
+    await sch.run_tick(now=_dt_sec(9, 10, 0))  # not late_open_mode
     result = await sch.run_tick(now=_dt_sec(9, 15, 30))
     assert "phase1_rearm" not in result["actions"]["NIFTY"]
 
@@ -430,7 +430,7 @@ async def test_late_open_rearm_fires_when_armed(ai_db, monkeypatch):
     from app.ai_intel import phases
     monkeypatch.setattr(phases, "run_phase1", _phase1_late_open)
 
-    r1 = await sch.run_tick(now=_dt_sec(9, 8, 15))
+    r1 = await sch.run_tick(now=_dt_sec(9, 10, 0))
     assert sch._state.phase1_late_open.get("NIFTY") is True
 
     r2 = await sch.run_tick(now=_dt_sec(9, 15, 30))

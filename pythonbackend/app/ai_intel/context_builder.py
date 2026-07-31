@@ -580,6 +580,136 @@ async def fetch_and_build_context_pack(
     return pack_row
 
 
+async def reanchor_pack_to_master_atm(
+    pack_payload: dict[str, Any],
+    index_name: str,
+    trading_date: str,
+    new_atm: float,
+    selected_strikes: list[float],
+    new_revision: int,
+) -> dict[str, Any] | None:
+    """Surgically re-anchor a stored pack's ATM-specific fields to `new_atm`
+    (today's Strike Selection Master S3 — the strike we will actually trade),
+    persist it as `new_revision`, and return the ai_context_packs ROW shape
+    (with payload_json as a dict, matching fetch_and_build_context_pack).
+
+    Only the strike-dependent fields move: `chain.atmStrike / atmIv / atmDelta /
+    atmStraddlePrice` and the static + adaptive windows. The candle-derived
+    sections (price, regime, self/tradeKit performance) and the full-chain
+    features (pcr, maxPain, strikeOi) are preserved verbatim — none depend on the
+    ATM anchor, so a full pre-open rebuild (which would blank the candle-derived
+    regime) is deliberately avoided.
+
+    Two deliberate preservations:
+      - `ivRank` is kept as-is: it is a percentile of ATM IV within the 60-day IV
+        history, and a few-point ATM shift moves ATM IV by cents — its percentile
+        is effectively unchanged, and recomputing would need extra VIX/IV-history
+        fetches for no material difference.
+      - the static window's VIX-widening decision (encoded in its half-width /
+        reason) is carried across the shift, so widening is never silently lost.
+
+    Fresh chain fetch: at the pre-open re-anchor time (~09:10) options are not yet
+    trading, so this returns prev-close-based data — the same data quality the
+    15:45 post-close build used. NIFTY-only (the AI runs NIFTY-only, and the
+    shared option-chain helper is NIFTY-scoped).
+
+    Fail-open: returns None on any failure; the caller keeps the original pack."""
+    import copy
+    from dataclasses import replace
+    from db.ai_models import save_context_pack
+
+    try:
+        pack = copy.deepcopy(pack_payload)
+        chain_section = pack.get("chain") or {}
+        old_atm = chain_section.get("atmStrike")
+        spot_price = chain_section.get("spotPrice")
+        days_to_expiry = chain_section.get("daysToExpiry")
+        max_pain = chain_section.get("maxPainStrike")
+        strike_step = win.strike_step_for_index(index_name)
+        is_expiry_day = bool((days_to_expiry or 0) == 0)
+
+        from app.models.fyers_model import fetch_fyers_option_chain
+        from app.models.market_model import fetch_nifty_chain
+
+        fyers_raw = await _safe_call(
+            "reanchor_fyers_chain",
+            _to_thread_call(fetch_fyers_option_chain, spot_price, FULL_CHAIN_STRIKECOUNT),
+        )
+        fyers_rows = cf.normalize_fyers_chain(fyers_raw)
+        nse_rows: list[dict[str, Any]] = []
+        if not fyers_rows:
+            nse_rows = cf.normalize_nse_chain(await _safe_call("reanchor_nse_chain", fetch_nifty_chain()))
+        chain = cf.merge_chain_sources(fyers_rows, nse_rows)
+
+        atm_iv_result = cf.AtmIvResult(None, None, None)
+        atm_delta = None
+        atm_straddle_price = None
+        if chain and spot_price is not None and days_to_expiry is not None:
+            atm_iv_result = cf.compute_atm_iv(chain, spot_price, new_atm, days_to_expiry)
+            if atm_iv_result.atm_iv is not None:
+                atm_delta = cf.compute_strike_delta(
+                    spot_price, new_atm, atm_iv_result.atm_iv, days_to_expiry, "CE",
+                )
+            atm_row = next((r for r in chain if r["strike"] == new_atm), None)
+            if atm_row and atm_row["ce"].get("ltp") is not None and atm_row["pe"].get("ltp") is not None:
+                atm_straddle_price = atm_row["ce"]["ltp"] + atm_row["pe"]["ltp"]
+
+        static_window = win.compute_static_window(
+            new_atm, strike_step, None, is_expiry_day, max_pain, selected_strikes,
+        )
+        # Preserve the ORIGINAL VIX-widening decision (half-width + reason) — a
+        # re-anchor must never silently narrow a widened window.
+        old_static = (pack.get("window") or {}).get("static") or {}
+        old_half = old_static.get("halfWidthStrikes")
+        if old_half is not None and old_half != static_window.half_width_strikes:
+            static_window = replace(
+                static_window,
+                half_width_strikes=old_half,
+                window_lo=new_atm - old_half * strike_step,
+                window_hi=new_atm + old_half * strike_step,
+                reason=old_static.get("reason"),
+            )
+        adaptive_window = win.compute_adaptive_window(new_atm, strike_step, atm_straddle_price)
+
+        chain_section["atmStrike"] = new_atm
+        chain_section["atmIv"] = atm_iv_result.to_dict()
+        chain_section["atmDelta"] = atm_delta
+        chain_section["atmStraddlePrice"] = atm_straddle_price
+        pack["chain"] = chain_section
+        window_section = pack.get("window") or {}
+        window_section["static"] = static_window.to_dict()
+        window_section["adaptiveEm"] = adaptive_window.to_dict()
+        pack["window"] = window_section
+        pack["revision"] = new_revision
+
+        missing = (pack.get("dataQuality") or {}).get("missingComponents") or []
+        status = "MISSING" if "chain" in missing else ("PARTIAL" if missing else "FULL")
+
+        row = {
+            "trading_date": trading_date, "index_name": index_name,
+            "revision": new_revision,
+            "schema_version": pack.get("schemaVersion", SCHEMA_VERSION),
+            "atm_strike": new_atm,
+            "window_lo": static_window.window_lo, "window_hi": static_window.window_hi,
+            "window_rule": static_window.rule,
+            "payload_json": pack,
+            "iv_rank_source": (chain_section.get("ivRank") or {}).get("source"),
+            "checksum": _canonical_checksum(pack), "build_ms": 0, "status": status,
+        }
+        row["id"] = await save_context_pack(row)
+        logger.info(
+            "AI_PACK_REANCHORED | index=%s | date=%s | old_atm=%s | new_atm=%s | revision=%s",
+            index_name, trading_date, old_atm, new_atm, new_revision,
+        )
+        return row
+    except Exception as exc:
+        logger.warning(
+            "AI_PACK_REANCHOR_FAILED | index=%s | date=%s | %s: %s",
+            index_name, trading_date, type(exc).__name__, exc,
+        )
+        return None
+
+
 # ── Lazy pack resolution: the pack is a CACHE, not a hard dependency ────────
 #
 # Design correction (post-deploy, 2026-07-27): every phase previously treated
