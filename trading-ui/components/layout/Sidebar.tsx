@@ -2,7 +2,10 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { usePathname } from "next/navigation";
-import { BarChart3, TrendingUp, Settings, User, ShieldX, FileText, FlaskConical } from "lucide-react";
+import {
+  BarChart3, TrendingUp, Settings, ShieldX, FileText, FlaskConical,
+  LineChart, Bot,
+} from "lucide-react";
 
 interface ChatMessage {
   id: number;
@@ -20,15 +23,44 @@ interface ChatMessage {
 
 interface SidebarProps {
   isMobileMenuOpen: boolean;
+  /** Desktop pin state. Collapsed (false) = 56px icon rail, still visible.
+   *  Expanded (true) = 224px labelled rail, overlaying content. */
   isSidebarVisible: boolean;
   onSettingsClick: () => void;
   onTradingClick: () => void;
-  onAIAssistantClick: () => void;
+  /** Pins the rail open. Used by icon-only actions that need the expanded width
+   *  (currently the AI Assistant chat panel). */
+  onExpand: () => void;
   onClose: () => void;
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, onSettingsClick, onTradingClick, onAIAssistantClick, onClose }) => {
-  // AI Chat state from local version
+/**
+ * Sidebar — pin-only icon rail.
+ *
+ * Previously a 224px panel that translated fully off-canvas, so every toggle
+ * shifted the page content by 224px and the nav was either in the way or gone.
+ * Now: always visible at 56px on lg+, pinned open to 224px via the ⋮ toggle.
+ * The expanded state OVERLAYS content (the aside is position:fixed and MainLayout
+ * reserves a constant 56px), so pinning never reflows the tables.
+ *
+ * Below lg the old off-canvas drawer behaviour is kept unchanged — a 56px rail is
+ * not useful on a phone, and `isMobileMenuOpen` still drives it.
+ *
+ * REMOVED (2026-07-31): the user identity card. Every value in it was a literal —
+ * "Yuvraj", "Premium User", "Today 9:15 AM", and a hardcoded TD2024001/2/3 account
+ * list whose "+ Add New Account" fired an alert('coming soon'). `selectedAccount`
+ * fed only its own display. The card's Status field read `killSwitchActive`, which
+ * could never become true: `confirmKillSwitch` had no caller, so the value was a
+ * constant "ACTIVE", not a signal. All of that state is gone with the card, along
+ * with the unreachable kill-switch confirmation modal it fronted.
+ *
+ * The KILL SWITCH button itself is KEPT — already disabled with an honest "Future
+ * control" tooltip, which is what the UI-honesty rule requires for a control with
+ * no backend owner yet.
+ */
+const Sidebar: React.FC<SidebarProps> = ({
+  isMobileMenuOpen, isSidebarVisible, onSettingsClick, onTradingClick, onExpand, onClose,
+}) => {
   const [showAIChat, setShowAIChat] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -42,19 +74,6 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
   const [isTyping, setIsTyping] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Kill switch state from remote version
-  const [killSwitchActive, setKillSwitchActive] = useState(false);
-  const [showKillSwitchConfirm, setShowKillSwitchConfirm] = useState(false);
-
-  // Multiple accounts state
-  const [selectedAccount, setSelectedAccount] = useState('TD2024001');
-  const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
-  const accounts = [
-    { id: 'TD2024001', name: 'Main Account', status: 'ACTIVE' },
-    { id: 'TD2024002', name: 'Secondary Account', status: 'ACTIVE' },
-    { id: 'TD2024003', name: 'Demo Account', status: 'DEMO' }
-  ];
-
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   };
@@ -65,7 +84,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
 
   const generateAIResponse = (userMessage: string): ChatMessage => {
     const lowerMessage = userMessage.toLowerCase();
-    
+
     if (lowerMessage.includes('nifty') || lowerMessage.includes('market')) {
       return {
         id: Date.now(),
@@ -132,254 +151,156 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
     }
   };
 
-  // Kill switch functions from remote version
-  const handleKillSwitch = () => {
-    if (killSwitchActive) {
-      // Already active, can't disable until next day
-      return;
-    }
-    setShowKillSwitchConfirm(true);
-  };
-
-  const confirmKillSwitch = () => {
-    setKillSwitchActive(true);
-    setShowKillSwitchConfirm(false);
-    console.log('Kill switch activated - Trading disabled until next day');
-  };
-  
-  const menuItems = [
-    { name: "Dashboard", icon: BarChart3, href: "/", action: undefined },
-    { name: "Trade Settings", icon: TrendingUp, href: undefined, action: onTradingClick },
-  ];
-
   const handleMenuClick = (callback?: () => void) => {
-    onClose(); // Close mobile menu
-    callback?.(); // Execute additional callback if provided
+    onClose();
+    callback?.();
   };
 
-  // Dark-theme nav item classes (styling only — routes/labels unchanged).
   const pathname = usePathname();
+
+  // `expanded` drives labels. On mobile the drawer is always the full labelled
+  // width; on desktop it follows the pin. One flag, so a label can never render
+  // in a 56px rail.
+  const expanded = isMobileMenuOpen || isSidebarVisible;
+
   const navBase =
-    "flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium transition-colors";
+    "flex items-center w-full rounded-md py-2 text-sm font-medium transition-colors";
+  const navPad = expanded ? "px-3 space-x-3" : "px-0 justify-center";
   const navInactive = "text-slate-300 hover:bg-white/5 hover:text-white";
   const navActive = "bg-blue-500/15 text-white border border-blue-500/30";
   const navClass = (href?: string) =>
-    `${navBase} ${href && pathname === href ? navActive : navInactive}`;
+    `${navBase} ${navPad} ${href && pathname === href ? navActive : navInactive}`;
+
+  // Every item keeps the exact href / action it had before the rail refactor.
+  const items: {
+    name: string; Icon: React.ElementType; href?: string; action?: () => void;
+  }[] = [
+    { name: "Dashboard", Icon: BarChart3, href: "/" },
+    { name: "Trade Settings", Icon: TrendingUp, action: onTradingClick },
+    { name: "My Trades", Icon: FileText, href: "/trades" },
+    { name: "Settings", Icon: Settings, action: onSettingsClick },
+    { name: "Backtest Lab", Icon: FlaskConical, href: "/backtest" },
+  ];
 
   return (
     <aside
       style={{ background: 'var(--bg-1)', borderRight: '1px solid var(--line)' }}
       className={`
-      fixed top-14 left-0 bottom-0 w-56 z-50 transition-transform duration-300
-      ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}
-      ${isSidebarVisible ? 'lg:translate-x-0' : 'lg:-translate-x-full'}
-    `}>
-      <nav className="h-full overflow-auto px-4 py-6">
-        {/* User Account Section */}
-        <div
-          className="mb-6 p-4 rounded-lg border"
-          style={{ background: 'var(--bg-2)', borderColor: 'var(--line)' }}
-        >
-          <div className="flex items-center space-x-3 mb-3">
-            <div className="w-10 h-10 bg-blue-600 rounded-full flex items-center justify-center">
-              <User className="w-5 h-5 text-white" />
-            </div>
-            <div className="flex-1">
-              <div className="font-semibold" style={{ color: 'var(--text-hi)' }}>Yuvraj</div>
-              <div className="text-sm" style={{ color: 'var(--text-mid)' }}>Premium User</div>
-            </div>
-            <button
-              onClick={() => setShowAccountSwitcher(!showAccountSwitcher)}
-              className="font-bold text-lg text-slate-400 hover:text-blue-400 transition-colors"
-              title="Switch Account"
-            >
-              ↔️
-            </button>
-          </div>
+        fixed top-14 left-0 bottom-0 z-50 w-56
+        transition-[transform,width] duration-200
+        ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}
+        lg:translate-x-0 ${isSidebarVisible ? 'lg:w-56' : 'lg:w-14'}
+      `}>
+      <nav className={`h-full overflow-y-auto overflow-x-hidden py-4 ${expanded ? 'px-3' : 'px-2'}`}>
 
-          <div className="space-y-2 text-xs">
-            <div className="flex justify-between">
-              <span style={{ color: 'var(--text-mid)' }}>Account ID:</span>
-              <span className="font-mono" style={{ color: 'var(--text-hi)' }}>{selectedAccount}</span>
-            </div>
-            <div className="flex justify-between">
-              <span style={{ color: 'var(--text-mid)' }}>Status:</span>
-              <span className={`font-semibold ${killSwitchActive ? 'text-red-400' : 'text-green-400'}`}>
-                {killSwitchActive ? 'DISABLED' : 'ACTIVE'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span style={{ color: 'var(--text-mid)' }}>Last Login:</span>
-              <span style={{ color: 'var(--text-hi)' }}>Today 9:15 AM</span>
-            </div>
-          </div>
-
-          {/* Account Switcher Dropdown */}
-          {showAccountSwitcher && (
-            <div
-              className="mt-3 p-2 rounded-lg space-y-1 border"
-              style={{ background: 'var(--bg-3)', borderColor: 'var(--line)' }}
-            >
-              {accounts.map((account) => (
-                <button
-                  key={account.id}
-                  onClick={() => {
-                    setSelectedAccount(account.id);
-                    setShowAccountSwitcher(false);
-                  }}
-                  className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors ${
-                    selectedAccount === account.id
-                      ? 'bg-blue-500/20 text-blue-300 font-semibold'
-                      : 'text-slate-300 hover:bg-white/5'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span>{account.name}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300">
-                      {account.status}
-                    </span>
-                  </div>
-                  <div className="text-[10px] text-slate-500">{account.id}</div>
-                </button>
-              ))}
-              <button
-                onClick={() => alert('Add new account coming soon!')}
-                className="w-full text-left px-2 py-2 text-xs text-blue-400 hover:bg-blue-500/10 rounded font-semibold"
-              >
-                + Add New Account
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Kill Switch */}
-        <div className="mb-6">
+        {/* Kill switch — safety control, so it stays first and keeps its disabled
+            state and tooltip. Icon-only in the 56px rail (tooltip carries the
+            meaning), labelled once pinned open. */}
+        <div className="mb-4">
           <button
             disabled
             title="Future control: blocks new entries for the trading day. Does not square off active trades."
-            className="w-full flex items-center justify-center space-x-2 p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-red-300/70 cursor-not-allowed"
+            className={`w-full flex items-center justify-center rounded-lg border border-red-500/40 bg-red-500/10 text-red-300/70 cursor-not-allowed ${
+              expanded ? 'space-x-2 p-3' : 'p-2'
+            }`}
           >
-            <ShieldX className="w-5 h-5" />
-            <span className="font-bold tracking-wide">KILL SWITCH</span>
+            <ShieldX className="w-5 h-5 shrink-0" />
+            {expanded && <span className="font-bold tracking-wide">KILL SWITCH</span>}
           </button>
-          <p className="text-xs mt-2 text-center" style={{ color: 'var(--text-mid)' }}>
-            Future: blocks new entries for the day
-          </p>
+          {expanded && (
+            <p className="text-xs mt-2 text-center" style={{ color: 'var(--text-mid)' }}>
+              Future: blocks new entries for the day
+            </p>
+          )}
         </div>
 
-        {/* Navigation Menu */}
-        <ul className="space-y-2">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <li key={item.name}>
-                {item.href ? (
-                  <a
-                    href={item.href}
-                    onClick={() => handleMenuClick()}
-                    className={navClass(item.href)}
-                  >
-                    <Icon size={18} />
-                    <span>{item.name}</span>
-                  </a>
-                ) : (
-                  <button
-                    onClick={() => handleMenuClick(item.action)}
-                    className={navClass()}
-                  >
-                    <Icon size={18} />
-                    <span>{item.name}</span>
-                  </button>
-                )}
-              </li>
-            );
-          })}
+        <ul className="space-y-1">
+          {items.map(({ name, Icon, href, action }) => (
+            <li key={name}>
+              {href ? (
+                <a
+                  href={href}
+                  onClick={() => handleMenuClick()}
+                  className={navClass(href)}
+                  title={expanded ? undefined : name}
+                  aria-label={name}
+                >
+                  <Icon size={18} className="shrink-0" />
+                  {expanded && <span>{name}</span>}
+                </a>
+              ) : (
+                <button
+                  onClick={() => handleMenuClick(action)}
+                  className={navClass()}
+                  title={expanded ? undefined : name}
+                  aria-label={name}
+                >
+                  <Icon size={18} className="shrink-0" />
+                  {expanded && <span>{name}</span>}
+                </button>
+              )}
+            </li>
+          ))}
 
-          {/* My Trades */}
-          <li>
-            <button
-              onClick={() => handleMenuClick(() => window.location.href = '/trades')}
-              className={navClass('/trades')}
-            >
-              <FileText size={18} className="w-[18px] h-[18px]" />
-              <span>My Trades</span>
-            </button>
-          </li>
-
-          {/* Settings as sidebar item for mobile */}
-          <li>
-            <button
-              onClick={() => handleMenuClick(onSettingsClick)}
-              className={navClass()}
-            >
-              <Settings size={18} className="w-[18px] h-[18px]" />
-              <span>Settings</span>
-            </button>
-          </li>
-
-          {/* Backtest Lab — below Settings, above AI Analysis */}
-          <li>
-            <a
-              href="/backtest"
-              onClick={() => handleMenuClick()}
-              className={navClass('/backtest')}
-            >
-              <FlaskConical size={18} className="w-[18px] h-[18px]" />
-              <span>Backtest Lab</span>
-            </a>
-          </li>
-
-          {/* AI Analysis (Isolated Module) */}
+          {/* AI Analysis — isolated module, keeps its purple treatment */}
           <li>
             <a
               href="/ai-analysis"
               onClick={() => handleMenuClick()}
-              className={`flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+              title={expanded ? undefined : 'AI Analysis'}
+              aria-label="AI Analysis"
+              className={`${navBase} ${navPad} ${
                 pathname === '/ai-analysis'
                   ? 'bg-purple-500/15 text-purple-200 border border-purple-500/30'
                   : 'text-purple-300 hover:bg-purple-500/10 hover:text-purple-200'
               }`}
             >
-              <span className="text-lg">📈</span>
-              <span>AI Analysis</span>
+              <LineChart size={18} className="shrink-0" />
+              {expanded && <span>AI Analysis</span>}
             </a>
           </li>
 
-          {/* AI Assistant */}
+          {/* AI Assistant — mock/random, labelled Preview. When collapsed the chat
+              panel has nowhere to render, so the icon pins the rail open first. */}
           <li>
             <button
-              onClick={() => setShowAIChat(!showAIChat)}
+              onClick={() => {
+                if (!expanded) { onExpand(); setShowAIChat(true); return; }
+                setShowAIChat(v => !v);
+              }}
               title="Future assistant will use backend strategy and market snapshots. Currently uses mock/random responses."
-              className="flex items-center space-x-3 w-full rounded-md px-3 py-2 text-sm font-medium text-white bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 transition-colors"
+              aria-label="AI Assistant (preview)"
+              className={`${navBase} ${navPad} text-white bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700`}
             >
-              <span className="text-lg">🤖</span>
-              <span>AI Assistant</span>
-              <span className="text-xs bg-amber-500/70 text-amber-100 px-2 py-0.5 rounded-full ml-auto">Preview</span>
+              <Bot size={18} className="shrink-0" />
+              {expanded && (
+                <>
+                  <span>AI Assistant</span>
+                  <span className="text-xs bg-amber-500/70 text-amber-100 px-2 py-0.5 rounded-full ml-auto">Preview</span>
+                </>
+              )}
             </button>
           </li>
 
-          {/* AI Chat Interface */}
-          {showAIChat && (
+          {/* AI Chat Interface — expanded only (needs the width) */}
+          {showAIChat && expanded && (
             <li className="mt-2">
-              <div className="bg-gray-900 rounded-lg border border-gray-700 mx-2">
-                {/* Preview disclaimer */}
+              <div className="bg-gray-900 rounded-lg border border-gray-700">
                 <div className="px-3 pt-2 pb-1 border-b border-gray-700/60">
                   <p className="text-[10px] text-amber-400/80 leading-tight">
                     ⚠ Preview — responses are mock/random and do not reflect real market data or backend strategy state.
                   </p>
                 </div>
-                {/* Chat Messages */}
                 <div className="h-64 overflow-y-auto p-3 space-y-2">
                   {messages.map((msg) => (
                     <div key={msg.id} className={`${msg.type === 'user' ? 'text-right' : 'text-left'}`}>
                       <div className={`inline-block max-w-[90%] rounded-lg p-2 text-xs ${
-                        msg.type === 'user' 
-                          ? 'bg-blue-600 text-white' 
+                        msg.type === 'user'
+                          ? 'bg-blue-600 text-white'
                           : 'bg-gray-800 text-gray-100'
                       }`}>
                         <div>{msg.message}</div>
-                        
-                        {/* AI Analysis Card */}
+
                         {msg.analysis && (
                           <div className="mt-2 bg-gray-950 rounded p-2 border border-gray-600">
                             <div className="flex items-center justify-between mb-1">
@@ -392,7 +313,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                                 {msg.analysis.confidence}%
                               </span>
                             </div>
-                            
+
                             {msg.analysis.target && (
                               <div className="text-xs space-y-0.5">
                                 <div className="flex justify-between">
@@ -405,20 +326,20 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                                 </div>
                               </div>
                             )}
-                            
+
                             <div className="mt-1 text-xs text-gray-300 leading-tight">
                               {msg.analysis.reasoning}
                             </div>
                           </div>
                         )}
-                        
+
                         <div className="text-xs text-gray-400 mt-1">
                           {msg.timestamp}
                         </div>
                       </div>
                     </div>
                   ))}
-                  
+
                   {isTyping && (
                     <div className="text-left">
                       <div className="inline-block bg-gray-800 text-gray-100 rounded-lg p-2 text-xs">
@@ -431,11 +352,10 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
                       </div>
                     </div>
                   )}
-                  
+
                   <div ref={messagesEndRef} />
                 </div>
 
-                {/* Chat Input */}
                 <div className="p-2 border-t border-gray-700">
                   <div className="flex space-x-2">
                     <input
@@ -477,48 +397,6 @@ const Sidebar: React.FC<SidebarProps> = ({ isMobileMenuOpen, isSidebarVisible, o
           }
         `}</style>
       </nav>
-
-      {/* Kill Switch Confirmation Modal */}
-      {showKillSwitchConfirm && (
-        <div className="fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center z-50">
-          <div
-            className="rounded-lg p-6 w-80 mx-4 border"
-            style={{ background: 'var(--bg-1)', borderColor: 'var(--line)' }}
-          >
-            <div className="flex items-center space-x-3 mb-4">
-              <div className="w-12 h-12 bg-red-500/15 rounded-full flex items-center justify-center">
-                <ShieldX className="w-6 h-6 text-red-400" />
-              </div>
-              <div>
-                <h3 className="font-bold" style={{ color: 'var(--text-hi)' }}>Activate Kill Switch</h3>
-                <p className="text-sm" style={{ color: 'var(--text-mid)' }}>This action cannot be undone</p>
-              </div>
-            </div>
-
-            <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 mb-4">
-              <p className="text-sm text-red-300">
-                <strong>Warning:</strong> Activating the kill switch will immediately disable all trading functionality until tomorrow. This action cannot be reversed today.
-              </p>
-            </div>
-
-            <div className="flex space-x-3">
-              <button
-                onClick={() => setShowKillSwitchConfirm(false)}
-                className="flex-1 px-4 py-2 border rounded-md text-slate-300 hover:bg-white/5 transition-colors"
-                style={{ borderColor: 'var(--line)' }}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmKillSwitch}
-                className="flex-1 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-md transition-colors font-semibold"
-              >
-                Activate
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </aside>
   );
 };

@@ -7,6 +7,7 @@ import {
   getIndexQuotes,
   getMarketDataHealth,
   getTableSnapshot,
+  type IndexQuoteSession,
   type IndexQuotesResponse,
   type MarketDataHealthResponse,
   type TableSnapshotResponse,
@@ -28,6 +29,10 @@ interface MarketState {
   /** Error string when market-data/health returns non-OK / unreachable (else null). */
   healthError: string | null;
   quotes: Record<string, unknown> | null;
+  /** NSE session block from the SAME /index-quotes response as `quotes` — no extra
+   *  request. Previously discarded; retained so the header can label PRE_OPEN
+   *  honestly instead of falling back to "(closed)" whenever a quote is not fresh. */
+  session: IndexQuoteSession | null;
 }
 
 interface MarketContextValue extends MarketState {
@@ -51,6 +56,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
   const [health, setHealth] = useState<MarketDataHealthResponse["data"] | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [quotes, setQuotes] = useState<Record<string, unknown> | null>(null);
+  const [session, setSession] = useState<IndexQuoteSession | null>(null);
 
   const [snapSubs, subscribeSnapshot] = useSubscribers();
   const [healthSubs, subscribeHealth] = useSubscribers();
@@ -86,7 +92,12 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
       // One call for every consumer: Navbar wants nifty, the command bar wants
       // banknifty + vix. Omitting `indexes` returns all of them.
       const json: IndexQuotesResponse | null = await getIndexQuotes();
-      if (!isCancelled() && json?.data?.quotes) setQuotes(json.data.quotes);
+      if (isCancelled()) return;
+      if (json?.data?.quotes) setQuotes(json.data.quotes);
+      // Session is set independently of quotes: a failed quote fetch must not
+      // strand a stale session label, and a missing session must not blank the
+      // quotes. Null session => consumers fall back to prior behavior.
+      setSession(json?.data?.session ?? null);
     },
     QUOTES_POLL_MS,
     { enabled: quoteSubs > 0, deps: [quoteSubs] },
@@ -95,6 +106,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
   const refreshQuotes = async () => {
     const json: IndexQuotesResponse | null = await getIndexQuotes();
     if (json?.data?.quotes) setQuotes(json.data.quotes);
+    setSession(json?.data?.session ?? null);
   };
 
   return (
@@ -106,6 +118,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
         health,
         healthError,
         quotes,
+        session,
         subscribeSnapshot,
         subscribeHealth,
         subscribeQuotes,
@@ -151,6 +164,13 @@ export function useIndexQuotes(): Record<string, unknown> | null {
   const ctx = useMarketContext();
   useResource(ctx.subscribeQuotes);
   return ctx.quotes;
+}
+
+/** NSE session block from the index-quotes payload. Reads context WITHOUT adding a
+ *  subscription — callers already subscribe via useIndexQuotes(). Returns null until
+ *  the first successful poll, or when the backend omits the block. */
+export function useMarketSession(): IndexQuoteSession | null {
+  return useMarketContext().session;
 }
 
 /** Manual out-of-band quote refresh. Reads context WITHOUT adding a subscription —

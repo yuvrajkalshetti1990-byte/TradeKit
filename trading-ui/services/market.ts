@@ -15,8 +15,16 @@ export interface MarketDataHealthResponse {
   [k: string]: unknown;
 }
 
+/** Read-only NSE session block returned alongside the quotes. Backend-owned
+ *  (market_quotes_routes.py) — the UI never computes or infers session state. */
+export interface IndexQuoteSession {
+  sessionState?: string;
+  nowIst?: string;
+  marketSummaryAllowed?: boolean;
+}
+
 export interface IndexQuotesResponse {
-  data?: { quotes?: Record<string, unknown> };
+  data?: { quotes?: Record<string, unknown>; session?: IndexQuoteSession };
   [k: string]: unknown;
 }
 

@@ -5,6 +5,7 @@ import {
   getStrategyConfigRaw, saveStrategyConfig,
 } from '@/services/strategy';
 import SetupIndexTimeSection, { type ExpiryDateValue } from './strategy-settings/SetupIndexTimeSection';
+import TimeframeControl from './strategy-settings/TimeframeControl';
 import StrikeSelectionSection, { type StrikeRow } from './strategy-settings/StrikeSelectionSection';
 import AutoStrikePreviewSection from './strategy-settings/AutoStrikePreviewSection';
 import LogicSettingsSection, { type VwapScope } from './strategy-settings/LogicSettingsSection';
@@ -631,6 +632,10 @@ export default function StrategySettingsModal({
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-6">
           {activeTab === 'inputs' && (
             <>
+              {/* Engine timeframe — moved out of the dashboard header (round 2).
+                  Destructive: changing it restarts the engine. */}
+              <TimeframeControl />
+
               <SetupIndexTimeSection
                 indexSelection={indexSelection}
                 setIndexSelection={setIndexSelection}
