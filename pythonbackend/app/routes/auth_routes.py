@@ -9,7 +9,7 @@ from fastapi import APIRouter, Body, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import FRONTEND_URL
-from app.models import fyers_model, zerodha_model
+from app.models import fyers_model
 
 logger = logging.getLogger(__name__)
 
@@ -107,10 +107,27 @@ async def fyers_callback(auth_code: str | None = Query(None), code: str | None =
     return JSONResponse(res, status_code=400)
 
 
-@router.get("/zerodha/login")
-async def zerodha_login():
-    url = zerodha_model.get_login_url()
-    return RedirectResponse(url)
+# REMOVED: GET /zerodha/login.
+#
+# It built a Kite login URL from the .env-sourced ZERODHA_API_KEY, while the token
+# exchange, order placement, reconciliation and capability probe all read the
+# per-account apiKey/apiSecret from the Broker Registry. Two stores, one fact.
+#
+# A divergence was silent and expensive: Kite checksums
+# SHA256(api_key + request_token + api_secret), so a login started with the env key
+# and exchanged with the registry key either fails the checksum or stores a token
+# that is then sent as `token <registry key>:<env-app token>` — 403 on /orders,
+# /trades and /portfolio/positions. That 403 triad is exactly the LIVE-17 condition
+# that renders as "logged in but trading not authorized", pointing the operator at
+# Kite API permissions instead of at the mismatched key.
+#
+# The Broker Registry is the single runtime authority (see zerodha_model.py header).
+# Use the account-scoped route, which the UI already calls:
+#     GET  /api/v1/broker/accounts/{account_id}/zerodha/login-url
+#     POST /api/v1/broker/accounts/{account_id}/zerodha/exchange-token
+#
+# /zerodha/callback below is KEPT — it mints the opaque callback_id that the
+# registry exchange consumes. It is shared by that flow, not a duplicate of it.
 
 
 @router.get("/zerodha/callback")
@@ -243,15 +260,32 @@ async def update_credentials(payload: dict[str, Any] = Body(...)):
             "FYERS_CLIENT_ID": api_key,
             "FYERS_SECRET_KEY": api_secret
         }
-    elif broker == "Zerodha":
-        updates = {
-            "ZERODHA_API_KEY": api_key,
-            "ZERODHA_API_SECRET": api_secret
-        }
+    # NOTE: the "Zerodha" branch was removed. It wrote ZERODHA_API_KEY/SECRET to
+    # .env, but no runtime reader consumes those — order placement, reconciliation,
+    # the capability probe, the login URL and the token exchange all read the
+    # per-account credentials from the Broker Registry. Accepting a write here
+    # produced a second store that could silently disagree with the authoritative
+    # one (see the removed /zerodha/login above for the concrete failure).
+    #
+    # ZERODHA_API_KEY/SECRET still exist in .env for the CLI scripts
+    # (scripts/refresh_zerodha_instruments.py, scripts/live6b_manual_submit.py),
+    # which read them via os.getenv directly. They are deliberately NOT imported by
+    # any runtime module.
 
     if updates:
         from app.config import update_env_file
         update_env_file(updates)
         return {"status": "success", "message": f"{broker} credentials updated!"}
-    
+
+    if broker == "Zerodha":
+        return JSONResponse({
+            "status": "error",
+            "message": (
+                "Zerodha credentials are managed per account in the Broker Registry, "
+                "not via .env. Set the API key and secret in "
+                "Settings → Broker Routing, which writes the account record used by "
+                "the login URL, token exchange, order placement and reconciliation."
+            ),
+        }, status_code=400)
+
     return JSONResponse({"status": "error", "message": "Invalid broker name"}, status_code=400)

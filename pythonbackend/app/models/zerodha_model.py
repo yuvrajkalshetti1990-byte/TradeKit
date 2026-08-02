@@ -14,8 +14,6 @@ import logging
 
 from kiteconnect import KiteConnect
 
-from app.config import ZERODHA_API_KEY
-
 logger = logging.getLogger(__name__)
 
 
@@ -33,11 +31,16 @@ def build_readonly_kite_instance(api_key, access_token):
     return kite
 
 
-def get_login_url() -> str:
-    """Kite OAuth login URL (stateless — built from the configured API key; holds no
-    token state). The round-trip completes via the Broker Registry callback/exchange
-    flow, which persists the token to ``broker_registry.json`` (never a local file)."""
-    return KiteConnect(api_key=ZERODHA_API_KEY).login_url()
+# REMOVED: get_login_url().
+#
+# It built the login URL from the .env-sourced ZERODHA_API_KEY while the exchange
+# that completes the round trip reads the per-account apiKey/apiSecret from the
+# Broker Registry — so a login could be started under one Kite app and exchanged
+# under another. The registry is the single credential authority (module header),
+# and the account-scoped builder already exists:
+#     app/services/broker_registry.py :: zerodha_login_url(account_id)
+# reachable at GET /api/v1/broker/accounts/{account_id}/zerodha/login-url, which is
+# what the UI calls. This module therefore no longer imports app.config at all.
 
 
 def fetch_market_price(symbol: str):
