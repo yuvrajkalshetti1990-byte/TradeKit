@@ -42,6 +42,18 @@ _TICK_SECONDS = 20  # loop cadence; events fire on the first tick at/after their
 # P&L are computable. 15:45: post-close, after the AI evaluator has scored the day.
 STRADDLE_REPORT_TIME_IST = "09:20"
 STRADDLE_ENRICH_TIME_IST = "15:45"
+# Retry cutoff for both jobs. Before this fix the day was marked fired BEFORE the
+# attempt, so a single failed minute consumed the whole day's only try.
+# Observed 2026-08-03: Fyers `history` returned {'s': 'no_data'} for every symbol
+# between ~09:15 and 10:42 (554 errors in the 09:00 hour alone) while `quotes` kept
+# working. The 09:20 job fired into that window, wrote nothing, marked itself done,
+# and never retried — even though history was healthy from 10:42 for the next five
+# hours. Now the jobs retry on each scheduler tick until they actually succeed.
+# 15:30 = market close: after that a genuine no-data day should stop retrying rather
+# than hammer Fyers all evening. The enrich job needs a later bound since it starts
+# at 15:45 — it is capped separately below.
+STRADDLE_RETRY_CUTOFF_IST = "15:30"
+STRADDLE_ENRICH_CUTOFF_IST = "23:30"
 
 
 class _SchedulerState:
@@ -299,28 +311,69 @@ async def _maybe_fire_straddle_report(now: datetime, today: str) -> list[str]:
     """Fire daily straddle-report generation (09:20) and outcome enrichment
     (15:45). Independent of the auto-start/auto-select toggles — an analytics
     ledger runs every market day. Fail-open: never raises into the tick loop.
-    Idempotent per day via `_state.fired`; a mid-day restart re-firing is harmless
-    (the service upserts the same row)."""
+
+    RETRY SEMANTICS (fixed 2026-08-03): the day is marked done only when the job
+    actually SUCCEEDS. Previously `_state.fired.add()` ran before the attempt, and
+    because `generate_and_persist` swallows per-index failures and returns
+    {written, skipped} rather than raising, a failed run looked identical to a
+    successful one — the key was already set, so nothing retried for the rest of
+    the day. A ~90-minute Fyers `history` outage at 09:20 therefore cost the entire
+    day's report even though the API recovered at 10:42 and stayed healthy.
+
+    Now: retry on every scheduler tick until something is written, then stop.
+    Bounded by STRADDLE_RETRY_CUTOFF_IST so a genuinely dataless day (holiday,
+    delisted instrument) stops retrying at market close instead of looping all
+    night. Still idempotent — the service upserts, so a duplicate run is harmless.
+    """
     actions: list[str] = []
     now_min = now.hour * 60 + now.minute
 
     report_key = f"straddle_report:{today}"
-    if report_key not in _state.fired and now_min >= _hhmm_to_min(STRADDLE_REPORT_TIME_IST):
-        _state.fired.add(report_key)
+    if (report_key not in _state.fired
+            and now_min >= _hhmm_to_min(STRADDLE_REPORT_TIME_IST)
+            and now_min <= _hhmm_to_min(STRADDLE_RETRY_CUTOFF_IST)):
         actions.append("straddle_report")
         try:
             from app.services.straddle_report_service import generate_and_persist
-            await generate_and_persist(now.date())
+            summary = await generate_and_persist(now.date())
+            written = summary.get("written") or []
+            if written:
+                _state.fired.add(report_key)   # success — done for today
+                logger.info(
+                    "STRADDLE_REPORT_DONE | date=%s | written=%s | skipped=%s",
+                    today, written, summary.get("skipped") or [],
+                )
+            else:
+                # Nothing written. Do NOT mark fired — the next tick tries again.
+                logger.warning(
+                    "STRADDLE_REPORT_RETRY | date=%s | nothing written (skipped=%s) "
+                    "— will retry until %s IST",
+                    today, summary.get("skipped") or [], STRADDLE_RETRY_CUTOFF_IST,
+                )
         except Exception as exc:
+            # Also does not mark fired: an exception is at least as retryable as a
+            # skip, and the previous code silently burned the day here too.
             logger.warning(f"STRADDLE_REPORT_FIRE_ERROR | {type(exc).__name__}: {exc}")
 
     enrich_key = f"straddle_enrich:{today}"
-    if enrich_key not in _state.fired and now_min >= _hhmm_to_min(STRADDLE_ENRICH_TIME_IST):
-        _state.fired.add(enrich_key)
+    if (enrich_key not in _state.fired
+            and now_min >= _hhmm_to_min(STRADDLE_ENRICH_TIME_IST)
+            and now_min <= _hhmm_to_min(STRADDLE_ENRICH_CUTOFF_IST)):
         actions.append("straddle_enrich")
         try:
             from app.services.straddle_report_service import enrich_with_outcome
-            await enrich_with_outcome(now.date())
+            result = await enrich_with_outcome(now.date())
+            if result.get("enriched"):
+                _state.fired.add(enrich_key)
+                logger.info("STRADDLE_ENRICH_DONE | date=%s", today)
+            else:
+                # `no_report` is the common transient case: enrichment ran before the
+                # report existed (e.g. the report itself was still retrying). Retrying
+                # lets the two self-order without a hard dependency between them.
+                logger.warning(
+                    "STRADDLE_ENRICH_RETRY | date=%s | reason=%s — will retry until %s IST",
+                    today, result.get("reason"), STRADDLE_ENRICH_CUTOFF_IST,
+                )
         except Exception as exc:
             logger.warning(f"STRADDLE_ENRICH_FIRE_ERROR | {type(exc).__name__}: {exc}")
 

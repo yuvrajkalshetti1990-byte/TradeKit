@@ -15,6 +15,8 @@ import { usePolling } from '@/hooks/usePolling';
 import { IndexSelector } from '@/components/ui/IndexSelector';
 import {
   getStraddleReport,
+  generateStraddleReport,
+  type StraddleGenerateResponse,
   type StraddleReportRow,
   type StraddleAiFactor,
 } from '@/services/straddleReport';
@@ -91,8 +93,18 @@ export default function MarketOpenStraddle() {
   const [stock, setStock] = useState<string>(FNO_STOCKS[0].symbol);
   const [rows, setRows] = useState<StraddleReportRow[]>([]);
   const [loaded, setLoaded] = useState(false);
+  // Manual generate — the 09:20 scheduler hook can only write rows if Fyers
+  // `history` is up at that minute, and it is not always (2026-08-03: no_data for
+  // every symbol until 10:42). The scheduler now retries itself; this is the
+  // operator-triggered path for "give me today's data now".
+  const [generating, setGenerating] = useState(false);
+  const [genMsg, setGenMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const symbol = mode === 'index' ? index : stock;
+
+  // Named so the generate handler can refetch immediately instead of waiting out
+  // the 60s poll. `nonce` re-runs the poll effect after a successful generate.
+  const [nonce, setNonce] = useState(0);
 
   usePolling(
     async (isCancelled) => {
@@ -102,8 +114,29 @@ export default function MarketOpenStraddle() {
       setLoaded(true);
     },
     REFRESH_MS,
-    { deps: [symbol] },
+    { deps: [symbol, nonce] },
   );
+
+  const handleGenerate = async () => {
+    if (generating) return;
+    setGenerating(true);
+    setGenMsg(null);
+    try {
+      const res = await generateStraddleReport();          // today (IST), backend-resolved
+      const json = (await res.json()) as StraddleGenerateResponse;
+      const wrote = (json.written?.length ?? 0) > 0;
+      setGenMsg({
+        ok: wrote,
+        text: json.message
+          ?? (wrote ? `Wrote ${json.written?.join(', ')}` : 'No data returned by Fyers.'),
+      });
+      if (wrote) setNonce((n) => n + 1);                    // refetch the table
+    } catch (e) {
+      setGenMsg({ ok: false, text: `Request failed: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setGenerating(false);
+    }
+  };
 
   const th = 'tk-th';
 
@@ -126,6 +159,31 @@ export default function MarketOpenStraddle() {
             F&O Stocks
           </button>
         </div>
+        {/* Fetch today — writes rows for ALL tracked instruments in one call, so it
+            is deliberately not scoped to the selected symbol. Backend upserts, so
+            pressing it twice is harmless. */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            onClick={handleGenerate}
+            disabled={generating}
+            className="ghostbtn"
+            title="Fetch today's 09:15 straddle actuals from Fyers and write the ledger row for every tracked instrument. Safe to re-run — it upserts, never duplicates, and never touches strategy state or places orders."
+          >
+            {generating ? '⏳ Fetching…' : '⟳ Fetch today'}
+          </button>
+          {genMsg && (
+            <span
+              style={{
+                fontSize: 11,
+                color: genMsg.ok ? 'var(--bull)' : 'var(--amber)',
+                maxWidth: 520,
+              }}
+            >
+              {genMsg.ok ? '✓ ' : '⚠ '}{genMsg.text}
+            </span>
+          )}
+        </div>
+
         {mode === 'index' ? (
           <IndexSelector value={index} onChange={setIndex} />
         ) : (
