@@ -41,8 +41,27 @@ FYERS_REDIRECT_URI = os.getenv("FYERS_REDIRECT_URI", "http://127.0.0.1:8000/auth
 FYERS_PIN = os.getenv("FYERS_PIN", "")
 
 # Zerodha Configuration
-ZERODHA_API_KEY = os.getenv("ZERODHA_API_KEY", "")
-ZERODHA_API_SECRET = os.getenv("ZERODHA_API_SECRET", "")
+#
+# ZERODHA_API_KEY / ZERODHA_API_SECRET are deliberately NOT exposed here.
+#
+# The Broker Registry (data/broker_registry.json) is the single runtime authority
+# for Zerodha credentials: the login URL, token exchange, order placement,
+# reconciliation and the LIVE-17 capability probe all read the per-account
+# apiKey/apiSecret from that record. Re-exporting the env vars as module globals
+# created a second store that could silently disagree with it — a login started
+# under one Kite app and exchanged under another yields a checksum failure, or a
+# stored token that 403s on /orders, /trades and /portfolio/positions.
+#
+# The two env vars still exist in .env, but they are CLI-ONLY and are read via
+# os.getenv directly by:
+#     scripts/refresh_zerodha_instruments.py   (ENV first, registry fallback)
+#     scripts/live6b_manual_submit.py          (ENV only — deliberate isolation:
+#                                               it places REAL orders and must not
+#                                               inherit production registry creds)
+# Do NOT re-add them here. Runtime code must go through the registry.
+#
+# ZERODHA_REDIRECT_URI stays: it is deployment topology (the callback URL Kite
+# posts back to), not a credential, and the callback is shared by the registry flow.
 ZERODHA_REDIRECT_URI = os.getenv("ZERODHA_REDIRECT_URI", "http://127.0.0.1:8000/auth/zerodha/callback")
 
 # AI Market Intelligence Engine — advisory-only LLM review layer.
@@ -79,8 +98,10 @@ def update_env_file(updates: dict[str, str]):
         f.writelines(lines)
         
     # Reload variables into global scope
-    global FYERS_CLIENT_ID, FYERS_SECRET_KEY, ZERODHA_API_KEY, ZERODHA_API_SECRET
+    # Zerodha keys are intentionally absent — they are not module globals (see the
+    # Zerodha Configuration note above). update_env_file() can still WRITE any key
+    # to .env; it simply no longer reloads Zerodha values into runtime state,
+    # because no runtime reader exists.
+    global FYERS_CLIENT_ID, FYERS_SECRET_KEY
     if "FYERS_CLIENT_ID" in updates: FYERS_CLIENT_ID = updates["FYERS_CLIENT_ID"]
     if "FYERS_SECRET_KEY" in updates: FYERS_SECRET_KEY = updates["FYERS_SECRET_KEY"]
-    if "ZERODHA_API_KEY" in updates: ZERODHA_API_KEY = updates["ZERODHA_API_KEY"]
-    if "ZERODHA_API_SECRET" in updates: ZERODHA_API_SECRET = updates["ZERODHA_API_SECRET"]
