@@ -4,7 +4,7 @@
  * actuals joined with a snapshot of the AI Decision Engine's factors/prediction
  * (NIFTY only — the AI runs NIFTY-only, so AI fields are null for other indices).
  * Every field is exactly what the backend already computed — no client-side math. */
-import { getJson } from "./http";
+import { getJson, postJson } from "./http";
 
 /** One factor from the AI "Factors" checklist (PCR / Max Pain / Regime / IV Rank). */
 export interface StraddleAiFactor {
@@ -57,4 +57,27 @@ export function getStraddleReport(index: string, limit = 30) {
   return getJson<StraddleReportResponse>(
     `/api/v1/backtest/straddle-report?index=${encodeURIComponent(index)}&limit=${limit}`,
   );
+}
+
+/** Result of a manual generate. `status` is "empty" when Fyers returned no data
+ *  for every instrument — that is a legitimate outcome (holiday, or the history
+ *  API lagging), not an error, so the UI reports it rather than failing. */
+export interface StraddleGenerateResponse {
+  status: string;
+  date?: string;
+  written?: string[];
+  skipped?: string[];
+  message?: string;
+}
+
+/** Generate/regenerate the ledger for a trading date (default: today IST).
+ *
+ *  The 09:20 scheduler hook depends on Fyers `history` being up at that minute;
+ *  when it is not, the day produces no rows. The scheduler now retries itself,
+ *  but this is the immediate operator-triggered path. Backend-side it is an
+ *  UPSERT, so re-running is safe: it never duplicates a row and never touches
+ *  strategy state or places orders. */
+export function generateStraddleReport(date?: string) {
+  const q = date ? `?date=${encodeURIComponent(date)}` : "";
+  return postJson(`/api/v1/backtest/straddle-report/generate${q}`);
 }

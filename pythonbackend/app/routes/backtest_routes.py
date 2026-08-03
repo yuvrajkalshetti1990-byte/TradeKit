@@ -364,3 +364,57 @@ async def straddle_report(
     else:
         rows = await get_straddle_reports(index_name, limit=max(1, min(limit, 365)))
     return {"status": "success", "index": index_name, "rows": rows}
+
+
+@router.post("/straddle-report/generate")
+async def straddle_report_generate(date: str | None = None) -> dict[str, Any]:
+    """Generate (or regenerate) the straddle-report rows for a trading date.
+
+    Manual counterpart to the 09:20 scheduler hook. Exists because the scheduled
+    run depends on Fyers `history` being available at that minute, and it is not
+    always: on 2026-08-03 the API returned {'s': 'no_data'} for every symbol from
+    ~09:15 until 10:42, so the day produced no rows. The scheduler now retries on
+    its own, but this gives an immediate, operator-triggered path — and covers
+    backfilling an older date the retry window has already closed on.
+
+    Read-only against the broker (Fyers history + option chain) and an UPSERT into
+    daily_straddle_reports, so re-running is safe and idempotent. Touches no
+    strategy state, places no orders, and cannot affect execution.
+
+    `date` is YYYY-MM-DD and defaults to today (IST — the trading date the
+    scheduler would use). Returns which indices were written vs skipped; skipped
+    almost always means Fyers had no intraday data for that symbol/date.
+    """
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+
+    from app.services.straddle_report_service import generate_and_persist
+
+    if date:
+        try:
+            target = _dt.strptime(date, "%Y-%m-%d").date()
+        except ValueError:
+            return {"status": "error",
+                    "message": f"Invalid date {date!r} — expected YYYY-MM-DD."}
+    else:
+        # IST trading date, not the server's local date: a UTC-hosted backend would
+        # otherwise resolve "today" to the previous day for the first 5.5 hours.
+        target = (_dt.utcnow() + _td(hours=5, minutes=30)).date()
+
+    if target > (_dt.utcnow() + _td(hours=5, minutes=30)).date():
+        return {"status": "error", "message": "Cannot generate a report for a future date."}
+
+    summary = await generate_and_persist(target)
+    written = summary.get("written") or []
+    skipped = summary.get("skipped") or []
+    return {
+        "status": "success" if written else "empty",
+        "date": summary.get("date", target.strftime("%Y-%m-%d")),
+        "written": written,
+        "skipped": skipped,
+        "message": (
+            f"Wrote {len(written)} report(s): {', '.join(written)}."
+            + (f" Skipped (no Fyers data): {', '.join(skipped)}." if skipped else "")
+            if written else
+            f"No data available from Fyers for {target}. Skipped: {', '.join(skipped) or 'all'}."
+        ),
+    }
