@@ -38,6 +38,7 @@ from db.models import save_execution_hash
 from app.strategy.data_engine import fetch_strike_candles
 from app.strategy.indicators import compute_all_indicators
 from app.strategy.types import StrikeLabel
+from app.strategy.config import resolve_max_trades
 
 logger = logging.getLogger("app.strategy.strategy_runner")
 
@@ -265,7 +266,7 @@ class BarProcessor:
                     cnt_short=strike.cnt_short,
                     short_en=self._r.config.short.enabled,
                     strike_en=strike_cfg.enabled,
-                    max_short_trades=self._r.config.short.max_trades,
+                    max_short_trades=resolve_max_trades(self._r.config, label, False),
                     restrict_scope=self._r.config.short.restrict_scope,
                     scope_allowed=scope_ok,
                     in_session=session_active,
@@ -393,7 +394,7 @@ class BarProcessor:
                     cnt_long=strike.cnt_long,
                     long_en=self._r.config.long.enabled,
                     strike_en=strike_cfg.enabled,
-                    max_long_trades=self._r.config.long.max_trades,
+                    max_long_trades=resolve_max_trades(self._r.config, label, True),
                     restrict_scope=self._r.config.long.restrict_scope,
                     scope_allowed=scope_ok,
                     use_strict_long=self._r.config.long.strict_entry,
@@ -1376,7 +1377,7 @@ class BarProcessor:
                         _bf_allowed, _bf_reason = can_enter_short(
                             sell_cond=signal.sell, lSig=strike.lSig, lSigLong=strike.lSigLong,
                             cnt_short=strike.cnt_short, short_en=self._r.config.short.enabled,
-                            strike_en=strike_cfg.enabled, max_short_trades=self._r.config.short.max_trades,
+                            strike_en=strike_cfg.enabled, max_short_trades=resolve_max_trades(self._r.config, label, False),
                             restrict_scope=self._r.config.short.restrict_scope, scope_allowed=scope_ok,
                             in_session=session_active, can_short_start=short_start_ok,
                             day_enabled=self._r.config.short.days.is_enabled(bar_time.weekday()),
@@ -1440,7 +1441,7 @@ class BarProcessor:
                             t_type=t_type, regime=regime_str,
                             lSig=strike.lSig, lSigLong=strike.lSigLong, cnt_long=strike.cnt_long,
                             long_en=self._r.config.long.enabled, strike_en=strike_cfg.enabled,
-                            max_long_trades=self._r.config.long.max_trades,
+                            max_long_trades=resolve_max_trades(self._r.config, label, True),
                             restrict_scope=self._r.config.long.restrict_scope, scope_allowed=scope_ok,
                             use_strict_long=self._r.config.long.strict_entry,
                             in_session=session_active, can_long_start=long_start_ok,

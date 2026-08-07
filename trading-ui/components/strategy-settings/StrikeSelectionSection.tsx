@@ -12,6 +12,15 @@ export interface StrikeRow {
   index: boolean;
   price: string;
   atm?: boolean;
+  // Per-strike overrides of the leg-wide lots / max trades. Empty string means
+  // INHERIT the leg value — which is NOT the same as "0". For max trades 0 is a
+  // real value meaning unlimited, so blank and 0 must stay distinguishable all
+  // the way to the backend (blank → null → inherit).
+  // Edited in the Short/Long sections; stored here so the strikes payload owns them.
+  shortLots?: string;
+  longLots?: string;
+  shortMaxTrades?: string;
+  longMaxTrades?: string;
 }
 
 interface Props {

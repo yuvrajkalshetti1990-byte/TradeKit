@@ -1,6 +1,8 @@
 'use client';
 
 import React from 'react';
+import PerStrikeOverrides from './PerStrikeOverrides';
+import type { StrikeRow } from './StrikeSelectionSection';
 
 // Phase F decomposition (StrategySettingsModal §4 SHORT STRATEGY). Pure
 // presentational — all state and handleSave ownership stays in the parent.
@@ -26,6 +28,9 @@ export interface ExitTimeValue {
 }
 
 interface Props {
+  // Per-strike overrides live on the shared strikes state (owned by the modal).
+  strikes: StrikeRow[];
+  setStrikes: React.Dispatch<React.SetStateAction<StrikeRow[]>>;
   enableShort: boolean;
   setEnableShort: (v: boolean) => void;
   shortLots: string;
@@ -65,6 +70,7 @@ interface Props {
 }
 
 export default function ShortStrategySection({
+  strikes, setStrikes,
   enableShort, setEnableShort,
   shortLots, setShortLots,
   shortDays, setShortDays,
@@ -135,6 +141,15 @@ export default function ShortStrategySection({
             className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
           />
         </div>
+
+        {/* Per-strike overrides of the two settings above (S1–S5). */}
+        <PerStrikeOverrides
+          side="short"
+          strikes={strikes}
+          setStrikes={setStrikes}
+          legLots={shortLots}
+          legMaxTrades={maxShortTrades}
+        />
 
         {/* Start Time Box & Ignore Logic */}
         <div className="flex items-center gap-3">

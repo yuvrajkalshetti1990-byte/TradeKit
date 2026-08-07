@@ -1862,9 +1862,9 @@ class StrategyRunner:
             },
         }
 
-    async def _mtm_squareoff_scope(self, scope: str, reason: str) -> dict[str, Any]:
-        """Delegates to MtmSupervisor (Phase 4)."""
-        return await MtmSupervisor(self)._mtm_squareoff_scope(scope, reason)
+    async def _mtm_squareoff_scope(self, scope: str, reason: str, **kwargs: Any) -> dict[str, Any]:
+        """Delegates to MtmSupervisor (Phase 4); **kwargs carries the labelling overrides."""
+        return await MtmSupervisor(self)._mtm_squareoff_scope(scope, reason, **kwargs)
 
     async def _evaluate_mtm(self) -> None:
         """Delegates to MtmSupervisor (Phase 4) — sole owner of MTM evaluation."""

@@ -56,6 +56,7 @@ from app.strategy.entry_engine import (
 from app.strategy.signal_engine import SignalResult
 from app.strategy.types import StrikeLabel, TradeSource
 from app.strategy.utils import MARKET_TZ
+from app.strategy.config import resolve_max_trades
 
 logger = logging.getLogger("app.strategy.strategy_runner")
 
@@ -192,7 +193,7 @@ class MarketOpenEntryService:
                 lSig=strike.lSig, lSigLong=strike.lSigLong,
                 cnt_short=strike.cnt_short,
                 short_en=leg.enabled, strike_en=strike_cfg.enabled,
-                max_short_trades=leg.max_trades,
+                max_short_trades=resolve_max_trades(self._r.config, label, False),
                 restrict_scope=leg.restrict_scope, scope_allowed=scope_ok,
                 in_session=session_active,
                 can_short_start=can_short_start(now, leg.start_time),
@@ -213,7 +214,7 @@ class MarketOpenEntryService:
                 lSig=strike.lSig, lSigLong=strike.lSigLong,
                 cnt_long=strike.cnt_long,
                 long_en=leg.enabled, strike_en=strike_cfg.enabled,
-                max_long_trades=leg.max_trades,
+                max_long_trades=resolve_max_trades(self._r.config, label, True),
                 restrict_scope=leg.restrict_scope, scope_allowed=scope_ok,
                 use_strict_long=leg.strict_entry,
                 in_session=session_active,

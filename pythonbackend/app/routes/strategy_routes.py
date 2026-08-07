@@ -51,6 +51,13 @@ class StopRequest(BaseModel):
     force: bool = False
 
 
+class SquareOffAllRequest(BaseModel):
+    index: str = "NIFTY"
+    # ALL = strategy + manual/QTP (the operator default — "flatten everything").
+    # STRATEGY = auto strategy trades only; manual/QTP positions are left open.
+    scope: str = "ALL"
+
+
 class ConfigUpdateRequest(BaseModel):
     config: dict[str, Any]
 
@@ -72,15 +79,61 @@ _STRATEGY_OWNED_KEYS = frozenset({
 })
 
 
+def _merge_strike_list(
+    base: list[Any] | None, override: list[Any] | None
+) -> list[Any]:
+    """Merge the ``strikes`` list BY LABEL instead of replacing it wholesale.
+
+    Why this is not the generic list rule: a strike row is an identified record
+    (``label`` = S1..S5), not an anonymous list element. Replacing the list meant a
+    client that omitted any strike field silently ERASED it — and after per-strike
+    lots/max-trades overrides were added, a legacy or partial client doing a normal
+    settings save would wipe every override on disk without an error. Merge-only
+    persistence is already the documented contract for this endpoint
+    (see _STRATEGY_OWNED_KEYS); this extends it inside the strikes list so it holds
+    for ANY client, not just the current UI.
+
+    Semantics:
+      * the OVERRIDE list defines membership and order — a strike absent from the
+        payload is still dropped, so replacing the strike set stays possible;
+      * for each payload row, fields are merged onto the saved row with the same
+        label, so an OMITTED key keeps its stored value;
+      * an EXPLICIT key always wins, including ``None`` — that is how the UI clears
+        an override back to "inherit". Omitted ≠ null: omitted means "unchanged",
+        null means "inherit".
+      * rows without a usable label are passed through untouched (nothing to match).
+    """
+    if not isinstance(override, list):
+        return override  # type: ignore[return-value]
+    by_label: dict[Any, dict[str, Any]] = {}
+    for row in base or ():
+        if isinstance(row, dict) and row.get("label") is not None:
+            by_label[row["label"]] = row
+
+    merged: list[Any] = []
+    for row in override:
+        if not isinstance(row, dict):
+            merged.append(row)
+            continue
+        saved = by_label.get(row.get("label"))
+        merged.append({**saved, **row} if saved else row)
+    return merged
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge ``override`` into a copy of ``base``.
 
-    Dicts merge key-wise; lists and scalars replace. Used to apply a partial,
-    Strategy-owned config payload onto the existing saved config without
+    Dicts merge key-wise; lists and scalars replace — EXCEPT ``strikes``, which is a
+    list of label-identified records and is merged per-label by _merge_strike_list so
+    an omitted field cannot silently erase stored per-strike state. Used to apply a
+    partial, Strategy-owned config payload onto the existing saved config without
     dropping unrelated (MTM / broker / risk) sections.
     """
     out = dict(base)
     for k, v in override.items():
+        if k == "strikes" and isinstance(v, list) and isinstance(out.get(k), list):
+            out[k] = _merge_strike_list(out[k], v)
+            continue
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
@@ -314,6 +367,54 @@ async def strategy_stop(request: StopRequest) -> dict[str, Any]:
             "squaredOff": request.squareOff,
             "message": f"Engine stopped for {request.index}",
         },
+    }
+
+
+@router.post("/square-off-all")
+async def square_off_all_endpoint(request: SquareOffAllRequest) -> dict[str, Any]:
+    """Flatten open positions on demand WITHOUT stopping the engine.
+
+    This is the backend owner the dashboard's disabled "Square Off All" button was
+    waiting for. It does not stop the engine, does not touch Emergency Stop, and
+    does not set any MTM halt flag — it only closes positions. Delegates to the
+    runner's existing scope square-off (see app/services/square_off_service).
+
+    LIVE responses carry resultSemantics=EXIT_SUBMITTED: exit legs are sent to the
+    broker and the close is booked from fills by the poller, so the API must not
+    claim the position is already closed.
+    """
+    from app.services.square_off_service import SquareOffError, square_off_all
+
+    try:
+        idx = IndexType(request.index)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid index: {request.index}")
+
+    runner = get_runner(idx)
+    try:
+        result = await square_off_all(runner, request.scope)
+    except SquareOffError as e:
+        raise HTTPException(status_code=400, detail=f"{e.code} — {e.message}")
+
+    if result["isPartial"]:
+        return {
+            "status": "partial",
+            "message": (
+                f"Square off partially completed for {request.index}: "
+                f"{result['strategyFailed']} strategy trade(s) failed, "
+                f"{result['manualSkipped']} manual trade(s) skipped "
+                "(typically no valid market price). Re-check open positions."
+            ),
+            "data": result,
+        }
+
+    return {
+        "status": "success",
+        "message": (
+            f"Square off {'submitted to broker' if result['mode'] == 'LIVE' else 'completed'} "
+            f"for {request.index} (scope {result['scope']})."
+        ),
+        "data": result,
     }
 
 

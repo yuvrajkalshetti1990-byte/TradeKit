@@ -19,6 +19,7 @@ import MobileTradingDashboard from "@/components/MobileTradingDashboard";
 import TradingChart from "@/components/TradingChart";
 import StartupOrchestrator from '@/components/StartupOrchestrator';
 import QtpPanel from '@/components/QtpPanel';
+import { squareOffAll as apiSquareOffAll } from '@/services/strategy';
 import AiIntelView from '@/components/ai-intel/AiIntelView';
 
 interface MtmScopedProtection {
@@ -193,6 +194,59 @@ function HomeInner() {
   // same contract the child panels already depend on.
   const { mtm: mtmSummaryRaw, refreshMtm: refreshMtmSummary } = useMtmSummary();
   const mtmSummary = mtmSummaryRaw as unknown as MtmSummaryData | null;
+
+  // ── Square Off All ──────────────────────────────────────────────────────
+  // Flattens open positions without stopping the engine. Strategy-only is opt-in;
+  // the default is everything, matching what "Square Off All" says on the button.
+  const [squaringOff, setSquaringOff] = useState(false);
+  const [strategyOnlySquareOff, setStrategyOnlySquareOff] = useState(false);
+  const [squareOffMsg, setSquareOffMsg] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
+  const strategyActive = mtmSummary?.strategy.activeCount ?? 0;
+  const manualActive = mtmSummary?.manual.activeCount ?? 0;
+  const squareOffCount = strategyOnlySquareOff ? strategyActive : strategyActive + manualActive;
+  const isLiveMode = (mtmSummary?.executionMode || '').toUpperCase() === 'LIVE';
+
+  const handleSquareOffAll = async () => {
+    if (squaringOff) return;
+    const scope = strategyOnlySquareOff ? 'STRATEGY' : 'ALL';
+    // Native confirm() is the house pattern for destructive engine actions
+    // (engine stop, timeframe restart). The count and the mode are both stated
+    // because in LIVE this places real broker exit orders.
+    const detail = strategyOnlySquareOff
+      ? `${strategyActive} open strategy position(s). Manual/QTP positions stay OPEN.`
+      : `${strategyActive} strategy + ${manualActive} manual/QTP position(s).`;
+    const warning = isLiveMode
+      ? '\n\nLIVE: this places REAL broker exit orders. Closes are booked from fills.'
+      : '\n\nPAPER: simulated close, no broker order.';
+    if (!confirm(`Square off ${selectedIndex} — ${detail}${warning}\n\nThe engine keeps running. Continue?`)) return;
+
+    setSquaringOff(true);
+    setSquareOffMsg(null);
+    try {
+      const res = await apiSquareOffAll({ index: selectedIndex, scope });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        setSquareOffMsg({ tone: 'err', text: json?.detail || `Square off failed (HTTP ${res.status}).` });
+      } else if (json?.status === 'partial') {
+        // Partial failure is surfaced, never swallowed — some positions are still open.
+        setSquareOffMsg({ tone: 'warn', text: json.message });
+      } else {
+        const d = json?.data;
+        const submitted = d?.resultSemantics === 'EXIT_SUBMITTED';
+        setSquareOffMsg({
+          tone: 'ok',
+          text: `${submitted ? 'Exit orders submitted' : 'Closed'}: `
+            + `${d?.strategyClosed ?? 0} strategy, ${d?.manualClosed ?? 0} manual.`,
+        });
+      }
+      refreshMtmSummary();
+    } catch {
+      setSquareOffMsg({ tone: 'err', text: 'Square off request failed — check backend connectivity.' });
+    } finally {
+      setSquaringOff(false);
+    }
+  };
 
   // ACCOUNT MTM protection — editable in top bar. One shared implementation
   // (useMtmProtection) drives all three scope forms; destructured to the names
@@ -510,17 +564,52 @@ function HomeInner() {
                       )}
                     </div>
 
-                    {/* Square Off All — kept VISIBLE and disabled, per the UI
-                        honesty rule: a control with no backend owner is shown with
-                        a tooltip explaining why, never silently removed and never
-                        faked. Handler and disabled state unchanged. */}
-                    <button
-                      disabled
-                      title="Paper square-off backend ownership pending. No broker orders are placed."
-                      className="ghostbtn warn cursor-not-allowed opacity-50 flex items-center justify-center gap-2 w-full"
-                    >
-                      ⚡ Square Off All
-                    </button>
+                    {/* Square Off All — now backend-owned by
+                        POST /api/v1/strategy/square-off-all. Flattens open positions
+                        WITHOUT stopping the engine. Disabled only when there is
+                        genuinely nothing to close, so the button never lies about
+                        being available. */}
+                    <div className="flex flex-col gap-1 w-full">
+                      <button
+                        onClick={handleSquareOffAll}
+                        disabled={squaringOff || squareOffCount === 0}
+                        title={
+                          squareOffCount === 0
+                            ? 'No open positions to square off.'
+                            : isLiveMode
+                              ? `LIVE — places REAL broker exit orders for ${squareOffCount} open position(s). The engine keeps running.`
+                              : `PAPER — simulated close of ${squareOffCount} open position(s). No broker order. The engine keeps running.`
+                        }
+                        className="ghostbtn warn flex items-center justify-center gap-2 w-full disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {squaringOff
+                          ? '… Squaring Off'
+                          : `⚡ Square Off All${squareOffCount > 0 ? ` (${squareOffCount})` : ''}`}
+                      </button>
+
+                      <label className="flex items-center gap-1.5 text-[9px] text-gray-400 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={strategyOnlySquareOff}
+                          onChange={(e) => setStrategyOnlySquareOff(e.target.checked)}
+                          disabled={squaringOff}
+                          className="cursor-pointer"
+                        />
+                        Strategy only (leave manual/QTP open)
+                      </label>
+
+                      {squareOffMsg && (
+                        <span
+                          className={
+                            squareOffMsg.tone === 'ok' ? 'text-[9px] text-green-400'
+                              : squareOffMsg.tone === 'warn' ? 'text-[9px] text-yellow-400'
+                                : 'text-[9px] text-red-400'
+                          }
+                        >
+                          {squareOffMsg.text}
+                        </span>
+                      )}
+                    </div>
 
                     {/* QTP | Refresh Market Data */}
                     <div className="flex items-center gap-2">
