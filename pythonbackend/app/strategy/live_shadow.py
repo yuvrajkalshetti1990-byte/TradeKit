@@ -24,6 +24,7 @@ import os
 from datetime import date
 from typing import Any
 from uuid import uuid4
+from app.strategy.config import resolve_lots
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +154,7 @@ async def shadow_strategy_entry(runner: Any, label: Any, strike: Any,
             "expiry": _expiry_iso(runner.config),
             "strategyAction": "ENTRY",
             "strategySide": "LONG" if is_long else "SHORT",
-            "lots": runner.config.long.lots if is_long else runner.config.short.lots,
+            "lots": resolve_lots(runner.config, label, is_long),
             "orderType": "MARKET", "productType": "MIS", "validity": "DAY",
             "strategyTradeId": getattr(strike, "current_trade_id", None),
         }
@@ -176,7 +177,7 @@ async def shadow_strategy_exit(runner: Any, label: Any, strike: Any, is_long: bo
             "expiry": _expiry_iso(runner.config),
             "strategyAction": "EXIT",
             "strategySide": "LONG" if is_long else "SHORT",
-            "lots": runner.config.long.lots if is_long else runner.config.short.lots,
+            "lots": resolve_lots(runner.config, label, is_long),
             "orderType": "MARKET", "productType": "MIS", "validity": "DAY",
             "strategyTradeId": trade_id,
         }

@@ -95,7 +95,7 @@ const Navbar: React.FC<NavbarProps> = ({
             <div
               className="px-2 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide
                          bg-red-900/70 border border-red-500 text-red-200 animate-pulse whitespace-nowrap"
-              title="Execution emergency stop is ENGAGED — no LIVE orders will be sent. Disengage from the engine panel."
+              title="Emergency Stop is ENGAGED — new entries are frozen in PAPER and LIVE (strategy, market-open and manual). Open positions can still be exited. Disengage from the engine panel."
             >
               ⛔ E-STOP
             </div>

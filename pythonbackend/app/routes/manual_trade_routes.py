@@ -215,6 +215,23 @@ async def create_manual_entry(request: ManualEntryRequest) -> dict[str, Any]:
             detail="Manual PAPER entries are allowed only during market hours (Mon–Fri 09:15–15:30 IST).",
         )
 
+    # Emergency Stop is the account-wide entry brake: it freezes NEW entries across
+    # strategy, forced and manual/QTP paths, in PAPER and LIVE alike. Fail-closed on a
+    # state-read fault, matching ExecutionService._emergency_stopped(). Exits and
+    # square-off are NOT gated here — an engaged stop must never trap an open position.
+    try:
+        from app.services.execution_orchestrator import is_emergency_stopped
+        _estop = is_emergency_stopped()
+    except Exception:
+        _estop = True
+    if _estop:
+        raise HTTPException(
+            status_code=400,
+            detail="EMERGENCY_STOP — new entries are frozen (PAPER and LIVE). "
+                   "Open positions can still be exited. "
+                   "Disengage Emergency Stop from the engine panel to resume entries.",
+        )
+
     from db.manual_models import load_mtm_state
     mtm_state = await load_mtm_state(idx.value)
     _scopes = mtm_state.get("scopes", {})

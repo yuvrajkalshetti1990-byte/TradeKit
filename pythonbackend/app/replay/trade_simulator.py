@@ -34,7 +34,7 @@ from app.replay.orchestration import (
     calc_trade_type,
     resolve_use_strict,
 )
-from app.strategy.config import StrategyConfig
+from app.strategy.config import StrategyConfig, resolve_lots, resolve_max_trades
 from app.strategy.entry_engine import (
     can_enter_long,
     can_enter_short,
@@ -238,7 +238,8 @@ def simulate_strike_trades(
             scope_ok = short_cfg.scope.is_in_scope(label) if short_cfg.restrict_scope else True
             allowed, reason = can_enter_short(
                 sell_cond=sig.sell, lSig=lSig, lSigLong=lSigLong, cnt_short=cnt_short,
-                short_en=short_cfg.enabled, strike_en=True, max_short_trades=short_cfg.max_trades,
+                short_en=short_cfg.enabled, strike_en=True,
+                max_short_trades=resolve_max_trades(config, label, False),
                 restrict_scope=short_cfg.restrict_scope, scope_allowed=scope_ok,
                 in_session=in_session, can_short_start=short_start_ok,
                 day_enabled=short_cfg.days.is_enabled(dt.weekday()),
@@ -273,7 +274,7 @@ def simulate_strike_trades(
                     direction="SHORT", trade_type=t_type, entry_time=ts,
                     entry_signal=(sig.trig if reason != "short_entry_ignore_logic" else "IGNORE_LOGIC"),
                     entry_price=round(_entry_px, 2), entry_price_source=fill_model,
-                    lots=short_cfg.lots, lot_size=lot_size, fill_model=fill_model,
+                    lots=resolve_lots(config, label, False), lot_size=lot_size, fill_model=fill_model,
                     status="OPEN", trusted=False, option_type=_ot,
                 )
                 trades.append(active)
@@ -312,7 +313,7 @@ def simulate_strike_trades(
                 close=close, ema=row.ema or 0.0, vwma=row.vwma or 0.0, vwap=row.vwap or 0.0,
                 adx=row.adx or 0.0, adx_threshold=long_cfg.adx_threshold, t_type=t_type, regime=regime,
                 lSig=lSig, lSigLong=lSigLong, cnt_long=cnt_long, long_en=long_cfg.enabled,
-                strike_en=True, max_long_trades=long_cfg.max_trades,
+                strike_en=True, max_long_trades=resolve_max_trades(config, label, True),
                 restrict_scope=long_cfg.restrict_scope, scope_allowed=scope_ok,
                 use_strict_long=long_cfg.strict_entry, in_session=in_session,
                 can_long_start=long_start_ok, current_time=dt,
@@ -344,7 +345,7 @@ def simulate_strike_trades(
                     direction="LONG", trade_type=t_type, entry_time=ts,
                     entry_signal=(sig.trig if reason != "long_entry_ignore_logic" else "IGNORE_LOGIC"),
                     entry_price=round(_entry_px, 2), entry_price_source=fill_model,
-                    lots=long_cfg.lots, lot_size=lot_size, fill_model=fill_model,
+                    lots=resolve_lots(config, label, True), lot_size=lot_size, fill_model=fill_model,
                     status="OPEN", trusted=False, option_type=_ot,
                 )
                 trades.append(active)

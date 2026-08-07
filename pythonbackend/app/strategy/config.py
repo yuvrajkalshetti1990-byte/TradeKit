@@ -11,10 +11,13 @@ has fields for every parameter here.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.strategy.types import CalcMode, IndexType, BrokerType, SlippageMode
+
+logger = logging.getLogger(__name__)
 
 # Opening-trade instrument modes (applies ONLY to the ignore_logic opening entry).
 # See docs/AUDIT_SINGLE_LEG_STRIKE_SELECTION.md (v2.1) and docs/IMPL_PLAN_OPENING_TRADE_MODE.md.
@@ -34,6 +37,74 @@ def opening_option_type(mode: str | None):
     )
 
 
+# ── Per-strike override resolution ───────────────────────────────────────────
+# Single authority for "what lots / max trades does THIS strike use?". Every
+# consumption site calls these instead of reading config.<leg>.<field>, so the
+# inherit-vs-override rule lives in exactly one place.
+#
+# Module-level functions, not StrategyConfig methods, so they resolve against any
+# config-shaped object. A config with no matching strike entry inherits the leg
+# value — that IS the rule, not a fallback: "no override recorded for this strike"
+# and "no entry for this strike" are the same state.
+
+
+def _find_strike(config: Any, label: Any) -> "StrikeConfig | None":
+    """Look up a StrikeConfig by label. Accepts 'S3' or StrikeLabel.S3."""
+    want = getattr(label, "value", label)
+    for s in getattr(config, "strikes", None) or ():
+        if getattr(s, "label", None) == want:
+            return s
+    return None
+
+
+def resolve_lots(config: Any, label: Any, is_long: bool) -> int:
+    """Lots for this strike/side: per-strike override if set, else the leg value."""
+    leg = config.long if is_long else config.short
+    sc = _find_strike(config, label)
+    override = getattr(sc, "long_lots" if is_long else "short_lots", None) if sc else None
+    # Validated at load, but re-guard: an out-of-range value must never size a
+    # real order. Inherit rather than raise.
+    if override is None or int(override) < 1:
+        return int(leg.lots)
+    return int(override)
+
+
+def resolve_max_trades(config: Any, label: Any, is_long: bool) -> int:
+    """Max trades for this strike/side: per-strike override if set, else the leg value.
+
+    0 is a LEGITIMATE override meaning UNLIMITED (Pine semantics) — which is exactly
+    why the not-set sentinel is None and never 0.
+    """
+    leg = config.long if is_long else config.short
+    sc = _find_strike(config, label)
+    override = getattr(sc, "long_max_trades" if is_long else "short_max_trades", None) if sc else None
+    if override is None or int(override) < 0:
+        return int(leg.max_trades)
+    return int(override)
+
+
+def _strike_override(raw: Any, label: str, field: str, *, min_value: int) -> int | None:
+    """Parse a per-strike override. None/absent/blank → None (inherit).
+
+    An invalid value is IGNORED (falls back to inherit) and logged — never raised.
+    Config load must not be able to fail because of a bad override; a strategy that
+    will not start is worse than one that uses its leg-wide default.
+    """
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("PER_STRIKE_OVERRIDE_INVALID | strike=%s | field=%s | value=%r | reason=not_an_int",
+                       label, field, raw)
+        return None
+    if value < min_value:
+        logger.warning("PER_STRIKE_OVERRIDE_INVALID | strike=%s | field=%s | value=%d | reason=below_min(%d)",
+                       label, field, value, min_value)
+        return None
+    return value
+
+
 @dataclass
 class StrikeConfig:
     """Per-strike slot configuration — maps to Pine Script strike rows."""
@@ -42,6 +113,16 @@ class StrikeConfig:
     chart: bool = False
     show_index: bool = True
     price: float = 0.0        # Manual override (0 = auto from spot)
+
+    # Per-strike overrides of the leg-wide sizing/limit settings.
+    # None = inherit the leg value (config.short.* / config.long.*).
+    # The sentinel MUST be None, never 0: for max_trades, 0 already means
+    # "unlimited" (Pine semantics), so 0 is a meaningful override value and
+    # cannot double as "not set".
+    short_lots: int | None = None
+    long_lots: int | None = None
+    short_max_trades: int | None = None
+    long_max_trades: int | None = None
 
 
 @dataclass
@@ -410,7 +491,13 @@ class StrategyConfig:
                     "enabled": s.enabled,
                     "chart": s.chart,
                     "show_index": s.show_index,
-                    "price": s.price
+                    "price": s.price,
+                    # Per-strike overrides. Emitted as null when inheriting, so the
+                    # UI can distinguish "inherit" (null) from an explicit 0.
+                    "shortLots": s.short_lots,
+                    "longLots": s.long_lots,
+                    "shortMaxTrades": s.short_max_trades,
+                    "longMaxTrades": s.long_max_trades,
                 }
                 for s in self.strikes
             ],
@@ -590,12 +677,19 @@ class StrategyConfig:
         if "strikes" in data and isinstance(data["strikes"], list):
             config.strikes = []
             for s_data in data["strikes"]:
+                label = s_data.get("label", "S?")
                 config.strikes.append(StrikeConfig(
-                    label=s_data.get("label", "S?"),
+                    label=label,
                     enabled=bool(s_data.get("enabled", False)),
                     chart=bool(s_data.get("chart", False)),
                     show_index=bool(s_data.get("show_index", True)),
-                    price=float(s_data.get("price", 0))
+                    price=float(s_data.get("price", 0)),
+                    # Absent key → None → inherit the leg value, so config JSON
+                    # written before per-strike overrides existed loads unchanged.
+                    short_lots=_strike_override(s_data.get("shortLots"), label, "shortLots", min_value=1),
+                    long_lots=_strike_override(s_data.get("longLots"), label, "longLots", min_value=1),
+                    short_max_trades=_strike_override(s_data.get("shortMaxTrades"), label, "shortMaxTrades", min_value=0),
+                    long_max_trades=_strike_override(s_data.get("longMaxTrades"), label, "longMaxTrades", min_value=0),
                 ))
 
         if "strategyTag" in data:

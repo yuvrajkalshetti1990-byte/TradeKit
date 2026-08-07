@@ -19,6 +19,7 @@ import asyncio
 import logging
 import math
 from typing import Any
+from app.strategy.config import resolve_lots
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +184,10 @@ class ExecutionService:
         LIVE-selected → guarded live path; the readiness gate REJECTS with an explicit
         reason when a prerequisite is unmet — it NEVER silently downgrades to PAPER.
 
-        Emergency Stop freezes new LIVE entries (exits stay allowed): a LIVE entry under
-        E-Stop is rejected with an explicit EMERGENCY_STOP reason, not paper-faked.
+        Emergency Stop freezes new entries in BOTH modes (exits stay allowed): an entry
+        under E-Stop is rejected with an explicit EMERGENCY_STOP reason, never silently
+        downgraded or paper-faked. E-Stop does NOT close open positions — flattening is
+        Square Off All / the kill-switch paths, so the freeze stays reversible.
 
         LIVE-21 — ``is_forced_entry`` (default False) is popped here and threaded to the
         readiness gate. It relaxes ONLY the ``day_open_ok`` entry-readiness fact for a
@@ -192,15 +195,21 @@ class ExecutionService:
         EVERY other gate — market-data freshness, static IP, kill switch, arm, capability,
         session, risk — is enforced unchanged. It is NOT forwarded to the PAPER adapter."""
         is_forced_entry = bool(kwargs.pop("is_forced_entry", False))
-        if not self._is_live():
-            return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        # Emergency Stop is mode-agnostic and is evaluated BEFORE the PAPER/LIVE
+        # branch: it freezes NEW ENTRIES in both modes. Ordering is load-bearing —
+        # while this check sat below the PAPER return, E-Stop had zero effect on
+        # PAPER, so signal and market-open forced entries kept opening paper trades
+        # under an engaged stop. Exits are deliberately never gated (see execute_exit).
         if self._emergency_stopped():
-            logger.warning("SR_LIVE_ENTRY_BLOCKED | reason=EMERGENCY_STOP")
+            mode = "LIVE" if self._is_live() else "PAPER"
+            logger.warning("SR_ENTRY_BLOCKED | reason=EMERGENCY_STOP | mode=%s", mode)
             return self._result(
                 False, "EMERGENCY_STOP",
-                "LIVE entry rejected: Emergency Stop engaged. Clear Emergency Stop to "
-                "resume LIVE entries.",
+                f"{mode} entry rejected: Emergency Stop engaged. Clear Emergency Stop to "
+                "resume entries.",
                 {"blockers": ["EMERGENCY_STOP"]})
+        if not self._is_live():
+            return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
         return await self._live_entry(is_forced_entry=is_forced_entry, **kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────
@@ -531,8 +540,7 @@ class ExecutionService:
         # LIVE-10B — the strategy lot count (execution lot source); carried on the leg
         # so the runtime risk gate can enforce the maxLotsPerOrder safety ceiling.
         # qty is computed PER LEG below (lots × the resolved instrument's lot_size).
-        lots = int(self._runner.config.long.lots if is_long
-                   else self._runner.config.short.lots)
+        lots = int(resolve_lots(self._runner.config, label, is_long))
         # LIVE-7A T2D — ONE deterministic straddle_group_id shared by BOTH legs of
         # this single strategy action, so the group-aware submit gate treats CE+PE
         # as one action (not two concurrent orders). Per-leg correlation_id stays

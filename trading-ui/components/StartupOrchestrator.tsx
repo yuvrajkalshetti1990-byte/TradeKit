@@ -488,7 +488,7 @@ const StartupOrchestrator = ({
 
   const execStatus = (em: ExecutionModeState): { state: string; detail: string; blockers: string[]; tone: ExecTone } => {
     if (em.emergencyStop || em.status === 'EMERGENCY_STOPPED')
-      return { state: 'Blocked', detail: 'Emergency Stop engaged — new LIVE entries are frozen (open positions can still be exited).', blockers: ['Emergency Stop engaged'], tone: 'blocked' };
+      return { state: 'Blocked', detail: 'Emergency Stop engaged — new entries are frozen in PAPER and LIVE (open positions can still be exited).', blockers: ['Emergency Stop engaged'], tone: 'blocked' };
     if (em.selectedMode !== 'LIVE')
       return { state: 'Paper', detail: 'Simulated execution — no real Zerodha orders are placed.', blockers: [], tone: 'paper' };
     switch (em.status) {
@@ -677,7 +677,7 @@ const StartupOrchestrator = ({
               onClick={() => setEmergencyStop(true)}
               disabled={emergencyChanging}
               className="flex items-center gap-2 px-3 py-1.5 bg-red-700/20 hover:bg-red-700/35 text-red-400 border border-red-700/40 text-xs font-bold rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-              title="Immediately halt all LIVE activity. The engine continues running in PAPER."
+              title="Freeze all new entries — PAPER and LIVE, strategy, market-open and manual. Open positions are NOT closed and can still be exited. The engine keeps running; reversible from this panel."
             >
               {emergencyChanging
                 ? <Loader2 size={12} className="animate-spin" />

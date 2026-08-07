@@ -37,6 +37,17 @@ interface StrategySettingsModalProps {
  * "style" and "visibility" tabs are 1-line placeholders in current main — no
  * decomposition needed/applicable (kept inline).
  */
+/** Per-strike override input → payload value.
+ *  '' (or whitespace, or unparseable) → null = inherit the leg value.
+ *  '0' → 0, a real override (for max trades, 0 means UNLIMITED).
+ *  Blank and 0 are deliberately NOT collapsed together. */
+function strikeOverride(raw: string | undefined): number | null {
+  const t = (raw ?? '').trim();
+  if (t === '') return null;
+  const n = parseInt(t, 10);
+  return Number.isNaN(n) ? null : n;
+}
+
 export default function StrategySettingsModal({
   isOpen,
   onClose,
@@ -156,7 +167,13 @@ export default function StrategySettingsModal({
             chart: s.chart,
             index: s.show_index,
             price: String(s.price),
-            atm: idx === 2
+            atm: idx === 2,
+            // null/undefined → '' (inherit). A real 0 must render as "0", not blank,
+            // so compare against null rather than using `|| ''`.
+            shortLots: s.shortLots == null ? '' : String(s.shortLots),
+            longLots: s.longLots == null ? '' : String(s.longLots),
+            shortMaxTrades: s.shortMaxTrades == null ? '' : String(s.shortMaxTrades),
+            longMaxTrades: s.longMaxTrades == null ? '' : String(s.longMaxTrades),
           })));
         }
 
@@ -313,12 +330,21 @@ export default function StrategySettingsModal({
       end_dd: parseInt(endDate.dd),
       end_mm: parseInt(endDate.mm),
       end_yy: parseInt(endDate.yy),
+      // These four override keys MUST be sent on every save. PUT /config replaces
+      // the strikes list wholesale (_deep_merge replaces lists), so omitting them
+      // would silently wipe every per-strike override on any settings save.
+      // '' → null (inherit); '0' → 0, which for max trades legitimately means
+      // unlimited, so never collapse 0 into null.
       strikes: strikes.map(s => ({
         label: `S${s.id}`,
         enabled: s.enabled,
         chart: s.chart,
         show_index: s.index,
-        price: parseFloat(s.price) || 0
+        price: parseFloat(s.price) || 0,
+        shortLots: strikeOverride(s.shortLots),
+        longLots: strikeOverride(s.longLots),
+        shortMaxTrades: strikeOverride(s.shortMaxTrades),
+        longMaxTrades: strikeOverride(s.longMaxTrades),
       })),
       logic: {
         calcMode: calcMode,
@@ -666,6 +692,7 @@ export default function StrategySettingsModal({
               />
 
               <ShortStrategySection
+                strikes={strikes} setStrikes={setStrikes}
                 enableShort={enableShort} setEnableShort={setEnableShort}
                 shortLots={shortLots} setShortLots={setShortLots}
                 shortDays={shortDays} setShortDays={setShortDays}
@@ -687,6 +714,7 @@ export default function StrategySettingsModal({
               />
 
               <LongStrategySection
+                strikes={strikes} setStrikes={setStrikes}
                 enableLong={enableLong} setEnableLong={setEnableLong}
                 longLots={longLots} setLongLots={setLongLots}
                 longDays={longDays} setLongDays={setLongDays}

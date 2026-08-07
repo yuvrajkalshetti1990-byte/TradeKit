@@ -213,11 +213,27 @@ class MtmSupervisor:
             },
         }
 
-    async def _mtm_squareoff_scope(self, scope: str, reason: str) -> dict[str, Any]:
+    async def _mtm_squareoff_scope(
+        self,
+        scope: str,
+        reason: str,
+        *,
+        manual_single_exit_reason: str | None = None,
+        manual_matching_exit_reason: str | None = None,
+        log_event: str = "MTM_HALT_SQUAREOFF",
+    ) -> dict[str, Any]:
         """Square off active PAPER trades for the given scope.
 
         Returns dict: strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial.
         Callers own all scope state mutations (halt_reason, last_squareoff_status, etc.).
+
+        The three keyword-only labelling arguments exist so a NON-MTM caller (the
+        operator's Square Off All) can reuse this machinery without stamping
+        "MTM_*_HALT" onto trades that no MTM rule ever touched. Their defaults
+        reproduce the previous hardcoded strings byte-for-byte, so every existing
+        MTM caller — and every historical row it writes — is unchanged. The strategy
+        branch needs no equivalent: it already records the honest
+        ExitReason.SQUARE_OFF via _mtm_squareoff_strategy_single.
 
         Phase 4D: strategy square-off now goes through _mtm_squareoff_strategy_single,
         which uses ExitReason.SQUARE_OFF and the default CLOSED resolution. Previously
@@ -227,6 +243,8 @@ class MtmSupervisor:
         from db.manual_models import list_manual_trades as _list_from_db
 
         strategy_closed = strategy_failed = manual_closed = manual_skipped = 0
+        _single_reason = manual_single_exit_reason or f"MTM_{scope.upper()}_HALT"
+        _matching_reason = manual_matching_exit_reason or f"MTM_HALT_{reason}"
 
         if scope in ("account", "strategy"):
             active_ids = [
@@ -265,7 +283,7 @@ class MtmSupervisor:
                         trade["manual_trade_id"],
                         ltp,
                         now_iso,
-                        f"MTM_{scope.upper()}_HALT",
+                        _single_reason,
                     )
                     if status == "OK":
                         manual_closed += 1
@@ -298,16 +316,17 @@ class MtmSupervisor:
                     label=trade["label"],
                     direction=trade["direction"],
                     exit_price=ltp,
-                    exit_reason=f"MTM_HALT_{reason}",
+                    exit_reason=_matching_reason,
                 )
                 closed = adapter_result.raw.get("closed_trades", [])
                 manual_closed += len(closed)
 
         is_partial = strategy_failed > 0 or manual_skipped > 0
         logger.warning(
-            "MTM_HALT_SQUAREOFF | index=%s | scope=%s | reason=%s | strategy_closed=%d | strategy_failed=%d"
+            "%s | index=%s | scope=%s | reason=%s | strategy_closed=%d | strategy_failed=%d"
             " | manual_closed=%d | manual_skipped=%d | partial=%s",
-            self._r.index_name, scope, reason, strategy_closed, strategy_failed, manual_closed, manual_skipped, is_partial,
+            log_event, self._r.index_name, scope, reason, strategy_closed, strategy_failed,
+            manual_closed, manual_skipped, is_partial,
         )
         return {
             "strategy_closed": strategy_closed,

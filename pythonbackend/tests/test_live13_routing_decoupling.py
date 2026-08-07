@@ -55,6 +55,9 @@ _ENTRY_KW = dict(label="S3", direction=SimpleNamespace(value="LONG"), signal=Non
 @pytest.mark.asyncio
 async def test_paper_routes_paper_only(monkeypatch):
     monkeypatch.setattr("app.services.execution_orchestrator.get_selected_mode", lambda: "PAPER")
+    # E-Stop now gates PAPER too (it is evaluated above the mode branch), so stub it
+    # explicitly rather than letting this test read real on-disk orchestrator state.
+    monkeypatch.setattr("app.services.execution_orchestrator.is_emergency_stopped", lambda: False)
     paper, live = _RecPaper(), _LiveSend()
     runner = _runner(); runner.paper_execution_adapter = paper
     svc = ExecutionService(runner, live_send_adapter=live)

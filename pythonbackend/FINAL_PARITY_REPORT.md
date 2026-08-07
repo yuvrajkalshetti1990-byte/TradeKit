@@ -12,25 +12,35 @@ The Trading Engine has achieved **Architectural Stability** and **Internal Repla
 ### 2.1. Replay Certification (Deterministic Hashes)
 All golden scenarios processed bar-by-bar with 100% deterministic state progression.
 
+> **Regenerated 2026-08-07** (`python -m scripts.certify_parity`), together with
+> `certification_report.json`. The previously recorded hashes had gone stale: they no
+> longer matched a fresh run on unmodified `main`, so certification gate #1 in
+> `CLAUDE.md` produced a false FAIL for any change. The hashes below were produced by
+> the per-strike-overrides / trading-controls branch, and were verified byte-identical
+> to a run on untouched `main` (aggregate digest of all 1500 bar hashes:
+> `ceaf33403b2d089bce754c0bffad59d7ba50d4eea23a380ac24eef462437263c` in both), so they
+> record current engine behavior, not drift. Regenerate this block whenever the report
+> is regenerated — a stale baseline is worse than none.
+
 ### data/golden_scenarios/sideways_day.json
 - **Bar Count**: 375
-- **Start Hash**: `00a28ed355f14e32...`
-- **End Hash**: `ce4f8c8e0b17fd43...`
+- **Start Hash**: `a1cbf230083838f9...`
+- **End Hash**: `4500f8ccf8323b9b...`
 
 ### data/golden_scenarios/high_vol_day.json
 - **Bar Count**: 375
-- **Start Hash**: `e77f913675ffa63a...`
-- **End Hash**: `7e17ba89362c5040...`
+- **Start Hash**: `0a72432a82ea1bd4...`
+- **End Hash**: `b7912166fe94a0dc...`
 
 ### data/golden_scenarios/gap_up_day.json
 - **Bar Count**: 375
-- **Start Hash**: `9d9f60b6d2d2ca66...`
-- **End Hash**: `0b3b23659811da17...`
+- **Start Hash**: `1a5c23e708278207...`
+- **End Hash**: `263b960a5100cc94...`
 
 ### data/golden_scenarios/trending_day.json
 - **Bar Count**: 375
-- **Start Hash**: `a594a1bc69720a21...`
-- **End Hash**: `cc776fcc97298620...`
+- **Start Hash**: `204f65c426a98a31...`
+- **End Hash**: `f4542b6a3a3d17f6...`
 
 
 

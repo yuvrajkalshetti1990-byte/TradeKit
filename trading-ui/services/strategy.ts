@@ -78,6 +78,11 @@ export const engineAction = (action: string, body?: unknown) =>
 export const startEngine = (body?: unknown) => postJson("/api/v1/strategy/start", body);
 export const stopEngine = (body?: unknown) => postJson("/api/v1/strategy/stop", body);
 
+// Flattens open positions WITHOUT stopping the engine. scope: "ALL" (strategy +
+// manual/QTP) or "STRATEGY". In LIVE this submits real broker exit orders.
+export const squareOffAll = (body: { index: string; scope: string }) =>
+  postJson("/api/v1/strategy/square-off-all", body);
+
 export const saveMtmConfig = (body: unknown) => postJson("/api/v1/mtm/config", body);
 
 export const resetMtm = (index: string, scope: string) =>

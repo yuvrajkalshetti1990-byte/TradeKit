@@ -1,11 +1,16 @@
 'use client';
 
 import React from 'react';
+import PerStrikeOverrides from './PerStrikeOverrides';
+import type { StrikeRow } from './StrikeSelectionSection';
 import type { DaysMap, ExitTimeValue, ScopeMap } from './ShortStrategySection';
 
 // Phase F decomposition (StrategySettingsModal §5 LONG STRATEGY). Pure
 // presentational — all state and handleSave ownership stays in the parent.
 interface Props {
+  // Per-strike overrides live on the shared strikes state (owned by the modal).
+  strikes: StrikeRow[];
+  setStrikes: React.Dispatch<React.SetStateAction<StrikeRow[]>>;
   enableLong: boolean;
   setEnableLong: (v: boolean) => void;
   longLots: string;
@@ -43,6 +48,7 @@ interface Props {
 }
 
 export default function LongStrategySection({
+  strikes, setStrikes,
   enableLong, setEnableLong,
   longLots, setLongLots,
   longDays, setLongDays,
@@ -112,6 +118,15 @@ export default function LongStrategySection({
             className="bg-[#2a2e39] border border-[#3a3e49] rounded px-3 py-1 text-[#d1d4dc] w-24"
           />
         </div>
+
+        {/* Per-strike overrides of the two settings above (S1–S5). */}
+        <PerStrikeOverrides
+          side="long"
+          strikes={strikes}
+          setStrikes={setStrikes}
+          legLots={longLots}
+          legMaxTrades={maxLongTrades}
+        />
 
         {/* Long Start Time & Ignore Logic */}
         <div className="flex items-center gap-3">

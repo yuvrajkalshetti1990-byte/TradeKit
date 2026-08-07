@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from app.strategy.config import resolve_lots
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +253,7 @@ async def run_strategy_cert_dry_run(
 
     # ── Lot/quantity info from config ─────────────────────────────────────────
     cfg      = runner.config
-    lots     = int(cfg.long.lots if is_long else cfg.short.lots)
+    lots     = int(resolve_lots(cfg, label, is_long))
     lot_size = int(cfg.index_config.lot_size)
 
     # ── Build complete Kite-identical payloads ────────────────────────────────

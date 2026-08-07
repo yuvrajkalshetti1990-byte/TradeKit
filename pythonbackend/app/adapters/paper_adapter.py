@@ -34,6 +34,7 @@ from typing import Any
 
 from app.adapters.interfaces import ExecutionAdapter
 from app.adapters.models import CancelResult, Fill, FillType, OrderRequest, OrderResult, OrderStatus
+from app.strategy.config import resolve_lots
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +144,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
             signal_type=stype,
             entry_price=effective_price,
             entry_time=current_time,
-            lots=runner.config.long.lots if is_long else runner.config.short.lots,
+            lots=resolve_lots(runner.config, label, is_long),
             lot_size=runner._index_config.lot_size,
             prev_regime=regime_str,
             execution_score=getattr(strike, "current_execution_score", 100.0),
