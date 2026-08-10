@@ -277,6 +277,16 @@ def align_and_build_straddle(
             "ce_close": ce["close"],
             "pe_open": pe["open"],
             "pe_close": pe["close"],
+            # Fix B — per-leg bar extremes for single-leg (CE_ONLY/PE_ONLY) risk
+            # controls. PURELY ADDITIVE: the synthetic OHLC above is unchanged, and
+            # nothing hashes or persists these — calculate_candle_signature() and
+            # save_candle_snapshot() (db/models.py) read explicit OHLCV keys, and
+            # CANDLE_CLOSE_CHECKSUM picks an explicit key set. Indicators read only
+            # open/high/low/close/volume. No schema change, no migration.
+            "ce_high": ce["high"],
+            "ce_low": ce["low"],
+            "pe_high": pe["high"],
+            "pe_low": pe["low"],
             "is_synthetic": True
         })
 

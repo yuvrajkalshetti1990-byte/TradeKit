@@ -120,14 +120,19 @@ async def test_normal_entry_no_mode_is_str():
     "mode,opt,leg_px", [("CE_ONLY", OptionType.CE, 200.0), ("PE_ONLY", OptionType.PE, 180.0)]
 )
 async def test_opening_entry_instrument(mode, opt, leg_px):
-    """CE/PE opening entry: trade priced at the leg; ep anchor stays combined."""
+    """CE/PE opening entry: trade AND risk anchor both price at the leg."""
     strike = _strike()
     runner = _fake_runner(strike, _config())
     calls = await _run_entry(runner, opening_mode=mode)
     assert calls[0]["option_type"] is opt
     assert calls[0]["effective_price"] == leg_px
-    # THE Option-A invariant: decision anchor untouched by leg selection.
-    assert strike.ep == 380.0
+    # Fix B — SUPERSEDES the Option-A invariant this test used to assert
+    # (`strike.ep == 380.0`, the combined synthetic). The anchor now follows the
+    # instrument actually held, so fixed SL / target / TSL measure that leg's
+    # series instead of the straddle's. Structure break, panic, smart-guard and
+    # signal exits still read the combined close — see test_leg_risk_controls.py.
+    assert strike.ep == leg_px
+    assert strike.active_option_type == opt.value
 
 
 @pytest.mark.asyncio
@@ -143,7 +148,11 @@ async def test_opening_trade_price_override():
     )
     assert calls[0]["option_type"] is OptionType.CE
     assert calls[0]["effective_price"] == 201.35
-    assert strike.ep == 381.0  # anchor = combined override, not the leg price
+    # Fix B — the captured leg LTP now anchors the risk controls too. Previously
+    # this asserted the combined override (381.0); pairing a 201.35 CE position
+    # with a 381.0 stop reference is exactly the hazard Fix B removes.
+    assert strike.ep == 201.35
+    assert strike.active_option_type == "CE"
 
 
 @pytest.mark.asyncio

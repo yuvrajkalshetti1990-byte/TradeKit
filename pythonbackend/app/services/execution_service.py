@@ -210,6 +210,29 @@ class ExecutionService:
                 {"blockers": ["EMERGENCY_STOP"]})
         if not self._is_live():
             return await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        # C6 — single-leg LIVE entries are NOT reconciliation-certified.
+        # docs/BLOCKER_SINGLE_LEG_LIVE_RECONCILIATION.md: _reconcile_with_broker
+        # assumes every strategy position is CE+PE. A CE_ONLY/PE_ONLY position
+        # trips `if not ce_pos or not pe_pos` -> "Broker flat" -> engine resets to
+        # flat while the leg is STILL OPEN at the broker (orphaned live leg, the
+        # 2026-07-16 naked-leg failure class). PR #141 made _build_live_legs able
+        # to emit one leg; nothing then stopped LIVE + CE_ONLY from reaching it.
+        # Fail closed HERE — before _live_entry, therefore before _readiness_ok,
+        # _build_live_legs and any broker submission. ENTRY ONLY: execute_exit is
+        # deliberately NOT guarded, so an already-open single-leg position can
+        # always be flattened. Lift this when reconciliation is leg-aware.
+        _ot = getattr(kwargs.get("option_type"), "value", kwargs.get("option_type"))
+        if _ot in ("CE", "PE"):
+            logger.error(
+                "SR_ENTRY_BLOCKED | reason=SINGLE_LEG_LIVE_NOT_CERTIFIED | "
+                "mode=LIVE | optionType=%s | action=DROP_TRADE", _ot)
+            return self._result(
+                False, "SINGLE_LEG_LIVE_BLOCKED",
+                f"LIVE entry rejected: openingTradeMode {_ot}_ONLY is not "
+                "reconciliation-certified for LIVE execution (single-leg positions "
+                "are mis-reconciled as flat). Use BOTH for LIVE, or run "
+                f"{_ot}_ONLY in PAPER.",
+                {"blockers": ["SINGLE_LEG_LIVE_NOT_CERTIFIED"], "optionType": _ot})
         return await self._live_entry(is_forced_entry=is_forced_entry, **kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────

@@ -45,6 +45,7 @@ class EntryCoordinator:
         guard. No new rollback logic; behavior byte-identical to the original inline
         rejection rollback. Only ever runs on the reject/exception paths — never on the
         happy path — so it does not affect replay parity of accepted entries."""
+        strike.active_option_type = "STR"   # Fix B: back to flat/straddle default
         if is_long:
             strike.lSigLong = 0
             strike.epLong = None
@@ -92,10 +93,15 @@ class EntryCoordinator:
         Opening Trade Mode (docs/IMPL_PLAN_OPENING_TRADE_MODE.md) — ``opening_mode``
         is non-None ONLY for the ignore_logic opening entry (candle reason
         ``*_entry_ignore_logic`` or the tick forced path). It selects the TRADE
-        instrument (STR/CE/PE) and the trade row's entry price. The Pine
-        decision anchors (strike.ep / epLong / hh) ALWAYS stay on the synthetic
-        straddle price — exit/SL/TGT decisions remain on the combined series
-        (audit v2.1 §9 Option A). ``opening_trade_price`` optionally carries the
+        instrument (STR/CE/PE), the trade row's entry price, AND (Fix B) the risk
+        anchors strike.ep / epLong / hh, which are leg-anchored for CE_ONLY /
+        PE_ONLY so fixed SL, target and TSL measure the instrument actually held.
+        SUPERSEDES audit v2.1 §9 Option A, which kept the anchors on the combined
+        synthetic: that paired a leg-priced position with combined-series stops,
+        which can fire in the wrong direction (a PE-only long is short-delta while
+        the straddle is ~delta-neutral). Structure break, panic, smart-guard and
+        signal exits are NOT risk controls and still read the combined synthetic
+        close. STR is unchanged in every respect. ``opening_trade_price`` carries the
         exact captured leg LTP from the tick forced path; when absent the leg
         price resolves from strike state. BOTH/None → byte-identical behavior.
 
@@ -131,8 +137,8 @@ class EntryCoordinator:
         effective_price = override_entry_price if override_entry_price is not None else strike.close
 
         # ── Opening Trade Mode: resolve the TRADE instrument + settlement price ──
-        # Decision anchors (ep/epLong/hh below) keep effective_price (combined
-        # synthetic) — Pine parity. Only the trade row prices at the leg.
+        # trade_entry_price prices the trade row AND (Fix B) seeds the risk anchors
+        # ep/epLong/hh below. For STR it IS effective_price, so nothing moves.
         from app.strategy.config import opening_option_type
         from app.strategy.leg_pricing import resolve_trade_price
         from app.strategy.types import OptionType
@@ -174,17 +180,26 @@ class EntryCoordinator:
             )
             return
 
+        # ── Fix B: risk anchors follow the instrument actually held ─────────────
+        # trade_entry_price IS effective_price for STR, so straddle behavior is
+        # byte-identical; for CE_ONLY/PE_ONLY it is the leg price, and the risk
+        # controls (fixed SL / target / TSL) now measure that same leg's series.
+        # This also makes live state agree with restart rehydration, which already
+        # seeds ep/epLong from the leg-priced trade row (recovery_service).
+        # Structure break / panic / smart-guard / signal exits are unaffected —
+        # they read the combined synthetic close, not these anchors.
+        strike.active_option_type = opt_type.value
         if is_long:
             strike.lSigLong = 2
-            strike.epLong = effective_price
+            strike.epLong = trade_entry_price
             strike.et = current_time
             strike.trig = "BUY-V"
-            strike.hh = effective_price
+            strike.hh = trade_entry_price
             strike.is_long = True
             strike.cnt_long += 1
         else:
             strike.lSig = -1
-            strike.ep = effective_price
+            strike.ep = trade_entry_price
             strike.et = current_time
             strike.trig = signal.trig
             strike.is_long = False

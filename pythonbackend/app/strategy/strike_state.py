@@ -86,6 +86,16 @@ class StrikeState:
     tick_high: float | None = None
     tick_low: float | None = None
 
+    # Fix B — per-leg intra-bar tick extremes. Same lifecycle and None-semantics as
+    # tick_high/tick_low above (reset in daily_reset() and on each new candle). Used
+    # ONLY when the active trade is single-leg (CE_ONLY / PE_ONLY opening trade): a
+    # leg-anchored ep must be compared against that leg's own high/low, never the
+    # combined straddle's. STR trades never read these.
+    ce_tick_high: float | None = None
+    ce_tick_low: float | None = None
+    pe_tick_high: float | None = None
+    pe_tick_low: float | None = None
+
     # Phase 1 tick-freshness gate flag. TRANSIENT / runtime-derived: recomputed every
     # tick by the runner (CE or PE tick older than TICK_TRADE_BLOCK_SEC → True). NOT
     # serialized (intentionally absent from to_dict/from_dict) and reset each new day.
@@ -133,6 +143,22 @@ class StrikeState:
     ce_close: float = 0.0
     pe_close: float = 0.0
 
+    # Fix B — per-leg bar extremes from the current candle (mirrors high/low, which
+    # are the combined straddle's). Sourced from align_and_build_straddle(); 0.0
+    # until the first candle carrying them arrives. Candle-path risk controls for a
+    # single-leg trade read these; STR trades never do.
+    ce_high: float = 0.0
+    ce_low: float = 0.0
+    pe_high: float = 0.0
+    pe_low: float = 0.0
+
+    # Fix B — instrument of the CURRENTLY OPEN trade on this strike. Drives which
+    # price series the risk controls (fixed SL / target / TSL) and current_pnl_points
+    # measure. STR while flat and for every straddle trade, so all pre-Fix-B behavior
+    # is unchanged. Set at entry, cleared on exit/flat/daily reset, persisted so a
+    # restart rebuilds the identical risk anchor.
+    active_option_type: str = "STR"
+
     # Per-strike indicators
     indicators: IndicatorSnapshot = field(default_factory=IndicatorSnapshot)
     prev_indicators: IndicatorSnapshot | None = None
@@ -178,11 +204,21 @@ class StrikeState:
         Running P&L in points (banked + floating).
         Matches Pine's _runPnl calculation in the P&L table.
         """
+        # Fix B: float against the series the position is actually held in. ep/epLong
+        # are leg-anchored for a CE_ONLY/PE_ONLY trade, so pairing them with the
+        # combined close would report a meaningless spread. STR -> self.close,
+        # byte-identical to pre-Fix-B.
+        mark = self.close
+        if self.active_option_type == "CE":
+            mark = self.ce_close
+        elif self.active_option_type == "PE":
+            mark = self.pe_close
+
         run = self.banked
         if self.lSig == -1 and self.ep is not None:
-            run += (self.ep - self.close)
+            run += (self.ep - mark)
         elif self.lSigLong == 2 and self.epLong is not None:
-            run += (self.close - self.epLong)
+            run += (mark - self.epLong)
         return run
 
     def __init__(self, label: StrikeLabel):
@@ -234,6 +270,15 @@ class StrikeState:
         self.prev_indicators = None
         self.tick_high = None
         self.tick_low = None
+        self.ce_tick_high = None
+        self.ce_tick_low = None
+        self.pe_tick_high = None
+        self.pe_tick_low = None
+        self.ce_high = 0.0
+        self.ce_low = 0.0
+        self.pe_high = 0.0
+        self.pe_low = 0.0
+        self.active_option_type = "STR"
         self.tick_stale = False
         self.ce_session_tick_valid = False
         self.pe_session_tick_valid = False
@@ -275,6 +320,10 @@ class StrikeState:
             "dayOpenMismatch": self.day_open_mismatch,
             "ceClose": round(self.ce_close, 2),
             "peClose": round(self.pe_close, 2),
+            # Fix B — persisted so a restart rebuilds the identical risk anchor for a
+            # single-leg position (recovery_service sets ep/epLong from the leg-priced
+            # trade row; without this the series selector would fall back to STR).
+            "activeOptionType": self.active_option_type,
             "currentTradeId": self.current_trade_id,
             "prevOhlc": self.prev_ohlc,
             "indicators": self.indicators.to_dict() if self.indicators else None,
@@ -294,6 +343,8 @@ class StrikeState:
         state.lSigLong = data.get("lSigLong", 0)
         state.ep = data.get("ep")
         state.epLong = data.get("epLong")
+        # Fix B — pre-Fix-B rows have no key; "STR" keeps their behavior unchanged.
+        state.active_option_type = data.get("activeOptionType") or "STR"
         
         if data.get("entryTime"):
             state.et = datetime.fromisoformat(data["entryTime"])
