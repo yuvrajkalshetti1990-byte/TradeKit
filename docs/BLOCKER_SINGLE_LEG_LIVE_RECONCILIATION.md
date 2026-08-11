@@ -90,14 +90,24 @@ reaches it.
       from `trades.option_type` via `legs_of_shape` instead of the hardcoded
       `len(legs) < 2`. `!=` also catches duplicate/extra legs, which `< 2` never could.
       STRADDLE byte-identical; still detect-only.
-- [ ] **Phase 3C** — `zerodha_strategy_cert.py`. NOTE: `CERT_MISSING_LEG` at `:239-247`
-      is currently **dead code**, not a blocker — `:221` calls `_build_live_legs` without
-      `option_type`, so it always defaults to STR and always finds both legs. The real
-      defect is that the cert is **blind**: it reports `executionPathIdentical: True`
-      while certifying a straddle for a `CE_ONLY` config, and the five phase dicts at
-      `:290-322` are hardcoded `{"CE":…, "PE":…}`. False assurance on the exact tool used
-      to authorise LIVE.
+- [x] **Phase 3C** — `zerodha_strategy_cert.py` certifies the shape the config would
+      actually send. It now derives `option_type` from `config.<side>.opening_trade_mode`
+      through the same `opening_option_type` mapper the entry path uses, passes it to
+      `_build_live_legs`, and keys all five phase dicts by the certified legs with
+      `passed = all(...)`. The report states `optionType`, `legsCertified` and
+      `openingTradeMode`, so a passing cert says WHAT passed. `CERT_MISSING_LEG` — which
+      was dead code, since `option_type` was never passed and the builder always produced
+      both legs — now fires when an EXPECTED leg is absent, and a new
+      `CERT_UNEXPECTED_LEG` catches the reverse. An explicit `option_type` argument lets
+      an operator certify the STR signal-entry path while the opening mode is single-leg.
+      STRADDLE byte-identical: the whole LIVE-11A suite passes unmodified.
 - [ ] A supervised LIVE session with `openingTradeMode = CE_ONLY` on one side.
+
+**All four layers now agree on shape** — reconciliation (what exists), exit (what to
+close), the validator (does reality match expectation), certification (is this safe to
+authorise). Each reads the same `position_shape.legs_of_shape`. What remains before the
+guard can be lifted is runtime evidence, not code: the PAPER session, the CLEAN
+reconciliation across a real Zerodha book, and the supervised LIVE session below.
 
 ## Interim operating guidance — ENFORCED IN CODE
 

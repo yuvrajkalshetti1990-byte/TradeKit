@@ -34,6 +34,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 from app.strategy.config import resolve_lots
+from app.strategy.position_shape import legs_of_shape
 
 logger = logging.getLogger(__name__)
 
@@ -185,12 +186,32 @@ def _validate_field_completeness(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _configured_option_type(runner: Any, side: str) -> Any:
+    """The instrument the CONFIGURED opening trade would use for this side.
+
+    C6 Phase 3C — the cert used to certify a CE+PE straddle unconditionally because it
+    never passed ``option_type`` to ``_build_live_legs``. With
+    ``openingTradeMode = CE_ONLY`` configured, production sends ONE leg while the cert
+    reported two and still claimed ``executionPathIdentical`` — false assurance on the
+    exact tool used to authorise LIVE.
+
+    Reads the same field the settings page writes (``config.<side>.opening_trade_mode``)
+    through the same mapper the entry path uses (``config.opening_option_type``), so the
+    cert and production cannot drift. Missing/garbage → STR, matching from_dict's
+    normalise-to-BOTH behaviour.
+    """
+    from app.strategy.config import opening_option_type
+    leg_cfg = getattr(runner.config, "long" if side == "LONG" else "short", None)
+    return opening_option_type(getattr(leg_cfg, "opening_trade_mode", None))
+
+
 async def run_strategy_cert_dry_run(
     *,
     label: str,
     strategy_action: str,
     strategy_side: str,
     runner: Any,
+    option_type: Any = None,
 ) -> dict[str, Any]:
     """Run the certification dry-run for ONE (label, action, side) scenario.
 
@@ -217,9 +238,16 @@ async def run_strategy_cert_dry_run(
 
     svc = ExecutionService(runner)
 
+    # C6 Phase 3C — certify the shape this config would actually send. `option_type`
+    # is an explicit override (an operator can certify the STR signal-entry path even
+    # while openingTradeMode is CE_ONLY); None derives it from config.
+    opt_type = option_type if option_type is not None else _configured_option_type(runner, side)
+    expected_legs = legs_of_shape(opt_type) or ("CE", "PE")
+
     try:
         legs = svc._build_live_legs(
-            label=label, is_long=is_long, intent=intent, time_tag="CERT"
+            label=label, is_long=is_long, intent=intent, time_tag="CERT",
+            option_type=opt_type,
         )
     except ZerodhaResolutionError as exc:
         return {
@@ -236,15 +264,40 @@ async def run_strategy_cert_dry_run(
             "liveBlocked": True,
         }
 
-    ce_leg = next((l for l in legs if l["leg"] == "CE"), None)
-    pe_leg = next((l for l in legs if l["leg"] == "PE"), None)
-
-    if ce_leg is None or pe_leg is None:
+    by_leg: dict[str, dict[str, Any]] = {l["leg"]: l for l in legs}
+    # CERT_MISSING_LEG now means "an EXPECTED leg is absent" — a genuine builder/resolver
+    # failure. It used to compare against a hardcoded CE+PE pair, which (because
+    # option_type was never passed) could not fire at all: the builder always produced
+    # both. A CE_ONLY cert legitimately has no PE leg.
+    missing = [leg for leg in expected_legs if leg not in by_leg]
+    if missing:
         return {
             "error": "CERT_MISSING_LEG",
+            "message": (f"expected legs {list(expected_legs)} for optionType="
+                        f"{getattr(opt_type, 'value', opt_type)}, missing {missing}"),
+            "optionType": getattr(opt_type, "value", opt_type),
+            "expectedLegs": list(expected_legs),
+            "builtLegs": sorted(by_leg),
             "sendOrder": False,
             "liveBlocked": True,
         }
+    # An UNEXPECTED leg is equally a failure: certifying a payload with a leg the
+    # configured shape would never send is the false-assurance defect in reverse.
+    unexpected = [leg for leg in by_leg if leg not in expected_legs]
+    if unexpected:
+        return {
+            "error": "CERT_UNEXPECTED_LEG",
+            "message": (f"builder produced {unexpected} for optionType="
+                        f"{getattr(opt_type, 'value', opt_type)}"),
+            "optionType": getattr(opt_type, "value", opt_type),
+            "expectedLegs": list(expected_legs),
+            "builtLegs": sorted(by_leg),
+            "sendOrder": False,
+            "liveBlocked": True,
+        }
+    # Preserved for report back-compat; None when this shape does not send that leg.
+    ce_leg = by_leg.get("CE")
+    pe_leg = by_leg.get("PE")
 
     # ── Read strike state for price authority validation ─────────────────────
     strike = runner.strikes.get(label)
@@ -256,9 +309,11 @@ async def run_strategy_cert_dry_run(
     lots     = int(resolve_lots(cfg, label, is_long))
     lot_size = int(cfg.index_config.lot_size)
 
-    # ── Build complete Kite-identical payloads ────────────────────────────────
-    ce_payload = _kite_payload(ce_leg, is_long=is_long, intent=intent)
-    pe_payload = _kite_payload(pe_leg, is_long=is_long, intent=intent)
+    # ── Build complete Kite-identical payloads (only for legs this shape sends) ──
+    payloads = {leg: _kite_payload(by_leg[leg], is_long=is_long, intent=intent)
+                for leg in expected_legs}
+    ce_payload = payloads.get("CE")
+    pe_payload = payloads.get("PE")
 
     # ── Resolve full resolver details for report ──────────────────────────────
     from app.adapters.zerodha_resolver import resolve_zerodha_instrument
@@ -279,62 +334,46 @@ async def run_strategy_cert_dry_run(
         except Exception as exc:
             return {"error": str(exc), "resolverUsed": True, "masterSupplied": False}
 
-    resolver_ce = _resolver_detail(ce_leg)
-    resolver_pe = _resolver_detail(pe_leg)
+    resolver_detail = {leg: _resolver_detail(by_leg[leg]) for leg in expected_legs}
+    resolver_ce = resolver_detail.get("CE")
+    resolver_pe = resolver_detail.get("PE")
 
     # ── Run all validation phases ─────────────────────────────────────────────
+    # Every phase is keyed by the legs THIS shape actually sends, and passes only when
+    # all of them pass. For STR that is {"CE","PE"} — byte-identical to pre-3C. For
+    # CE_ONLY/PE_ONLY the absent leg is simply not a key, rather than a hardcoded
+    # sub-dict that would have had to be faked or forced to pass.
     phases: dict[str, Any] = {}
 
+    def _phase(per_leg: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        out = dict(per_leg)
+        out.update(extra)
+        out["passed"] = all(per_leg[leg]["passed"] for leg in expected_legs)
+        return out
+
     # Phase 3 — symbol validation
-    phases["symbolValidation"] = {
-        "CE": _validate_symbol_phase(ce_leg, option_type="CE"),
-        "PE": _validate_symbol_phase(pe_leg, option_type="PE"),
-    }
-    phases["symbolValidation"]["passed"] = (
-        phases["symbolValidation"]["CE"]["passed"]
-        and phases["symbolValidation"]["PE"]["passed"]
-    )
+    phases["symbolValidation"] = _phase(
+        {leg: _validate_symbol_phase(by_leg[leg], option_type=leg) for leg in expected_legs})
 
     # Phase 4 — quantity
-    phases["quantityValidation"] = {
-        "CE": _validate_quantity_phase(ce_leg, lots=lots, lot_size=lot_size),
-        "PE": _validate_quantity_phase(pe_leg, lots=lots, lot_size=lot_size),
-    }
-    phases["quantityValidation"]["passed"] = (
-        phases["quantityValidation"]["CE"]["passed"]
-        and phases["quantityValidation"]["PE"]["passed"]
-    )
+    phases["quantityValidation"] = _phase(
+        {leg: _validate_quantity_phase(by_leg[leg], lots=lots, lot_size=lot_size)
+         for leg in expected_legs})
 
     # Phase 5 — side
-    phases["sideValidation"] = {
-        "CE": _validate_side_phase(ce_leg, expected_txn=expected_txn),
-        "PE": _validate_side_phase(pe_leg, expected_txn=expected_txn),
-        "expectedTxn": expected_txn,
-    }
-    phases["sideValidation"]["passed"] = (
-        phases["sideValidation"]["CE"]["passed"]
-        and phases["sideValidation"]["PE"]["passed"]
-    )
+    phases["sideValidation"] = _phase(
+        {leg: _validate_side_phase(by_leg[leg], expected_txn=expected_txn)
+         for leg in expected_legs},
+        expectedTxn=expected_txn)
 
     # Phase 6 — price authority
-    phases["priceValidation"] = {
-        "CE": _validate_price_phase(ce_leg, ce_close=ce_close, pe_close=pe_close),
-        "PE": _validate_price_phase(pe_leg, ce_close=ce_close, pe_close=pe_close),
-    }
-    phases["priceValidation"]["passed"] = (
-        phases["priceValidation"]["CE"]["passed"]
-        and phases["priceValidation"]["PE"]["passed"]
-    )
+    phases["priceValidation"] = _phase(
+        {leg: _validate_price_phase(by_leg[leg], ce_close=ce_close, pe_close=pe_close)
+         for leg in expected_legs})
 
     # Phase 7 — field completeness
-    phases["fieldCompleteness"] = {
-        "CE": _validate_field_completeness(ce_payload),
-        "PE": _validate_field_completeness(pe_payload),
-    }
-    phases["fieldCompleteness"]["passed"] = (
-        phases["fieldCompleteness"]["CE"]["passed"]
-        and phases["fieldCompleteness"]["PE"]["passed"]
-    )
+    phases["fieldCompleteness"] = _phase(
+        {leg: _validate_field_completeness(payloads[leg]) for leg in expected_legs})
 
     all_phases_passed = all(v["passed"] for v in phases.values())
 
@@ -360,8 +399,23 @@ async def run_strategy_cert_dry_run(
         "liveBlocked":              True,       # INVARIANT — LIVE always blocked
         "executionPathIdentical":   True,       # proof: _build_live_legs() called directly
         "allPhasesPassed":          all_phases_passed,
+        # C6 Phase 3C — say WHAT was certified, not just that it passed. Before this,
+        # a CE_ONLY config produced a two-leg report claiming executionPathIdentical,
+        # so a passing cert told the operator nothing about the payload production
+        # would actually send.
+        "optionType":               getattr(opt_type, "value", opt_type),
+        "legsCertified":            list(expected_legs),
+        "openingTradeMode":         getattr(
+            getattr(runner.config, "long" if side == "LONG" else "short", None),
+            "opening_trade_mode", "BOTH"),
+        "shapeNote": (
+            "openingTradeMode governs the ignore_logic OPENING entry only; every "
+            "normal signal entry is STR. Pass option_type explicitly to certify the "
+            "other path."
+        ),
         "CE_order":                 ce_payload,
         "PE_order":                 pe_payload,
+        "orders":                   payloads,
         "resolver": {
             "CE": resolver_ce,
             "PE": resolver_pe,
