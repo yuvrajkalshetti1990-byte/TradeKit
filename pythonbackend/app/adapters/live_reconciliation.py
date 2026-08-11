@@ -123,6 +123,18 @@ def _prices_match(a: float | None, b: float | None, tol: float) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+def _fmt_legs(legs: dict[str, Any] | None) -> str:
+    """Render a {leg: qty} map for the expectedQty/brokerQty report fields.
+
+    A compact string, not the raw dict: these values land in
+    live_reconciliation_events.expected_qty / broker_qty (declared INTEGER) and in the
+    API payload, so a dict would be a type surprise in both. "-" = flat/none."""
+    if not legs:
+        return "-"
+    return " ".join(f"{leg}={'?' if legs[leg] is None else int(legs[leg])}"
+                    for leg in sorted(legs))
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Project B3 — authoritative strategy-side resolver (precedence hierarchy)
 # ════════════════════════════════════════════════════════════════════════════
@@ -214,6 +226,7 @@ async def reconcile_live_state(
     *,
     price_tolerance: float = 0.0,
     positions_checked: bool = False,
+    expected_positions: list[Any] | None = None,
 ) -> ReconciliationReport:
     """Reconcile DB live_orders/broker_fills vs SIMULATED broker state. Pure report.
 
@@ -222,7 +235,17 @@ async def reconcile_live_state(
     positions"). When True, a local net position with no matching broker position is
     flagged POSITION_LOCAL_ORPHAN (BLOCKING). Default False preserves the legacy
     behaviour where ``[]`` means "positions not fetched" (the CLI's historical call),
-    so no local-orphan is inferred from absent position data."""
+    so no local-orphan is inferred from absent position data.
+
+    ``expected_positions`` (C6 Phase 2): a list of
+    ``app.strategy.position_shape.ExpectedPosition`` — what each OPEN strategy trade
+    should be holding, derived from ``trades.option_type`` + broker-fill truth. When
+    supplied, §4c below additionally answers "is the broker holding the SHAPE this
+    trade opened?", which the per-symbol matrix structurally cannot (it compares fills
+    to positions, and a leg that was never opened has no fills to disagree with).
+    Needed for CE_ONLY / PE_ONLY. **Default None reproduces the pre-C6 report
+    byte-for-byte** — that is the regression gate, and every existing caller relies on
+    it. DETECT ONLY: no adoption, no repair, no gating decision here."""
     # LIVE-20 — reconcile TODAY's broker state against TODAY's runtime only. Prior
     # IST-session rows are history (the broker's live book owns any still-open
     # position); using all-time DB rows made yesterday's unresolved fills net to a
@@ -449,6 +472,66 @@ async def reconcile_live_state(
                     expectedQty=local_net, brokerQty=0,
                     reason="Local fills net to a position but broker reports no position",
                     recommendedAction="Manual: query broker; do NOT auto-close. Resolve before LIVE."))
+
+    # ── 4c) Position-SHAPE reconciliation (C6 Phase 2 — additive, opt-in) ────
+    # The per-symbol matrix above answers "does the broker agree with our fills?".
+    # It cannot answer "is the broker holding the shape this trade opened?", because a
+    # leg that was never opened has no fills to disagree with: a CE_ONLY position and a
+    # STRADDLE that silently lost its PE leg are indistinguishable to §4. That gap is
+    # why single-leg LIVE is blocked (docs/BLOCKER_SINGLE_LEG_LIVE_RECONCILIATION.md).
+    #
+    # Expected shape comes from trades.option_type and expected quantity from
+    # broker-fill truth (live_orders.filled_qty) — never from config, which is
+    # leg-scoped and mutable mid-session (per-strike lots). See position_shape.py.
+    #
+    # DETECT ONLY. Emits into the EXISTING mismatch model, so the persisted status
+    # vocabulary, the per-side attribution below and the submit gate are all unchanged.
+    # expected_positions=None -> this block does not run -> report is byte-identical
+    # to the pre-C6 output.
+    if expected_positions:
+        from app.strategy.position_shape import (
+            SHAPE_CLEAN, SHAPE_QTY_MISMATCH, classify_position,
+        )
+        _pos_by_symbol = {str(_g(p, "broker_symbol")): int(_g(p, "net_qty") or 0)
+                          for p in simulated_positions}
+        for _exp in expected_positions:
+            # Observed legs for THIS trade: the broker's net qty for each symbol the
+            # trade actually submitted. A flat/absent leg is omitted (not zero) so
+            # "broker closed this leg" classifies as MISSING, not a quantity delta.
+            _observed = {
+                _leg: _pos_by_symbol[_sym]
+                for _leg, _sym in (getattr(_exp, "symbols", None) or {}).items()
+                if _sym in _pos_by_symbol and _pos_by_symbol[_sym] != 0
+            }
+            _verdict = classify_position(_exp, _observed, observed_known=positions_checked)
+            if _verdict.verdict == SHAPE_CLEAN:
+                report.matches.append({
+                    "tradeId": _exp.trade_id, "type": "MATCHED_POSITION_SHAPE",
+                    "optionType": _exp.option_type, "strategySide": _exp.strategy_side})
+                continue
+            # Every shape defect is BLOCKING. QUANTITY_MISMATCH included: these positions
+            # are strategy-owned by construction (they came from a strategy trade row), and
+            # a wrong-size strategy leg means the engine's exposure model is wrong. The
+            # per-symbol POSITION_QTY_MISMATCH stays WARN for symbols with no strategy
+            # trade linkage — an operator's own position must not block the strategy.
+            # NOTE: no new dataclass field. Adding one would append it to EVERY existing
+            # mismatch dict via asdict() and break the byte-identical guarantee for the
+            # expected_positions=None path, so trade_id rides in `reason`.
+            _sym_for_side = next(iter((getattr(_exp, "symbols", None) or {}).values()), None)
+            add_mismatch(ReconciliationMismatch(
+                f"SHAPE_{_verdict.verdict}", BLOCKING,
+                brokerSymbol=_sym_for_side,
+                expectedQty=_fmt_legs(_verdict.expected),
+                brokerQty=_fmt_legs(_verdict.observed),
+                reason=(f"trade={_exp.trade_id} [{_exp.strike_label}/{_exp.strategy_side}] "
+                        f"optionType={_exp.option_type}: {_verdict.detail}"),
+                recommendedAction=(
+                    "Manual: verify the position at the broker terminal, then adopt or "
+                    "flatten. Never auto-resolve a shape defect."
+                    if _verdict.verdict != SHAPE_QTY_MISMATCH else
+                    "Manual: reconcile quantity against the broker; adopt broker qty as "
+                    "truth after review."),
+            ))
 
     # ── B2/B3: per-side attribution of BLOCKING mismatches (additive) ────────
     # Detection-only. Each BLOCKING mismatch is attributed to a strategy side by the

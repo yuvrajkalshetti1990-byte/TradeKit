@@ -160,11 +160,26 @@ it blocks new submits if any in-flight / UNKNOWN / reconciliation-required
 4. Do **not** place new orders until both the order scan and position reconciliation
    are CLEAN. Never auto-close a position to "clear" a block — investigate first.
 
-> Note: the PAPER-mode crash-recovery path (`_reconcile_paper_active_trades_on_recovery`)
-> is separate and unaffected. (See the known STOP-2 advisory: the legacy Fyers
-> reconciliation block at `strategy_runner.py:444` is gated on `trading_mode`; it does
-> not delete trades or banked state but can transiently reset `lSig` on an
-> out-of-hours crash restart. Tracked separately; not part of LIVE-7C.)
+> Note: the crash-recovery path (`_reconcile_paper_active_trades_on_recovery`) is
+> separate from the LIVE order scan above and runs on any `CRASH_RECOVERY` startup.
+>
+> **STOP-2 advisory — CLOSED (C6 Phase 2, 2026-08-11).** The legacy Fyers reconciliation
+> block in `StrategyRunner.start()` has been **deleted**. Two corrections to the previous
+> wording of this note, both found by the C6 Phase 2 audit:
+>
+> * It understated the fault. The block read positions from the MARKET-DATA broker, where
+>   no strategy order is ever placed, so it saw an empty book for every strategy symbol
+>   and could reset `lSig` on **any** startup — not only "transiently, out of hours".
+> * The claim that the crash-recovery path was "separate and unaffected" was wrong at the
+>   shipped config. That path's only call site was the `else` of
+>   `if self.config.trading_mode == "live"`, and `tradingMode` **is** `"live"` in
+>   `strategy_config_nifty.json` (it is the DATA mode, orthogonal to `executionMode`). The
+>   Fyers block ran in its place, so the crash-recovery reconciler never executed in
+>   production. It is now hoisted and guarded on `CRASH_RECOVERY` alone.
+>
+> LIVE broker reconciliation is now owned solely by Chain B (Zerodha:
+> `run_position_reconciliation` → `reconcile_live_state` → `live_reconciliation_state`
+> → `is_new_live_submit_blocked`), which is the chain this runbook already documents.
 
 ---
 

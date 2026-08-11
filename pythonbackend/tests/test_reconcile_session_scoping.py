@@ -61,10 +61,14 @@ def _wire(monkeypatch, *, orders, fills, positions):
                                                 "positions": {"net": positions}, "errors": {}}}
     monkeypatch.setattr("app.services.broker_capability_authority.evaluate_trading_capabilities", _eval)
 
-    async def _recon(o, f, p, positions_checked=True):
+    # **kw absorbs additive keyword arguments (C6 Phase 2 added expected_positions).
+    # This stub exists to capture the ORDER/FILL/POSITION scoping, so it must not be a
+    # signature pin — a new kwarg on the real reconciler is not a scoping regression.
+    async def _recon(o, f, p, positions_checked=True, **kw):
         cap["orders"] = [getattr(x, "broker_order_id", None) for x in o]
         cap["fills"] = [getattr(x, "broker_order_id", None) for x in f]
         cap["positions"] = [getattr(x, "broker_symbol", None) for x in p]
+        cap["expected_positions"] = kw.get("expected_positions")
         return types.SimpleNamespace(overallStatus="OK", blockingReasons=[],
                                      to_dict=lambda: {"mismatches": []})
     monkeypatch.setattr("app.adapters.live_reconciliation.reconcile_live_state", _recon)

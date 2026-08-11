@@ -41,10 +41,21 @@ async def reconciliation_status() -> dict[str, Any]:
 
     state = await get_reconciliation_state("ZERODHA", None)
     blocked = await is_live_entry_blocked_by_reconciliation("ZERODHA", None)
+    # `blocking_reasons` is the DECODED list; `blocking_reasons_json` is the raw stored
+    # string. This field used to return the raw JSON string, so clients had to
+    # double-parse. Prefer the decoded list, fall back to the raw value.
+    _reasons = (state or {}).get("blocking_reasons")
+    if _reasons is None:
+        _reasons = (state or {}).get("blocking_reasons_json")
+    # C6 Phase 2 — surface position-SHAPE defects separately from per-symbol net-qty
+    # defects. Same persisted verdict, finer operator diagnosis: "which trade is holding
+    # the wrong shape" is not answerable from a symbol-keyed reason list alone.
+    _shape = [r for r in (_reasons or []) if isinstance(r, str) and r.startswith("SHAPE_")]
     return {"status": "success", "data": {
         "entriesBlocked": blocked,
         "statusValue": (state or {}).get("status"),
-        "blockingReasons": (state or {}).get("blocking_reasons_json"),
+        "blockingReasons": _reasons,
+        "shapeMismatches": _shape,
         "checkedAt": (state or {}).get("checked_at"),
         "freshCleanThisSession": bool(
             state is not None and state.get("status") == RECON_CLEAN

@@ -1,6 +1,11 @@
 # BLOCKER — LIVE broker reconciliation assumes a two-leg position
 
-**Status:** OPEN. Blocks CE_ONLY / PE_ONLY in **LIVE** execution mode.
+**Status:** OPEN — but the reconciliation half is now FIXED. See
+"C6 Phase 2 — what changed" at the bottom. The `SINGLE_LEG_LIVE_BLOCKED` guard
+**remains in force**: three non-reconciliation two-leg assumptions still stand, and the
+guard is not lifted until they are also fixed and a supervised LIVE session certifies it.
+
+**Blocks CE_ONLY / PE_ONLY in **LIVE** execution mode.**
 **Raised by:** anchor-consumption audit for Fix B (`ep` / `epLong` / `hh` / `ll`), 2026-08-10.
 **Deliberately NOT fixed in Fix B** — recorded here as a separate follow-up per operator instruction.
 **Does not affect:** PAPER mode, or STRADDLE (`openingTradeMode = BOTH`) in any mode.
@@ -59,11 +64,31 @@ reaches it.
 
 ## Required before CE_ONLY / PE_ONLY runs LIVE
 
-- [ ] Make flat-detection leg-aware: a CE_ONLY position checks `ce_pos` only; PE_ONLY checks `pe_pos` only.
-- [ ] Set `strike.ep` / `epLong` from the **held leg's** average for a single-leg position.
-- [ ] Set `strike.active_option_type` on every adoption path, so the risk series survives reconciliation as it now survives restart.
-- [ ] Support adopting a broker-held single-leg position, or fail **closed** and loudly rather than silently resetting to flat.
-- [ ] Extend `tests/test_leg_risk_controls.py` with reconciliation cases for all three modes.
+- [x] Make flat-detection leg-aware — **resolved by deletion.** The whole Fyers block is
+      gone (it read the wrong broker entirely); shape awareness lives in Chain B.
+- [x] Set `strike.ep` / `epLong` from the held leg's average — **moot.** Nothing writes
+      anchors from broker state any more; `ep`/`epLong` are owned solely by the entry
+      path and by restart rehydration from the trade row (`recovery_service.py:316`).
+- [x] Set `strike.active_option_type` on every adoption path — **moot.** The phantom
+      adoption path that bypassed it no longer exists.
+- [x] Fail **closed** rather than silently resetting to flat — shape defects are BLOCKING
+      mismatches; `UNKNOWN` (unfetched book, unestablished qty) is also blocking. Nothing
+      auto-repairs, nothing auto-adopts.
+- [x] Reconciliation test coverage for all three modes — `tests/test_c6_shape_reconciliation.py`
+      (30 tests) and `tests/test_position_shape.py` (42 tests). Placed there rather than
+      in `test_leg_risk_controls.py`: that file owns risk anchors, this owns reconciliation.
+
+### Still required — the guard stays until ALL of these are done
+
+- [ ] `execution_consistency_validator.py:75-77` — `if len(legs) < 2: raise`. A single-leg
+      LIVE entry always trips it (detect-only, but it stamps `consistencyOk=False`).
+      Pinned by `test_live24_execution_consistency.py:241`.
+- [ ] `zerodha_strategy_cert.py:239-247` — `CERT_MISSING_LEG` / `liveBlocked` for any
+      single-leg action; phases at `:290-322` are keyed `{"CE":…, "PE":…}`.
+- [ ] `execution_service.py:1020-1026` — `_live_exit` falls back to CE+PE when the trade
+      is absent from `active_trades`; for a single-leg position that submits a phantom
+      opposite leg. Unreachable while entries are blocked; must be fixed before they are not.
+- [ ] A supervised LIVE session with `openingTradeMode = CE_ONLY` on one side.
 
 ## Interim operating guidance — ENFORCED IN CODE
 
@@ -94,3 +119,57 @@ guard and the reconciliation defect are two halves of the same contract.
 
 Related: `docs/AUDIT_SINGLE_LEG_STRIKE_SELECTION.md`,
 `docs/IMPL_PLAN_OPENING_TRADE_MODE.md`, CLAUDE.md §13 (broker/LIVE rules).
+
+---
+
+## C6 Phase 2 — what changed (2026-08-11)
+
+The audit found the defect was worse, and differently shaped, than described above.
+
+**There were two reconcilers, not one.**
+
+* **Chain A** — `strategy_runner.py:419-484`, inline in `start()` (there was never a
+  function called `_reconcile_with_broker`; the name lived only in comments). It read
+  positions from the **market-data broker**, where no strategy order is ever placed. Its
+  symbol→position map was therefore empty for every strategy symbol on every start, so
+  `not ce_pos or not pe_pos` read "Broker flat" for **straddles too** — the failure it
+  existed to prevent was one it could cause. It persisted no verdict and gated nothing.
+  Its flat→SHORT "adoption" wrote `lSig`/`ep` with no `trade_id`, no trade row and no
+  `active_trades` entry. **RETIRED — deleted, not repaired.**
+* **Chain B** — `live_reconciliation.py` + `live_lifecycle_runtime.py`, against the
+  Zerodha execution account, comparing broker net-qty per symbol to `broker_fills`
+  truth, persisting a verdict that actually gates submits. Already **fully leg-agnostic**
+  — it never paired CE with PE. **Now the sole LIVE reconciliation authority.**
+
+**Chain B's real gap was different** and is what Phase 2 closed: it compared fills to
+positions, which answers "does the broker agree with our fills?" but not "is the broker
+holding the shape this trade opened?" — a leg that was never opened has no fills to
+disagree with. New `app/strategy/position_shape.py` supplies that comparison, fed by an
+expected-shape ledger built from `trades.option_type` + `live_orders.filled_qty`.
+
+**Two pre-existing defects were fixed as a side effect:**
+
+1. Chain A queried the wrong broker (above).
+2. `_reconcile_paper_active_trades_on_recovery` was **unreachable in production**. Its
+   only call site sat in the `else` of `if self.config.trading_mode == "live"`, and the
+   shipped config is `tradingMode: "live"` — that field is the DATA mode (live|paper|
+   replay), orthogonal to `executionMode`. Chain A ran in its place. Now hoisted and
+   guarded on `CRASH_RECOVERY` alone.
+
+**Verdict vocabulary:** no new status enum. The seven states are mismatch *types*
+(`SHAPE_MISSING_EXPECTED_LEG`, `SHAPE_UNEXPECTED_LEG`, `SHAPE_WRONG_POSITION_SHAPE`,
+`SHAPE_QUANTITY_MISMATCH`, `SHAPE_UNKNOWN`) rolling up into the four existing persisted
+statuses. `MANUAL_INTERVENTION_REQUIRED` stays where it was — a transport fact
+(creds/fetch failure), not a shape fact. **No DB change.**
+
+**Expected quantity comes from broker-fill truth, never config.** `resolve_lots` is
+leg-scoped and mutable mid-session (per-strike lots, `bb888e4`); re-deriving an open
+position's size from it would fabricate a `QUANTITY_MISMATCH` the moment an operator
+edits a lot override. Pinned by `test_config_lot_change_cannot_move_the_expectation`.
+
+**Severity:** `SHAPE_QUANTITY_MISMATCH` is **BLOCKING** (these positions are
+strategy-owned by construction). The per-symbol `POSITION_QTY_MISMATCH` keeps its
+**WARN** severity for symbols with no strategy linkage — an operator's own position must
+not block the strategy.
+
+**Detect only.** Nothing adopts, repairs or flattens.
