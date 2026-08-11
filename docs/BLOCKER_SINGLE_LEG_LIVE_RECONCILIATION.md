@@ -80,14 +80,23 @@ reaches it.
 
 ### Still required — the guard stays until ALL of these are done
 
-- [ ] `execution_consistency_validator.py:75-77` — `if len(legs) < 2: raise`. A single-leg
-      LIVE entry always trips it (detect-only, but it stamps `consistencyOk=False`).
-      Pinned by `test_live24_execution_consistency.py:241`.
-- [ ] `zerodha_strategy_cert.py:239-247` — `CERT_MISSING_LEG` / `liveBlocked` for any
-      single-leg action; phases at `:290-322` are keyed `{"CE":…, "PE":…}`.
-- [ ] `execution_service.py:1020-1026` — `_live_exit` falls back to CE+PE when the trade
-      is absent from `active_trades`; for a single-leg position that submits a phantom
-      opposite leg. Unreachable while entries are blocked; must be fixed before they are not.
+- [x] **Phase 3A** — `_live_exit` no longer falls back to CE+PE when the trade is absent
+      from `active_trades`. The exit leg set is derived from that trade's ENTRY rows in
+      `live_orders` (`position_shape.resolve_exit_leg_set`), falls back to
+      `trades.option_type`, and REFUSES (`EXIT_SHAPE_UNKNOWN`, runbook §7) rather than
+      guessing a straddle. The PAPER twin — `resolve_exit_price` settling a leg at the
+      COMBINED close — is fixed with the same shape hint.
+- [x] **Phase 3B** — `execution_consistency_validator.py` expected leg count is derived
+      from `trades.option_type` via `legs_of_shape` instead of the hardcoded
+      `len(legs) < 2`. `!=` also catches duplicate/extra legs, which `< 2` never could.
+      STRADDLE byte-identical; still detect-only.
+- [ ] **Phase 3C** — `zerodha_strategy_cert.py`. NOTE: `CERT_MISSING_LEG` at `:239-247`
+      is currently **dead code**, not a blocker — `:221` calls `_build_live_legs` without
+      `option_type`, so it always defaults to STR and always finds both legs. The real
+      defect is that the cert is **blind**: it reports `executionPathIdentical: True`
+      while certifying a straddle for a `CE_ONLY` config, and the five phase dicts at
+      `:290-322` are hardcoded `{"CE":…, "PE":…}`. False assurance on the exact tool used
+      to authorise LIVE.
 - [ ] A supervised LIVE session with `openingTradeMode = CE_ONLY` on one side.
 
 ## Interim operating guidance — ENFORCED IN CODE

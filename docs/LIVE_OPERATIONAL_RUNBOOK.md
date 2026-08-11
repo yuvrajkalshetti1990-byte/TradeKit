@@ -276,6 +276,48 @@ then re-run reconciliation (§6) so DB and broker agree and the verdict is re-re
 
 ---
 
+## 7. `EXIT_SHAPE_UNKNOWN` — a LIVE exit was refused (C6 Phase 3A)
+
+**What it means.** The engine could not PROVE which legs the position holds, so it
+refused to build exit orders rather than guess.
+
+An exit's leg set is derived from that trade's own ENTRY rows in `live_orders`
+(broker-fill truth — the same source the exit quantity has always used). If those are
+absent it falls back to `trades.option_type`. `EXIT_SHAPE_UNKNOWN` means **neither**
+resolved, i.e. nothing on record shows this trade ever opened anything.
+
+**Why it is not a trap.** Any genuinely open leg has entry rows in `live_orders` and
+resolves normally. This code fires only when there is nothing demonstrably open to
+close. The behaviour it replaced was worse: an unresolvable shape defaulted to a
+CE+PE straddle, and the leg that was never opened got sized from config and sent as a
+marketable LIMIT — opening a brand-new position (a **naked short** when exiting a
+long) that the engine could not see, exit or MTM, while its fill silently inflated
+`trades.exit_price`.
+
+**Log lines.** `LIVE_EXIT_SHAPE_UNRESOLVED` (resolution failed, in `_live_exit`) then
+`LIVE_EXIT_SHAPE_UNKNOWN` (the refusal, in `_live_two_leg`, after the readiness gate).
+No order is constructed or sent.
+
+**Operator procedure:**
+1. Do **not** retry the exit — it will refuse again, deterministically.
+2. Establish whether a real position exists: `python3 scripts/live_reconcile.py --positions`.
+   A genuine holding shows up as `BROKER_POSITION_DB_MISSING` or a shape mismatch (§6).
+3. If the broker **is** flat, the engine's runtime state is stale. Reconcile and record
+   the verdict (§6); no broker action is needed.
+4. If the broker **is** holding a position, square it off **manually via the broker
+   terminal** (§5/§6) and then reconcile. Never hand-craft an exit to "clear" this —
+   the whole point is that the correct leg set is unknown.
+5. Record what the entry-order gap was. A LIVE position with no `live_orders` entry
+   rows is itself a defect worth an RCA.
+
+**Related codes on the same path:** `LIVE_EXIT_SHAPE_DISAGREEMENT` (entry orders and
+the trade record disagree — the broker's legs win, exit proceeds, investigate after)
+and `LIVE_EXIT_LEGS_FROM_TRADE_ROW` (no entry rows; the leg set came from the trade
+record — exit proceeds, and the quantity is a config recompute rather than fill truth).
+Both are warnings, not refusals.
+
+---
+
 ## Quick reference — what blocks a LIVE submit
 
 A submit reaches the broker only if ALL pass (any one blocks, fail-closed):
@@ -289,3 +331,8 @@ A submit reaches the broker only if ALL pass (any one blocks, fail-closed):
 5. No duplicate (per correlation/instrument)
 6. Valid order shape + correlation id
 7. Send adapter itself enabled (hard-disabled today)
+
+**EXITS additionally require a provable leg set** (C6 Phase 3A, §7): entry orders on
+record, or a resolvable `trades.option_type`. Exits are otherwise deliberately NOT
+gated by reconciliation or entry-grade readiness — an open position must always be
+flattenable.
