@@ -545,14 +545,21 @@ class ExecutionService:
     def _build_live_legs(self, *, label, is_long: bool, intent: str,
                          time_tag: Any, execution_id: str | None = None,
                          exit_qty_by_leg: dict[str, int] | None = None,
-                         option_type: Any = None) -> list[dict[str, Any]]:
+                         option_type: Any = None,
+                         leg_set: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
         """Order-leg list for one strategy action. Default (STR/None): the classic
         two-leg (CE, PE) straddle — byte-identical to pre-feature behavior.
         Opening Trade Mode: option_type CE/PE builds a SINGLE leg (the opening
         trade's instrument); a group of one is valid under the group-aware gate.
         ENTRY side = BUY(long)/SELL(short); EXIT side = opposite. Per-leg LIMIT
         price = that leg's live LTP (ce_close / pe_close) — NEVER the synthetic
-        straddle close. Raises on resolver failure."""
+        straddle close. Raises on resolver failure.
+
+        C6 Phase 3 — ``leg_set`` (explicit ("CE",)/("PE",)/("CE","PE")) takes precedence
+        over ``option_type`` and is how the EXIT path passes a leg set it has PROVEN
+        from broker orders (see ``_live_exit``). ``option_type`` remains the ENTRY
+        path's convenience form and is mapped through the same single authority,
+        ``position_shape.legs_of_shape`` — leg selection no longer lives here."""
         strike = self._runner.strikes.get(label)
         strike_price = float(getattr(strike, "strike_price", 0) or 0)
         if strike_price <= 0:
@@ -573,14 +580,26 @@ class ExecutionService:
         is_exit = str(intent).upper() == "EXIT"
         # Opening Trade Mode: leg selection by instrument. STR/None → CE+PE pair
         # (unchanged); CE/PE → single leg. group_id/correlation_id shapes unchanged.
-        from app.strategy.types import OptionType
-        _ot = option_type if isinstance(option_type, OptionType) else OptionType.STR
-        _pairs = [("CE", getattr(strike, "ce_close", None)),
-                  ("PE", getattr(strike, "pe_close", None))]
-        if _ot is OptionType.CE:
-            _pairs = _pairs[:1]
-        elif _ot is OptionType.PE:
-            _pairs = _pairs[1:]
+        # C6 Phase 3 — the selection itself is owned by position_shape.legs_of_shape,
+        # the same authority reconciliation uses. An explicit leg_set (EXIT, proven
+        # from broker orders) wins; otherwise option_type is mapped through it. An
+        # UNRESOLVABLE option_type still yields the classic CE+PE pair, preserving the
+        # pre-feature default for STR/None/legacy callers byte-for-byte.
+        from app.strategy.position_shape import legs_of_shape
+        _price_of = {"CE": getattr(strike, "ce_close", None),
+                     "PE": getattr(strike, "pe_close", None)}
+        if leg_set is not None:
+            # An EXPLICIT empty leg set is a caller bug, never "build the default pair".
+            # _live_two_leg refuses an unresolvable exit before reaching here; this is
+            # the defence-in-depth so a future direct caller cannot silently turn
+            # "I don't know what to close" into a straddle.
+            if not leg_set:
+                raise ValueError("EMPTY_LEG_SET: refusing to build legs for an "
+                                 "unresolved position shape")
+            _legs = tuple(leg_set)
+        else:
+            _legs = legs_of_shape(option_type) or ("CE", "PE")
+        _pairs = [(leg, _price_of[leg]) for leg in _legs if leg in _price_of]
         legs = []
         for leg, price in _pairs:
             ref = self._resolve_instrument(leg, strike_price)
@@ -705,7 +724,8 @@ class ExecutionService:
     async def _live_two_leg(self, *, label, is_long: bool, intent: str, time_tag: Any,
                             is_forced_entry: bool = False, execution_id: str | None = None,
                             exit_qty_by_leg: dict[str, int] | None = None,
-                            option_type: Any = None) -> Any:
+                            option_type: Any = None,
+                            leg_set: tuple[str, ...] | None = None) -> Any:
         """Shared LIVE entry/exit: readiness gate → build two legs (fail closed on
         resolver error) → submit both → success only if BOTH sent; else fail-closed
         partial policy. submit is NOT a fill (broker-confirmed lifecycle via recon).
@@ -730,6 +750,26 @@ class ExecutionService:
             return self._result(False, "LIVE_NOT_READY",
                                 "StrategyRunner LIVE not ready: " + ",".join(blockers),
                                 {"blockers": blockers})
+        # C6 Phase 3 — an EXIT must PROVE which legs it is closing before building any.
+        # `leg_set` is None for ENTRY (option_type drives selection) and a resolved
+        # tuple for EXIT; an EMPTY tuple means neither this trade's entry orders nor
+        # the trade record could establish the shape. Refuse rather than guess a
+        # straddle and submit a leg the position never opened (see _live_exit).
+        # Deliberately placed AFTER the readiness gate: readiness is the older and
+        # broader contract ("LIVE is not permitted right now"), and inverting the two
+        # would change which blocker an operator sees when both apply.
+        if leg_set is not None and not leg_set:
+            logger.error(
+                "LIVE_EXIT_SHAPE_UNKNOWN | label=%s — no ENTRY live_orders and no "
+                "active-trade shape; refusing to build exit legs (would have to guess). "
+                "Reconcile (Chain B), then square off via the broker terminal if the "
+                "position is real.", getattr(label, "value", label))
+            await self._emit(execution_id, "EXIT_BLOCKED", {"reason": "EXIT_SHAPE_UNKNOWN"})
+            return self._result(
+                False, "EXIT_SHAPE_UNKNOWN",
+                "LIVE exit rejected: cannot prove which legs this position holds "
+                "(no entry orders on record). Reconcile before exiting.",
+                {"blockers": ["EXIT_SHAPE_UNKNOWN"]})
         # LIVE-24 (24C): readiness passed → READY (entry only; exit has its own path).
         if str(intent).upper() != "EXIT":
             await self._emit(execution_id, "READY", {"forced": is_forced_entry})
@@ -739,7 +779,7 @@ class ExecutionService:
             legs = self._build_live_legs(label=label, is_long=is_long, intent=intent,
                                          time_tag=time_tag, execution_id=execution_id,
                                          exit_qty_by_leg=exit_qty_by_leg,
-                                         option_type=option_type)
+                                         option_type=option_type, leg_set=leg_set)
         except ZerodhaResolutionError as exc:
             logger.error("LIVE_%s_SYMBOL_UNRESOLVED | reason=%s — fail closed, no order built",
                          intent, exc)
@@ -1012,18 +1052,54 @@ class ExecutionService:
         # (see _build_live_legs). opening side = BUY for a long, SELL for a short.
         opening_side = "BUY" if entry_is_long else "SELL"
         exit_qty_by_leg = await self._opened_qty_by_leg(trade_id, opening_side=opening_side)
-        # Opening Trade Mode: exit legs mirror the trade's instrument (a CE-only
-        # opening trade exits ONE leg). STR/legacy/None → classic CE+PE pair.
-        # Defensive getattr chain: an exit must NEVER fail on this lookup — a
-        # missing runner.state / unknown trade falls back to the pre-feature
-        # two-leg behavior (and keeps fake-runner test harnesses working).
+        # ── C6 Phase 3 — the exit leg set is PROVEN, never guessed ───────────────
+        # Previously this read option_type off the in-memory active_trades entry and
+        # fell back to OptionType.STR when the trade was not found. That fallback
+        # could build a leg the position never opened: exit_qty_by_leg has no entry
+        # for it, so the qty fell through to the config recompute
+        # (EXIT_QTY_FALLBACK_RECOMPUTE) and a full-size marketable-LIMIT order was
+        # sent for an instrument we did not hold. Exiting a SHORT that way opens a
+        # new long; exiting a LONG opens a NAKED SHORT — engine-invisible either way,
+        # with the phantom leg's fill silently inflating trade.exit_price in
+        # live_fill_bridge._book_live_close.
+        #
+        # exit_qty_by_leg already carries the answer: it is built from THIS trade's
+        # ENTRY rows in live_orders. The quantity was always taken from it ("close
+        # exactly what was opened"); now the leg set is too, via the same authority
+        # reconciliation uses. The trade row is only a fallback, and disagreement is
+        # loud rather than silent.
+        from app.strategy.position_shape import (
+            EXIT_SRC_OVERRIDE, EXIT_SRC_TRADE_ROW, resolve_exit_leg_set,
+        )
         _trades = getattr(getattr(self._runner, "state", None), "active_trades", None) or []
         _trade = next((t for t in _trades if t.trade_id == trade_id), None)
+        leg_set, leg_src = resolve_exit_leg_set(
+            opened_legs=exit_qty_by_leg,
+            trade_option_type=getattr(_trade, "option_type", None))
+        # An empty leg_set is NOT rejected here — it is carried into _live_two_leg and
+        # refused there, AFTER the readiness gate, so readiness keeps its precedence as
+        # the blocker an operator sees. Nothing is built or sent either way.
+        if not leg_set:
+            logger.error(
+                "LIVE_EXIT_SHAPE_UNRESOLVED | trade=%s | label=%s — no ENTRY live_orders "
+                "and no active-trade shape; the exit will be refused rather than guess "
+                "a straddle.", trade_id, getattr(label, "value", label))
+        elif leg_src == EXIT_SRC_OVERRIDE:
+            logger.error(
+                "LIVE_EXIT_SHAPE_DISAGREEMENT | trade=%s | brokerOrders=%s | tradeRow=%s "
+                "— closing the legs actually opened at the broker",
+                trade_id, sorted(exit_qty_by_leg),
+                getattr(getattr(_trade, "option_type", None), "value", None))
+        elif leg_src == EXIT_SRC_TRADE_ROW:
+            logger.warning(
+                "LIVE_EXIT_LEGS_FROM_TRADE_ROW | trade=%s | legs=%s — no ENTRY "
+                "live_orders rows; leg set taken from the trade record",
+                trade_id, list(leg_set))
         leg_result = await self._live_two_leg(label=label, is_long=entry_is_long,
                                               intent="EXIT", time_tag=kwargs.get("exit_time"),
                                               execution_id=execution_id,
                                               exit_qty_by_leg=exit_qty_by_leg,
-                                              option_type=getattr(_trade, "option_type", None))
+                                              leg_set=leg_set)
         if not getattr(leg_result, "accepted", False):
             return leg_result
         await self._link_legs_to_trade(leg_result.raw.get("legs", []), trade_id)

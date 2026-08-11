@@ -406,8 +406,8 @@ async def test_exit_legacy_null_execution_id_proceeds(db_ready, monkeypatch):
     await _insert_trade_row("TLEG")  # no execution_id stamped
     # 2026-07-14 P0 — a LIVE exit needs a real entry to close (phantom-exit guard).
     from tests.live_entry_seed import seed_live_entry
-    await seed_live_entry("NSE:NIFTYCE", exit_side="BUY")
-    await seed_live_entry("NSE:NIFTYPE", exit_side="BUY")
+    await seed_live_entry("NSE:NIFTYCE", exit_side="BUY", trade_id="TLEG")
+    await seed_live_entry("NSE:NIFTYPE", exit_side="BUY", trade_id="TLEG")
     svc = _service(_PaperAdapter(), _AckAdapter(), monkeypatch)
     res = await svc._live_exit(label="S3", trade_id="TLEG",
                                exit_time="1011", exit_reason="LEGACY_EXIT")
