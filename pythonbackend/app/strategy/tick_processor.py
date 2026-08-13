@@ -26,6 +26,7 @@ from datetime import datetime
 from typing import Any
 
 from app.strategy.exit_engine import check_short_exit, check_long_exit
+from app.strategy.leg_pricing import resolve_risk_ohlc
 from app.strategy.market_open_entry_service import MarketOpenEntryService
 from app.strategy.runner_policy import (
     TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
@@ -476,6 +477,19 @@ class TickProcessor:
                 strike.tick_high = tick_price
             if strike.tick_low is None or tick_price < strike.tick_low:
                 strike.tick_low = tick_price
+            # Fix B — same running-extreme tracking per leg, for single-leg
+            # (CE_ONLY/PE_ONLY) risk controls. Identical None-semantics and reset
+            # lifecycle as the combined pair above. STR trades never read these.
+            if ce_ltp > 0:
+                if strike.ce_tick_high is None or ce_ltp > strike.ce_tick_high:
+                    strike.ce_tick_high = ce_ltp
+                if strike.ce_tick_low is None or ce_ltp < strike.ce_tick_low:
+                    strike.ce_tick_low = ce_ltp
+            if pe_ltp > 0:
+                if strike.pe_tick_high is None or pe_ltp > strike.pe_tick_high:
+                    strike.pe_tick_high = pe_ltp
+                if strike.pe_tick_low is None or pe_ltp < strike.pe_tick_low:
+                    strike.pe_tick_low = pe_ltp
             if was_first_quote:
                 logger.info(f"TICK_FIRST_QUOTE_RECEIVED | strike={label.value} | ltp={tick_price:.2f}")
 
@@ -512,6 +526,39 @@ class TickProcessor:
 
             bar = self._r._build_bar_data(strike, label)
 
+            # ── Fix A: are bar.ema/vwma/vwap from a CURRENT-session bar? ──────────
+            # _build_bar_data serves the last COMPLETED candle's indicators. Between
+            # 09:15:00 and the first current-session bar close (09:18) that candle is
+            # the PREVIOUS session's, so the overlays describe a different session's
+            # price level (VWAP session-resets only when a new-session bar is
+            # processed — incremental_engine.py:133). Overlay-derived exits are
+            # suppressed until then; price-derived exits are unaffected.
+            # NOT day_open_confirmed: prod 2026-08-10 had confirmed=True at 09:15:03
+            # from a 1-min REST candle, so it is not a proxy for "a 3-min bar closed".
+            _buf = self._r._strike_buffers.get(label) or []
+            _overlays_current = bool(
+                _buf and str(_buf[-1].get("date", ""))[:10]
+                == now.astimezone(MARKET_TZ).strftime("%Y-%m-%d")
+            )
+
+            # ── Fix B: risk series for this strike's open position ───────────────
+            # Fixed SL / target / TSL measure the instrument actually held. STR (and
+            # every flat strike) -> the combined tick series, byte-identical to
+            # pre-Fix-B. The `or <ltp>` fallbacks mirror the existing combined pair
+            # (unreachable in practice — options always have positive prices).
+            _risk_close, _risk_high, _risk_low = resolve_risk_ohlc(
+                strike.active_option_type,
+                combined=(tick_price,
+                          strike.tick_high or tick_price,
+                          strike.tick_low or tick_price),
+                ce=(ce_ltp,
+                    strike.ce_tick_high or ce_ltp,
+                    strike.ce_tick_low or ce_ltp),
+                pe=(pe_ltp,
+                    strike.pe_tick_high or pe_ltp,
+                    strike.pe_tick_low or pe_ltp),
+            )
+
             # --- Tick Exit: Short ---
             if strike.has_short:
                 exit_result, new_ll, new_sl_safe = check_short_exit(
@@ -537,6 +584,8 @@ class TickProcessor:
                     hard_exit_min=self._r.config.short.time_exit_minute,
                     current_time=now,
                     buy_cond=False,  # signal-based exit stays candle-only
+                    overlays_current_session=_overlays_current,
+                    risk_close=_risk_close, risk_high=_risk_high, risk_low=_risk_low,
                 )
                 strike.ll = new_ll
                 strike.sl_safe = new_sl_safe
@@ -600,6 +649,8 @@ class TickProcessor:
                     hard_exit_min=self._r.config.long.time_exit_minute,
                     current_time=now,
                     panic_long=False,  # signal-based, stays candle-only
+                    overlays_current_session=_overlays_current,
+                    risk_close=_risk_close, risk_high=_risk_high, risk_low=_risk_low,
                 )
                 strike.hh = new_hh
                 _tsl_long_active = (

@@ -28,6 +28,7 @@ from app.strategy.data_engine import fetch_all_strikes, _is_on_grid
 from app.strategy.entry_engine import can_enter_short, can_enter_long, is_in_session, can_long_start, can_short_start
 from app.strategy.exit_engine import check_short_exit, check_long_exit
 from app.strategy.hashing import compute_execution_hash, get_strategy_state_snapshot
+from app.strategy.leg_pricing import resolve_risk_ohlc
 from app.strategy.signal_engine import proc_signal, BarData
 from app.strategy.strike_state import StrikeState
 from app.strategy.trade_state import ensure_daily_counters, update_floating_pnl
@@ -90,6 +91,10 @@ class BarProcessor:
                 candle_snap[_lbl] = {
                     "open": _fin["open"], "high": _fin["high"], "low": _fin["low"],
                     "close": _fin["close"], "ce_close": _fin["ce_close"], "pe_close": _fin["pe_close"],
+                    # Fix B — leg extremes travel with the candle-authority snapshot so
+                    # the candle exit path never mixes a leg ep with combined H/L.
+                    "ce_high": _fin.get("ce_high", 0.0), "ce_low": _fin.get("ce_low", 0.0),
+                    "pe_high": _fin.get("pe_high", 0.0), "pe_low": _fin.get("pe_low", 0.0),
                 }
             elif _s is not None:
                 # CANDLE_MISS / no finalized record this bar: fall back to current strike fields
@@ -97,11 +102,18 @@ class BarProcessor:
                 candle_snap[_lbl] = {
                     "open": _s.open, "high": _s.high, "low": _s.low,
                     "close": _s.close, "ce_close": _s.ce_close, "pe_close": _s.pe_close,
+                    "ce_high": _s.ce_high, "ce_low": _s.ce_low,
+                    "pe_high": _s.pe_high, "pe_low": _s.pe_low,
                 }
 
         # Phase 2A (D3): candle-close checksum for live-vs-replay log diffing — log-only.
+        # Fix B: pinned to the ORIGINAL six OHLC keys. candle_snap now also carries the
+        # per-leg extremes, and spreading the whole dict would silently change every
+        # checksum and break diffing against pre-Fix-B logs. The explicit key list also
+        # makes the checksum immune to any future additive key.
+        _CHECKSUM_KEYS = ("open", "high", "low", "close", "ce_close", "pe_close")
         logger.info("CANDLE_CLOSE_CHECKSUM | ts=%s | %s", _snap_iso, " ".join(
-            f"{_l.value}={hashlib.sha256(json.dumps({'ts': _snap_iso, **candle_snap[_l]}, sort_keys=True).encode()).hexdigest()[:16]}"
+            f"{_l.value}={hashlib.sha256(json.dumps({'ts': _snap_iso, **{_k: candle_snap[_l][_k] for _k in _CHECKSUM_KEYS}}, sort_keys=True).encode()).hexdigest()[:16]}"
             for _l in STRIKE_ORDER if _l in candle_snap))
 
         # Session checks (driven by exchange timestamp)
@@ -120,9 +132,23 @@ class BarProcessor:
             _cs = candle_snap.get(label) or {
                 "open": strike.open, "high": strike.high, "low": strike.low,
                 "close": strike.close, "ce_close": strike.ce_close, "pe_close": strike.pe_close,
+                "ce_high": strike.ce_high, "ce_low": strike.ce_low,
+                "pe_high": strike.pe_high, "pe_low": strike.pe_low,
             }
             c_open, c_high, c_low = _cs["open"], _cs["high"], _cs["low"]
             c_close, c_ce_close, c_pe_close = _cs["close"], _cs["ce_close"], _cs["pe_close"]
+
+            # ── Fix B: risk series for THIS strike's open position ───────────────
+            # Fixed SL / target / TSL measure the instrument actually held. STR (and
+            # every flat strike) resolves to the combined series — byte-identical.
+            # Structure break / panic / smart-guard / signal exits below keep using
+            # c_close (combined) regardless.
+            _risk_close, _risk_high, _risk_low = resolve_risk_ohlc(
+                strike.active_option_type,
+                combined=(c_close, c_high, c_low),
+                ce=(c_ce_close, _cs.get("ce_high", 0.0), _cs.get("ce_low", 0.0)),
+                pe=(c_pe_close, _cs.get("pe_high", 0.0), _cs.get("pe_low", 0.0)),
+            )
 
             # Get bar data for this strike (candle-authority OHLC; tick-mutated close excluded)
             bar = self._r._build_bar_data(strike, label, ohlc_override=_cs)
@@ -219,6 +245,7 @@ class BarProcessor:
                     hard_exit_min=self._r.config.short.time_exit_minute,
                     current_time=current_time,
                     buy_cond=signal.buy,
+                    risk_close=_risk_close, risk_high=_risk_high, risk_low=_risk_low,
                 )
                 strike.ll = new_ll
                 strike.sl_safe = new_sl_safe
@@ -351,6 +378,7 @@ class BarProcessor:
                     hard_exit_min=self._r.config.long.time_exit_minute,
                     current_time=current_time,
                     panic_long=signal.panic_long,
+                    risk_close=_risk_close, risk_high=_risk_high, risk_low=_risk_low,
                 )
                 strike.hh = new_hh
                 _tsl_long_active = (
@@ -728,12 +756,24 @@ class BarProcessor:
                 strike.close = new_candle["close"]
                 strike.ce_close = new_candle["ce_close"]
                 strike.pe_close = new_candle["pe_close"]
+                # Fix B — per-leg bar extremes for single-leg risk controls. .get()
+                # with a 0.0 default: candles rebuilt from pre-Fix-B DB snapshots
+                # carry no leg H/L, and resolve_risk_ohlc() falls back to the
+                # combined series when a leg price is non-positive.
+                strike.ce_high = new_candle.get("ce_high", 0.0)
+                strike.ce_low = new_candle.get("ce_low", 0.0)
+                strike.pe_high = new_candle.get("pe_high", 0.0)
+                strike.pe_low = new_candle.get("pe_low", 0.0)
                 strike.strike_price = strike_cfg.price
 
                 # Reset intra-bar tick tracking so the tick loop starts fresh for
                 # the NEW bar. None signals "no valid quote yet this bar" to _tick_update().
                 strike.tick_high = None
                 strike.tick_low = None
+                strike.ce_tick_high = None
+                strike.ce_tick_low = None
+                strike.pe_tick_high = None
+                strike.pe_tick_low = None
                 
                 # --- SYNTHETIC ALIGNMENT MONITORING ---
                 if strike.ce_close == 0 or strike.pe_close == 0:
@@ -1352,6 +1392,14 @@ class BarProcessor:
                     # Short exit → Short entry → Long exit → Long entry
                     # In Pine, if we are in a position, we check exit. If we exit, we don't enter on the same bar.
                     exited_short = False
+                    # Fix B — replay/backfill risk series, resolved exactly like the
+                    # live candle path. STR (every golden scenario) -> combined.
+                    _bf_risk = resolve_risk_ohlc(
+                        strike.active_option_type,
+                        combined=(strike.close, strike.high, strike.low),
+                        ce=(strike.ce_close, strike.ce_high, strike.ce_low),
+                        pe=(strike.pe_close, strike.pe_high, strike.pe_low),
+                    )
                     if strike.has_short:
                         exit_result, new_ll, new_sl_safe = check_short_exit(
                             lSig=strike.lSig, ep=strike.ep, ll=strike.ll, sl_safe=strike.sl_safe,
@@ -1365,6 +1413,7 @@ class BarProcessor:
                             use_hard_exit=self._r.config.short.time_exit_enabled,
                             hard_exit_hour=self._r.config.short.time_exit_hour, hard_exit_min=self._r.config.short.time_exit_minute,
                             current_time=bar_time, buy_cond=signal.buy,
+                            risk_close=_bf_risk[0], risk_high=_bf_risk[1], risk_low=_bf_risk[2],
                         )
                         strike.ll = new_ll
                         strike.sl_safe = new_sl_safe
@@ -1426,6 +1475,7 @@ class BarProcessor:
                             use_hard_exit=self._r.config.long.time_exit_enabled,
                             hard_exit_hour=self._r.config.long.time_exit_hour, hard_exit_min=self._r.config.long.time_exit_minute,
                             current_time=bar_time, panic_long=signal.panic_long,
+                            risk_close=_bf_risk[0], risk_high=_bf_risk[1], risk_low=_bf_risk[2],
                         )
                         strike.hh = new_hh
                         if exit_result.should_exit:

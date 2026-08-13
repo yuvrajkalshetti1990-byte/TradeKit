@@ -77,6 +77,41 @@ def resolve_exit_price(strike: Any, trade: Any, default: float) -> float:
     return default
 
 
+def resolve_risk_ohlc(
+    option_type: Any,
+    *,
+    combined: tuple[float, float, float],
+    ce: tuple[float, float, float],
+    pe: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Select the (close, high, low) series the RISK controls run on (Fix B).
+
+    Fixed SL, fixed target, trailing SL, smart-SL-disable and ll/hh tracking must
+    measure the instrument actually held:
+
+        STR (or None/unknown) -> ``combined``  (byte-identical to pre-Fix-B)
+        CE                    -> ``ce``
+        PE                    -> ``pe``
+
+    Structure break, panic, smart-guard and signal exits are NOT risk controls —
+    they are Pine signal-structure on the synthetic straddle series and keep using
+    the combined close regardless of this selection.
+
+    Fail-safe: a leg triple carrying a non-positive close falls back to
+    ``combined``. A leg-anchored ep compared against a zero leg high/low would
+    fire an instant false SL (combined 250 vs PE ep 221), so an unavailable leg
+    price must never reach the risk comparison.
+    """
+    # Accepts an OptionType or its plain-string value ("CE"/"PE"/"STR") — StrikeState
+    # persists the string form, callers hold the enum.
+    ot = getattr(option_type, "value", option_type)
+    if ot == "CE" and _pos(ce[0]) is not None:
+        return ce
+    if ot == "PE" and _pos(pe[0]) is not None:
+        return pe
+    return combined
+
+
 def select_leg_ltp(option_type: OptionType, ce_ltp: Any, pe_ltp: Any) -> float | None:
     """Select the opening-entry price from a captured CE/PE LTP pair.
 

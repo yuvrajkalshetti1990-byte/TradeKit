@@ -337,11 +337,19 @@ class RecoveryService:
                         strike.lSigLong = 0
                         strike.ep = None
                         strike.epLong = None
+                        strike.active_option_type = "STR"   # Fix B: forced flat
                     continue
 
                 # Use most recent active trade if multiple found
                 db_trade = sorted(strike_active_trades, key=lambda t: t.entry_time or datetime.min.replace(tzinfo=IST), reverse=True)[0]
 
+                # Fix B — restore the risk-series selector BEFORE the anchors. ep /
+                # epLong are seeded from db_trade.entry_price, which is already the
+                # LEG price for a CE_ONLY/PE_ONLY trade; without this the resolver
+                # would fall back to STR and compare a leg ep against combined H/L.
+                # Pre-Fix-B rows and every straddle trade -> "STR" (unchanged).
+                strike.active_option_type = getattr(
+                    db_trade.option_type, "value", db_trade.option_type) or "STR"
                 if db_trade.is_short:
                     strike.lSig = -1
                     strike.lSigLong = 0

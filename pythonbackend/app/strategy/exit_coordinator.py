@@ -57,6 +57,9 @@ class ExitCoordinator:
             strike.lSig = 0
         else:
             strike.lSigLong = 0
+        # Fix B — clear the risk-series selector on BOTH branches: a
+        # single-leg SHORT must not leave a stale "CE"/"PE" behind.
+        strike.active_option_type = "STR"
         strike.xt = current_time
         strike.sl_safe = False
 
@@ -156,6 +159,9 @@ class ExitCoordinator:
                 strike.lSig = 0
             else:
                 strike.lSigLong = 0
+            # Fix B — clear the risk-series selector on BOTH branches: a
+            # single-leg SHORT must not leave a stale "CE"/"PE" behind.
+            strike.active_option_type = "STR"
             strike.xt = now
 
             # ── Delegate PAPER close persistence to the adapter ──
@@ -212,6 +218,9 @@ class ExitCoordinator:
                 strike.lSig = 0
             else:
                 strike.lSigLong = 0
+            # Fix B — clear the risk-series selector on BOTH branches: a
+            # single-leg SHORT must not leave a stale "CE"/"PE" behind.
+            strike.active_option_type = "STR"
             strike.xt = now
             # Opening Trade Mode: leg-aware settlement; STR keeps strike.close.
             # Defensive lookup (see _execute_exit note).
@@ -263,6 +272,9 @@ class ExitCoordinator:
             strike.lSig = 0
         else:
             strike.lSigLong = 0
+        # Fix B — clear the risk-series selector on BOTH branches: a
+        # single-leg SHORT must not leave a stale "CE"/"PE" behind.
+        strike.active_option_type = "STR"
         strike.xt = now
         strike.sl_safe = False
         # Opening Trade Mode: leg-aware settlement; STR keeps strike.close.
