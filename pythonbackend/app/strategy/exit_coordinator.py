@@ -47,6 +47,11 @@ class ExitCoordinator:
         # Capture direction BEFORE the flat-state reset below, so a TIME_EXIT can
         # set the session re-entry lock for the correct side.
         _exit_direction = "SHORT" if strike.has_short else "LONG"
+        # C6 Phase 3 — capture the open trade's instrument BEFORE the reset below sets
+        # active_option_type="STR". resolve_exit_price falls back to it when the trade
+        # is missing from the in-memory active_trades list; read after the reset it
+        # would always say "STR" and a CE/PE trade would settle at the COMBINED close.
+        _shape_hint = getattr(strike, "active_option_type", None)
         if getattr(exit_result, "reason", None) == "TIME_EXIT":
             self._r._time_exit_fired.add(_exit_direction)
 
@@ -73,12 +78,13 @@ class ExitCoordinator:
         # Opening Trade Mode: CE/PE opening trades settle at their leg's price;
         # STR trades keep strike.close byte-identical (resolve_exit_price default).
         # Defensive getattr chain: an exit must NEVER fail on this lookup — a
-        # missing runner.state / unknown trade falls back to the pre-feature
-        # behavior (same precedent as execution_service._live_exit).
+        # missing runner.state / unknown trade falls back to _shape_hint (the strike's
+        # pre-reset instrument) and only then to the pre-feature behavior.
         from app.strategy.leg_pricing import resolve_exit_price
         _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
         _trade = next((t for t in _trades if t.trade_id == trade_id), None)
-        exit_price = resolve_exit_price(strike, _trade, strike.close)
+        exit_price = resolve_exit_price(strike, _trade, strike.close,
+                                        fallback_option_type=_shape_hint)
         adapter_result = await self._r.execution_service.execute_exit(
             trade_id=trade_id,
             label=label,
@@ -152,7 +158,10 @@ class ExitCoordinator:
             from app.strategy.leg_pricing import resolve_exit_price
             _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
             _trade = next((t for t in _trades if t.trade_id == trade_id), None)
-            exit_price = resolve_exit_price(strike, _trade, strike.close)
+            # Read BEFORE the reset below (C6 Phase 3 — see _execute_exit).
+            exit_price = resolve_exit_price(
+                strike, _trade, strike.close,
+                fallback_option_type=getattr(strike, "active_option_type", None))
 
             # Strike-state reset (engine-stop semantics, identical to prior inline code).
             if was_short:
@@ -214,6 +223,9 @@ class ExitCoordinator:
             if not (strike.has_short or strike.has_long):
                 continue
             trade_id = strike.current_trade_id
+            # C6 Phase 3 — capture the instrument BEFORE the reset below (see
+            # _execute_exit): the fallback is useless once it reads "STR".
+            _shape_hint = getattr(strike, "active_option_type", None)
             if strike.has_short:
                 strike.lSig = 0
             else:
@@ -229,7 +241,8 @@ class ExitCoordinator:
             _trade = next((t for t in _trades if t.trade_id == trade_id), None)
             result = await self._r.execution_service.execute_exit(
                 trade_id=trade_id, label=label,
-                exit_price=resolve_exit_price(strike, _trade, strike.close),
+                exit_price=resolve_exit_price(strike, _trade, strike.close,
+                                              fallback_option_type=_shape_hint),
                 exit_time=now, exit_reason=ExitReason.SQUARE_OFF, source=None,
                 resolution_type=None, resolved_session_id=None,
                 build_snapshot=False, do_capture_drift=False, emit_log=False,

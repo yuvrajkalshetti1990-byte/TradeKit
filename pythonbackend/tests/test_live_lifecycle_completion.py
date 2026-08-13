@@ -200,8 +200,8 @@ async def test_exit_short_entry_uses_buy(db_ready, monkeypatch, force_live):
     _open(monkeypatch)
     # 2026-07-14 P0 — seed the entry this exit closes (phantom-exit guard).
     from tests.live_entry_seed import seed_live_entry
-    await seed_live_entry("NIFTY2662324000CE", exit_side="BUY")
-    await seed_live_entry("NIFTY2662324000PE", exit_side="BUY")
+    await seed_live_entry("NIFTY2662324000CE", exit_side="BUY", trade_id="T1")
+    await seed_live_entry("NIFTY2662324000PE", exit_side="BUY", trade_id="T1")
     live = _LiveSend()
     svc = ExecutionService(_runner(is_long=False), live_send_adapter=live)   # short entry
     r = await svc.execute_exit(**_EXIT)
@@ -215,8 +215,8 @@ async def test_exit_long_entry_uses_sell(db_ready, monkeypatch, force_live):
     _open(monkeypatch)
     # 2026-07-14 P0 — seed the entry this exit closes (phantom-exit guard).
     from tests.live_entry_seed import seed_live_entry
-    await seed_live_entry("NIFTY2662324000CE", exit_side="SELL")
-    await seed_live_entry("NIFTY2662324000PE", exit_side="SELL")
+    await seed_live_entry("NIFTY2662324000CE", exit_side="SELL", trade_id="T1")
+    await seed_live_entry("NIFTY2662324000PE", exit_side="SELL", trade_id="T1")
     live = _LiveSend()
     svc = ExecutionService(_runner(is_long=True), live_send_adapter=live)    # long entry
     r = await svc.execute_exit(**_EXIT)

@@ -416,83 +416,47 @@ class StrategyRunner:
             # 1. Initial rehydration from execution history (trades table)
             await self._sync_strike_state_from_db()
 
-            # 2. MANDATORY RECONCILIATION
-            if self.config.trading_mode == "live":
-                from app.models.fyers_model import fetch_positions, get_fyers_instance, validate_token
-                from app.strategy.data_engine import build_fyers_symbol
-                from db.models import save_operational_event
-                
-                logger.info("Starting broker reconciliation...")
-                
-                # Check token validity before doing anything else
-                is_valid = await validate_token()
-                if not is_valid:
-                    await save_operational_event(
-                        event_type="AUTH_FAILURE",
-                        index_name=self.config.index.value,
-                        message="Fyers token invalid or expired during reconciliation",
-                        details={"severity": "CRITICAL"}
-                    )
-                    raise RuntimeError("Broker authentication missing or expired. Please login to Fyers.")
-
-                fyers = get_fyers_instance()
-                live_positions = await asyncio.to_thread(fetch_positions)
-                
-                if live_positions is None:
-                    # If positions failed, check profile one last time to distinguish 403 from data error
-                    profile = await asyncio.to_thread(fyers.get_profile)
-                    if profile.get("s") != "ok":
-                        msg = f"Broker authentication failed: {profile.get('message', 'Unknown error')}"
-                        logger.error(msg)
-                        await save_operational_event(
-                            event_type="AUTH_FAILURE",
-                            index_name=self.config.index.value,
-                            message=msg,
-                            details={"severity": "CRITICAL", "broker_response": profile}
-                        )
-                        raise RuntimeError(msg)
-                    
-                    logger.warning("Broker reconciliation skipped: Positions API returned error but profile is OK.")
-                    live_positions = []
-                
-                pos_map = {p['symbol']: p for p in live_positions if p['netQty'] != 0}
-                
-                for label, strike in self.strikes.items():
-                    ce_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "CE", self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
-                    pe_sym = build_fyers_symbol(self.config.index.value, strike.strike_price, "PE", self.config.expiry_yy, self.config.expiry_mm, self.config.expiry_dd)
-                    
-                    ce_pos = pos_map.get(ce_sym)
-                    pe_pos = pos_map.get(pe_sym)
-                    
-                    if strike.lSig == -1: 
-                        if not ce_pos or not pe_pos:
-                            logger.warning(f"RECONCILIATION [{label.value}]: Engine SHORT but Broker flat. Resetting to flat.")
-                            strike.lSig = 0
-                            strike.ep = None
-                    elif strike.lSig == 0: 
-                        if ce_pos and pe_pos and ce_pos['netQty'] < 0 and pe_pos['netQty'] < 0:
-                            logger.warning(f"RECONCILIATION [{label.value}]: Engine FLAT but Broker SHORT. Syncing state.")
-                            strike.lSig = -1
-                            ce_avg = abs(ce_pos['buyAvg'] or ce_pos['sellAvg'])
-                            pe_avg = abs(pe_pos['buyAvg'] or pe_pos['sellAvg'])
-                            strike.ep = ce_avg + pe_avg
-                    
-                    if strike.lSigLong == 2:
-                         if not ce_pos and not pe_pos:
-                             logger.warning(f"RECONCILIATION [{label.value}]: Engine LONG but Broker flat. Resetting to flat.")
-                             strike.lSigLong = 0
-                             strike.epLong = None
-            else:
-                # Paper Mode Reconciliation: restore valid same-day ACTIVE trades that
-                # _sync_strike_state_from_db() rehydrated above; close ONLY proven-invalid
-                # same-day rows with an explicit reason (never a blanket ENGINE_CRASH_RECOVERY).
-                if self.startup_classification == "CRASH_RECOVERY":
-                    await self._reconcile_paper_active_trades_on_recovery(date_str)
+            # 2. CRASH-RECOVERY RECONCILIATION (C6 Phase 2 — Chain A retired)
+            #
+            # The legacy Fyers broker-position block that used to live here is GONE.
+            # It was structurally incapable of doing its job and is not coming back:
+            #
+            #   * WRONG BROKER. It read positions from the MARKET-DATA broker, but every
+            #     live order is placed through the EXECUTION broker adapter. No strategy
+            #     order is ever placed at the data broker, so its position book could
+            #     never contain a strategy position: the symbol->position map was empty
+            #     for every strategy symbol on every start, and the "Engine SHORT but
+            #     Broker flat -> reset to flat" branch fired against an empty book for
+            #     STRADDLES too, not just single legs.
+            #   * NO PERSISTED VERDICT. It gated nothing; the LIVE submit gate never saw it.
+            #   * PHANTOM ADOPTION. Its flat->SHORT branch wrote lSig/ep with no trade_id,
+            #     no trades row and no active_trades entry, and summed ce_avg + pe_avg into
+            #     `ep` — which post-Fix B IS the risk anchor, so a single-leg position could
+            #     never be represented (docs/BLOCKER_SINGLE_LEG_LIVE_RECONCILIATION.md).
+            #   * IT SHADOWED THIS PATH. Being the `if` of `trading_mode == "live"` (whose
+            #     shipped value IS "live" — it is the DATA mode, orthogonal to executionMode),
+            #     it made the PAPER crash-recovery reconciler below unreachable in production.
+            #
+            # LIVE broker reconciliation is now owned SOLELY by Chain B, on the Zerodha
+            # EXECUTION account: main.py::_live_startup_recon_step -> run_position_reconciliation
+            # -> reconcile_live_state -> live_reconciliation_state -> is_new_live_submit_blocked.
+            # It runs at process startup when SELECTED mode is LIVE, reconciles against
+            # live_orders + broker_fills, and persists a verdict that actually gates submits.
+            # Do NOT re-add broker-position reads here: strategy_runner must stay free of the
+            # live-lifecycle layer (structural-containment invariant, see the note below).
+            #
+            # Restore valid same-day ACTIVE trades that _sync_strike_state_from_db()
+            # rehydrated above; close ONLY proven-invalid same-day rows with an explicit
+            # reason (never a blanket ENGINE_CRASH_RECOVERY). Mode-agnostic: a crash leaves
+            # the same runtime/DB divergence whatever the execution mode, and the LIVE
+            # broker truth is reconciled by Chain B, not here.
+            if self.startup_classification == "CRASH_RECOVERY":
+                await self._reconcile_paper_active_trades_on_recovery(date_str)
         except RuntimeError:
             # Re-raise auth/critical errors so they reach the API route
             raise
         except Exception as e:
-            logger.error(f"Failed to reconcile with broker: {e}", exc_info=True)
+            logger.error(f"Failed to reconcile crash-recovery state: {e}", exc_info=True)
 
         # LIVE-13 — restart reconciliation for the Zerodha EXECUTION account is enforced
         # WITHOUT importing the live-lifecycle layer here (strategy_runner must stay free

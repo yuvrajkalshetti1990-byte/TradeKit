@@ -160,11 +160,26 @@ it blocks new submits if any in-flight / UNKNOWN / reconciliation-required
 4. Do **not** place new orders until both the order scan and position reconciliation
    are CLEAN. Never auto-close a position to "clear" a block — investigate first.
 
-> Note: the PAPER-mode crash-recovery path (`_reconcile_paper_active_trades_on_recovery`)
-> is separate and unaffected. (See the known STOP-2 advisory: the legacy Fyers
-> reconciliation block at `strategy_runner.py:444` is gated on `trading_mode`; it does
-> not delete trades or banked state but can transiently reset `lSig` on an
-> out-of-hours crash restart. Tracked separately; not part of LIVE-7C.)
+> Note: the crash-recovery path (`_reconcile_paper_active_trades_on_recovery`) is
+> separate from the LIVE order scan above and runs on any `CRASH_RECOVERY` startup.
+>
+> **STOP-2 advisory — CLOSED (C6 Phase 2, 2026-08-11).** The legacy Fyers reconciliation
+> block in `StrategyRunner.start()` has been **deleted**. Two corrections to the previous
+> wording of this note, both found by the C6 Phase 2 audit:
+>
+> * It understated the fault. The block read positions from the MARKET-DATA broker, where
+>   no strategy order is ever placed, so it saw an empty book for every strategy symbol
+>   and could reset `lSig` on **any** startup — not only "transiently, out of hours".
+> * The claim that the crash-recovery path was "separate and unaffected" was wrong at the
+>   shipped config. That path's only call site was the `else` of
+>   `if self.config.trading_mode == "live"`, and `tradingMode` **is** `"live"` in
+>   `strategy_config_nifty.json` (it is the DATA mode, orthogonal to `executionMode`). The
+>   Fyers block ran in its place, so the crash-recovery reconciler never executed in
+>   production. It is now hoisted and guarded on `CRASH_RECOVERY` alone.
+>
+> LIVE broker reconciliation is now owned solely by Chain B (Zerodha:
+> `run_position_reconciliation` → `reconcile_live_state` → `live_reconciliation_state`
+> → `is_new_live_submit_blocked`), which is the chain this runbook already documents.
 
 ---
 
@@ -261,6 +276,48 @@ then re-run reconciliation (§6) so DB and broker agree and the verdict is re-re
 
 ---
 
+## 7. `EXIT_SHAPE_UNKNOWN` — a LIVE exit was refused (C6 Phase 3A)
+
+**What it means.** The engine could not PROVE which legs the position holds, so it
+refused to build exit orders rather than guess.
+
+An exit's leg set is derived from that trade's own ENTRY rows in `live_orders`
+(broker-fill truth — the same source the exit quantity has always used). If those are
+absent it falls back to `trades.option_type`. `EXIT_SHAPE_UNKNOWN` means **neither**
+resolved, i.e. nothing on record shows this trade ever opened anything.
+
+**Why it is not a trap.** Any genuinely open leg has entry rows in `live_orders` and
+resolves normally. This code fires only when there is nothing demonstrably open to
+close. The behaviour it replaced was worse: an unresolvable shape defaulted to a
+CE+PE straddle, and the leg that was never opened got sized from config and sent as a
+marketable LIMIT — opening a brand-new position (a **naked short** when exiting a
+long) that the engine could not see, exit or MTM, while its fill silently inflated
+`trades.exit_price`.
+
+**Log lines.** `LIVE_EXIT_SHAPE_UNRESOLVED` (resolution failed, in `_live_exit`) then
+`LIVE_EXIT_SHAPE_UNKNOWN` (the refusal, in `_live_two_leg`, after the readiness gate).
+No order is constructed or sent.
+
+**Operator procedure:**
+1. Do **not** retry the exit — it will refuse again, deterministically.
+2. Establish whether a real position exists: `python3 scripts/live_reconcile.py --positions`.
+   A genuine holding shows up as `BROKER_POSITION_DB_MISSING` or a shape mismatch (§6).
+3. If the broker **is** flat, the engine's runtime state is stale. Reconcile and record
+   the verdict (§6); no broker action is needed.
+4. If the broker **is** holding a position, square it off **manually via the broker
+   terminal** (§5/§6) and then reconcile. Never hand-craft an exit to "clear" this —
+   the whole point is that the correct leg set is unknown.
+5. Record what the entry-order gap was. A LIVE position with no `live_orders` entry
+   rows is itself a defect worth an RCA.
+
+**Related codes on the same path:** `LIVE_EXIT_SHAPE_DISAGREEMENT` (entry orders and
+the trade record disagree — the broker's legs win, exit proceeds, investigate after)
+and `LIVE_EXIT_LEGS_FROM_TRADE_ROW` (no entry rows; the leg set came from the trade
+record — exit proceeds, and the quantity is a config recompute rather than fill truth).
+Both are warnings, not refusals.
+
+---
+
 ## Quick reference — what blocks a LIVE submit
 
 A submit reaches the broker only if ALL pass (any one blocks, fail-closed):
@@ -274,3 +331,8 @@ A submit reaches the broker only if ALL pass (any one blocks, fail-closed):
 5. No duplicate (per correlation/instrument)
 6. Valid order shape + correlation id
 7. Send adapter itself enabled (hard-disabled today)
+
+**EXITS additionally require a provable leg set** (C6 Phase 3A, §7): entry orders on
+record, or a resolvable `trades.option_type`. Exits are otherwise deliberately NOT
+gated by reconciliation or entry-grade readiness — an open position must always be
+flattenable.

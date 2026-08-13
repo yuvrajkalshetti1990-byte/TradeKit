@@ -173,10 +173,43 @@ async def test_partial_exit_fail_closed(monkeypatch):
         return {"sent": True, "status": "REJECTED", "leg": "PE", "reason": "BROKER_REJECT"}
     monkeypatch.setattr(svc, "_submit_leg", _fake_submit)
 
-    res = await svc._live_exit(label="S3", exit_time="T")
+    # C6 Phase 3 — an exit must now PROVE which legs the position holds before it
+    # builds any. This test is about the partial-fail policy, so give it a real
+    # two-leg position to exit. Previously it called _live_exit with no trade_id at
+    # all, which meant both exit legs were sized from config with no record of what
+    # was being closed — the very pattern the leg-set resolver exists to stop.
+    async def _opened(trade_id, *, opening_side):
+        return {"CE": 6 * 65, "PE": 6 * 65}
+    monkeypatch.setattr(svc, "_opened_qty_by_leg", _opened)
+
+    res = await svc._live_exit(label="S3", exit_time="T", trade_id="TID-PARTIAL")
     assert res.accepted is False
     assert res.error_code == "LIVE_PARTIAL_EXIT_UNRESOLVED"
     assert res.raw.get("reconciliationRequired") is True
+
+
+@pytest.mark.asyncio
+async def test_exit_without_a_provable_position_is_refused(monkeypatch):
+    """C6 Phase 3 — no trade_id and no entry orders => nothing provably open.
+
+    Pins the behaviour change the test above had to be updated for: rather than
+    building a straddle exit for an unknown position, the exit fails closed and no
+    leg is ever constructed."""
+    svc = _svc(monkeypatch, _make_runner(is_long=True))
+
+    async def _ok(self=None):
+        return True, []
+    monkeypatch.setattr(svc, "_readiness_ok", _ok)
+    monkeypatch.setattr(svc, "_exit_readiness_ok", _ok)
+
+    submitted = []
+    monkeypatch.setattr(svc, "_submit_leg",
+                        lambda leg: submitted.append(leg))
+
+    res = await svc._live_exit(label="S3", exit_time="T")
+    assert res.accepted is False
+    assert res.error_code == "EXIT_SHAPE_UNKNOWN"
+    assert submitted == [], "no order may be submitted for an unprovable position"
 
 
 @pytest.mark.asyncio

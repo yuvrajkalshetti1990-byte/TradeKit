@@ -550,6 +550,106 @@ def _broker_ts_is_today_ist(ts: Any) -> bool:
         return True
 
 
+async def build_expected_positions() -> list[Any]:
+    """C6 Phase 2 — the expected-shape ledger for open LIVE strategy positions.
+
+    One ``ExpectedPosition`` per open trade that is genuinely held at the broker:
+
+        shape   <- trades.option_type          (STR | CE | PE — the entry-time contract)
+        side    <- trades.direction            (SHORT | LONG)
+        qty/leg <- live_orders.filled_qty on the OPENING side  (broker-fill truth)
+        symbol  <- live_orders.broker_symbol   (what was actually submitted)
+
+    Deliberate choices:
+
+    * **A trade with no opening-side live_orders row is SKIPPED, not flagged.** That is
+      the structural signature of a PAPER trade, and PAPER positions must never enter a
+      LIVE broker comparison — flagging them UNKNOWN would block LIVE submits forever
+      on any box that had ever paper-traded. The filter is structural (does a broker
+      order exist?) rather than trusting ``trades.execution_mode``, which has been
+      mislabelled on a real LIVE fill before (PR #73).
+    * **Quantity is never recomputed from config.** ``resolve_lots`` is leg-scoped and
+      mutable mid-session (per-strike lots, bb888e4); using it would fabricate a
+      QUANTITY_MISMATCH the moment an operator edits a lot override on an open
+      position. A leg whose opened qty cannot be established stays ``None`` and
+      classifies UNKNOWN (fail-closed).
+    * Read-only. No mutation, no broker call.
+    """
+    from app.strategy.position_shape import ExpectedPosition
+    from db.database import get_db_connection
+    from db.live_models import get_live_orders_for_trade
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT trade_id, strike_label, option_type, direction, index_name "
+            "FROM trades WHERE status = 'ACTIVE' AND origin_type = 'SIGNAL'"
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+
+    out: list[Any] = []
+    for row in rows:
+        trade_id = row.get("trade_id")
+        if not trade_id:
+            continue
+        direction = str(row.get("direction") or "").upper()
+        side = "LONG" if direction == "LONG" else "SHORT"
+        # A short OPENS with SELL, a long OPENS with BUY. Counting only the opening side
+        # keeps a retried/partial exit from inflating the held quantity.
+        opening_side = "BUY" if side == "LONG" else "SELL"
+
+        try:
+            orders = await get_live_orders_for_trade(str(trade_id))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SHAPE_ORDER_LOOKUP_FAILED | trade=%s | %s",
+                           trade_id, type(exc).__name__)
+            continue
+
+        qty_by_leg: dict[str, int] = {}
+        sym_by_leg: dict[str, str] = {}
+        for o in orders:
+            if (o.get("transaction_type") or o.get("order_side") or "").upper() != opening_side:
+                continue
+            sym = str(o.get("broker_symbol") or "").upper()
+            leg = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else None)
+            if leg is None:
+                continue
+            qty = int(o.get("filled_qty") or 0) or int(o.get("requested_qty") or 0)
+            if qty > 0:
+                qty_by_leg[leg] = qty_by_leg.get(leg, 0) + qty
+                sym_by_leg.setdefault(leg, sym)
+
+        if not sym_by_leg:
+            continue  # no LIVE broker order for this trade → PAPER position → not ours
+
+        option_type = row.get("option_type")
+        # Sign the expectation: a short is held as a negative net quantity.
+        sign = 1 if side == "LONG" else -1
+        legs: dict[str, int | None] = {}
+        from app.strategy.position_shape import expected_legs as _expected_legs
+        for leg in _expected_legs(option_type, 0):
+            held = qty_by_leg.get(leg)
+            legs[leg] = None if held is None else sign * abs(held)
+
+        out.append(ExpectedPosition(
+            trade_id=str(trade_id),
+            strike_label=str(row.get("strike_label") or ""),
+            strategy_side=side,
+            option_type=str(getattr(option_type, "value", option_type) or ""),
+            legs=legs,
+            # EVERY leg this trade submitted an opening order for — deliberately NOT
+            # filtered to the expected legs. The observed map is built from these
+            # symbols, so filtering would make UNEXPECTED_LEG undetectable by
+            # construction: a CE_ONLY trade holding a stray PE would simply never look
+            # at PE. `legs` carries the expectation; `symbols` carries the footprint.
+            symbols=dict(sym_by_leg),
+        ))
+
+    if out:
+        logger.info("SHAPE_EXPECTATION_BUILT | positions=%d | %s", len(out),
+                    [f"{p.strike_label}/{p.strategy_side}:{p.option_type}" for p in out])
+    return out
+
+
 async def run_position_reconciliation(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
     fetch_orderbook: Any = None, fetch_tradebook: Any = None,
@@ -569,8 +669,17 @@ async def run_position_reconciliation(
     MANUAL_INTERVENTION_REQUIRED (blocks future LIVE submits) rather than leaving the
     state clean. The ``fetch_*`` injectors keep it fully offline in tests; in
     production they default to the rate-limited read-only Kite GET fetchers.
-    DORMANT by default — nothing calls this automatically; it is invoked by the
-    operator CLI / M2 proof / a future enable-gated scheduler."""
+
+    Invoked at PROCESS STARTUP when the operator's SELECTED mode is LIVE
+    (``main.py::_live_startup_recon_step``), and on demand by the operator CLI
+    (``scripts/live_reconcile.py``), the M2 proof and the resolve/adopt routes. There is
+    no periodic scheduler — the verdict changes only when something asks it to.
+    (An earlier version of this docstring said "DORMANT — nothing calls this
+    automatically"; that has been untrue since the LIVE-13 lifespan hook landed.)
+
+    C6 Phase 2: also passes an expected-SHAPE ledger (``build_expected_positions``) so a
+    CE_ONLY / PE_ONLY position is reconciled against what it actually opened rather than
+    against an implicit CE+PE assumption."""
     from app.adapters.zerodha_readonly import (
         get_readonly_zerodha_creds, kite_order_to_simulated,
         kite_trade_to_simulated_fill, kite_position_to_simulated,
@@ -636,7 +745,17 @@ async def run_position_reconciliation(
     net = pdata.get("net") if isinstance(pdata, dict) else (pdata or [])
     positions = [kite_position_to_simulated(p) for p in (net or [])
                  if (p.get("quantity") or 0) != 0]
-    report = await reconcile_live_state(orders, fills, positions, positions_checked=True)
+    # C6 Phase 2 — shape awareness. Detect-only, best-effort: if the expected-shape
+    # ledger cannot be built we pass None, which reproduces the pre-C6 report exactly
+    # rather than inventing an expectation. A build failure must never break the
+    # per-symbol safety comparison that already works.
+    try:
+        expected_positions = await build_expected_positions()
+    except Exception as exc:  # noqa: BLE001 — shape detection is additive
+        logger.warning("SHAPE_EXPECTATION_BUILD_ERROR | %s | %s", type(exc).__name__, exc)
+        expected_positions = None
+    report = await reconcile_live_state(orders, fills, positions, positions_checked=True,
+                                        expected_positions=expected_positions)
     state = None
     if persist:
         state = await persist_reconciliation_state(

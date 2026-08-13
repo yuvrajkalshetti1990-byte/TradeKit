@@ -253,6 +253,145 @@ async def test_validator_detects_missing_legs(db_ready):
     assert str(e.value).startswith("CONSISTENCY_ERROR")
 
 
+# ── C6 Phase 3B — the expected leg count is shape-derived, not hardcoded 2 ────
+#
+# This block supersedes the implicit "always 2" contract the test above encoded.
+# openingTradeMode made single-leg positions possible, so a CORRECT CE_ONLY entry
+# writes ONE live_orders row; under `len(legs) < 2` it was permanently reported
+# inconsistent. Expected count now comes from trades.option_type via
+# position_shape.legs_of_shape. STRADDLE is unchanged: still exactly 2.
+
+async def _insert_trade_row_shaped(trade_id: str, option_type: str) -> None:
+    import db.database as dbase
+    async with dbase.get_db_connection() as db:
+        await db.execute(
+            """INSERT INTO trades (trade_id, index_name, strike_label, strike_price,
+               direction, option_type, entry_price, lots, status, source)
+               VALUES (?, 'NIFTY', 'S3', 23300.0, 'SHORT', ?, 135.0, 1, 'ACTIVE', 'LIVE')""",
+            (trade_id, option_type))
+        await db.commit()
+
+
+async def _seed_legs(execution_id: str, trade_id: str, legs: list[str]) -> None:
+    from db.live_models import insert_live_order
+    for leg in legs:
+        await insert_live_order({
+            "trade_id": trade_id, "execution_id": execution_id,
+            "execution_broker": "ZERODHA", "broker_symbol": f"NIFTY23300{leg}",
+            "transaction_type": "SELL", "order_side": "SELL",
+            "requested_qty": 65, "filled_qty": 65, "status": "FILLED",
+            "broker_order_id": f"B-{execution_id}-{leg}",
+        })
+
+
+async def _validate(execution_id: str, trade_id: str, option_type: str,
+                    legs: list[str]) -> None:
+    from app.services.execution_consistency_validator import ExecutionConsistencyValidator
+    from db.live_models import emit_execution_event, set_trade_execution_id
+    await _insert_trade_row_shaped(trade_id, option_type)
+    await set_trade_execution_id(trade_id, execution_id)
+    await emit_execution_event(execution_id, "BROKER_ACK", {"legs": legs})
+    await _seed_legs(execution_id, trade_id, legs)
+    await ExecutionConsistencyValidator().validate_entry(execution_id, trade_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option_type,legs", [
+    ("STR", ["CE", "PE"]),          # unchanged — the byte-for-byte control
+    ("CE", ["CE"]),
+    ("PE", ["PE"]),
+])
+async def test_validator_accepts_the_shape_the_trade_opened(db_ready, option_type, legs):
+    await _validate(f"exec-ok-{option_type}", f"TOK{option_type}", option_type, legs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option_type,legs,why", [
+    ("STR", ["CE"], "straddle missing a leg — the original defect, still caught"),
+    ("STR", [], "straddle with no legs at all"),
+    ("CE", [], "single-leg trade with no leg"),
+    # `!=` catches these; the old `< 2` could not see any of them
+    ("CE", ["CE", "PE"], "single-leg trade with a duplicate/extra leg"),
+    ("PE", ["CE", "PE"], "single-leg trade with a duplicate/extra leg"),
+    ("STR", ["CE", "PE", "CE"], "straddle with a duplicate leg"),
+])
+async def test_validator_rejects_a_wrong_leg_count(db_ready, option_type, legs, why):
+    from app.services.execution_consistency_validator import ConsistencyError
+    tid = f"TBAD{option_type}{len(legs)}"
+    with pytest.raises(ConsistencyError) as e:
+        await _validate(f"exec-bad-{tid}", tid, option_type, legs)
+    assert str(e.value).startswith("CONSISTENCY_ERROR")
+    assert f"optionType={option_type}" in str(e.value), why
+
+
+@pytest.mark.asyncio
+async def test_validator_legacy_null_option_type_still_expects_two(db_ready):
+    """A pre-C6 row with an unresolvable option_type keeps the old expectation, so no
+    historical trade changes verdict."""
+    from app.services.execution_consistency_validator import ConsistencyError
+    import db.database as dbase
+    from db.live_models import emit_execution_event, set_trade_execution_id
+    from app.services.execution_consistency_validator import ExecutionConsistencyValidator
+
+    eid, tid = "exec-legacy", "TLEGACY"
+    async with dbase.get_db_connection() as db:
+        await db.execute(
+            """INSERT INTO trades (trade_id, index_name, strike_label, strike_price,
+               direction, option_type, entry_price, lots, status, source)
+               VALUES (?, 'NIFTY', 'S3', 23300.0, 'SHORT', '', 135.0, 1, 'ACTIVE', 'LIVE')""",
+            (tid,))
+        await db.commit()
+    await set_trade_execution_id(tid, eid)
+    await emit_execution_event(eid, "BROKER_ACK", {"legs": ["CE", "PE"]})
+    await _seed_legs(eid, tid, ["CE"])
+    with pytest.raises(ConsistencyError) as e:
+        await ExecutionConsistencyValidator().validate_entry(eid, tid)
+    assert "expected 2 live_orders legs" in str(e.value)
+
+    await _seed_legs(eid, tid, ["PE"])          # now 2 legs → legacy expectation met
+    await ExecutionConsistencyValidator().validate_entry(eid, tid)
+
+
+@pytest.mark.asyncio
+async def test_validator_still_checks_leg_to_trade_mapping(db_ready):
+    """Shape awareness must not weaken the mapping check."""
+    from app.services.execution_consistency_validator import (
+        ExecutionConsistencyValidator, ConsistencyError,
+    )
+    from db.live_models import emit_execution_event, set_trade_execution_id
+    eid, tid = "exec-map", "TMAP"
+    await _insert_trade_row_shaped(tid, "CE")
+    await set_trade_execution_id(tid, eid)
+    await emit_execution_event(eid, "BROKER_ACK", {"legs": ["CE"]})
+    await _seed_legs(eid, "SOMEONE_ELSE", ["CE"])   # right count, wrong trade linkage
+    with pytest.raises(ConsistencyError) as e:
+        await ExecutionConsistencyValidator().validate_entry(eid, tid)
+    assert "not linked to trade" in str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_validator_remains_detect_only(db_ready):
+    """No mutation on failure: the trade row and its legs are untouched."""
+    from app.services.execution_consistency_validator import (
+        ExecutionConsistencyValidator, ConsistencyError,
+    )
+    from db.live_models import emit_execution_event, set_trade_execution_id
+    import db.database as dbase
+    eid, tid = "exec-detect", "TDET"
+    await _insert_trade_row_shaped(tid, "STR")
+    await set_trade_execution_id(tid, eid)
+    await emit_execution_event(eid, "BROKER_ACK", {"legs": ["CE", "PE"]})
+    await _seed_legs(eid, tid, ["CE"])
+    with pytest.raises(ConsistencyError):
+        await ExecutionConsistencyValidator().validate_entry(eid, tid)
+    async with dbase.get_db_connection() as db:
+        async with db.execute("SELECT status FROM trades WHERE trade_id = ?", (tid,)) as c:
+            assert (await c.fetchone())[0] == "ACTIVE"
+        async with db.execute(
+                "SELECT COUNT(*) FROM live_orders WHERE execution_id = ?", (eid,)) as c:
+            assert (await c.fetchone())[0] == 1
+
+
 # ════════════ Scenario 4 — broker-truth recovery ═════════════════════════════
 @pytest.mark.asyncio
 async def test_truth_recovery_broker_and_local_orphan(db_ready):
@@ -406,8 +545,8 @@ async def test_exit_legacy_null_execution_id_proceeds(db_ready, monkeypatch):
     await _insert_trade_row("TLEG")  # no execution_id stamped
     # 2026-07-14 P0 — a LIVE exit needs a real entry to close (phantom-exit guard).
     from tests.live_entry_seed import seed_live_entry
-    await seed_live_entry("NSE:NIFTYCE", exit_side="BUY")
-    await seed_live_entry("NSE:NIFTYPE", exit_side="BUY")
+    await seed_live_entry("NSE:NIFTYCE", exit_side="BUY", trade_id="TLEG")
+    await seed_live_entry("NSE:NIFTYPE", exit_side="BUY", trade_id="TLEG")
     svc = _service(_PaperAdapter(), _AckAdapter(), monkeypatch)
     res = await svc._live_exit(label="S3", trade_id="TLEG",
                                exit_time="1011", exit_reason="LEGACY_EXIT")

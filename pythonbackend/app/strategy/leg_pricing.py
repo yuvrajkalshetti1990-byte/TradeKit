@@ -54,19 +54,34 @@ def resolve_trade_price(strike: Any, option_type: OptionType) -> float | None:
     return _pos(getattr(strike, "close", None))
 
 
-def resolve_exit_price(strike: Any, trade: Any, default: float) -> float:
+def resolve_exit_price(strike: Any, trade: Any, default: float,
+                       *, fallback_option_type: Any = None) -> float:
     """Settlement (exit) price for a strategy trade.
 
-    STR / unknown / trade-missing → ``default`` (the caller's existing
-    ``strike.close`` value) — byte-identical to pre-feature behavior.
+    STR / unknown → ``default`` (the caller's existing ``strike.close`` value) —
+    byte-identical to pre-feature behavior.
     CE/PE → the leg's close; if momentarily unavailable, fall back to the
     trade's ``current_price`` (kept leg-fresh by the MTM tick sync) so
     must-complete exits (square-off, kill switch) always book; final fallback
     is ``default``.
+
+    C6 Phase 3 — ``fallback_option_type`` is consulted when ``trade`` is None.
+    Callers look the trade up in the in-memory ``state.active_trades`` list, which is
+    rebuilt only on CRASH_RECOVERY; a miss used to settle straight at ``default``,
+    i.e. a CE-only trade booked at the COMBINED straddle close — roughly double its
+    real exit price. Pass ``strike.active_option_type`` (the persisted mirror of the
+    open trade's instrument) so the shape survives that miss.
+
+    IMPORTANT ORDERING: the exit paths reset ``strike.active_option_type`` to "STR" as
+    part of going flat, and several do so BEFORE calling this. Capture the value at the
+    top of the exit routine, before any state reset, or the fallback reads "STR" and
+    does nothing.
     """
-    if trade is None:
-        return default
-    ot = getattr(trade, "option_type", None)
+    ot = getattr(trade, "option_type", None) if trade is not None else None
+    if ot is None:
+        raw = getattr(fallback_option_type, "value", fallback_option_type)
+        if isinstance(raw, str) and raw.strip().upper() in ("CE", "PE"):
+            ot = OptionType.CE if raw.strip().upper() == "CE" else OptionType.PE
     if ot in (OptionType.CE, OptionType.PE):
         px = resolve_trade_price(strike, ot)
         if px is not None:

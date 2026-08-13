@@ -16,10 +16,19 @@ import uuid
 
 
 async def seed_live_entry(broker_symbol: str, *, exit_side: str = "BUY",
-                          qty: int = 65, account: str = "acct1") -> str:
+                          qty: int = 65, account: str = "acct1",
+                          trade_id: str | None = None) -> str:
     """Insert a FILLED entry order opposing ``exit_side`` for ``broker_symbol``.
 
     A BUY exit covers a SELL (short) entry; a SELL exit closes a BUY (long) entry.
+
+    ``trade_id`` links the seeded entry to the strategy trade the exit is closing.
+    C6 Phase 3 made this matter: the exit leg set is now derived from THIS trade's
+    entry orders (``_opened_qty_by_leg`` → ``get_live_orders_for_trade``) instead of
+    being guessed from the in-memory trade record. An unlinked seed satisfies the
+    phantom-exit guard (which only asks "was this instrument ever opened?") but not
+    the leg-set resolver (which asks "what did THIS trade open?"). Passing it makes
+    the fixture physically realistic — a real entry always carries its trade_id.
     """
     import db.live_models as lm
 
@@ -36,6 +45,7 @@ async def seed_live_entry(broker_symbol: str, *, exit_side: str = "BUY",
         "transaction_type": entry_side,
         "correlation_id": f"seed-entry-{oid}",
         "requested_qty": qty,
+        **({"trade_id": trade_id} if trade_id else {}),
     })
     await lm.update_live_order_status(oid, "FILLED", enforce_transition=False)
     return oid
