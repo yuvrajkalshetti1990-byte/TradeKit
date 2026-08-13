@@ -616,11 +616,13 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
         # ── 3. Phase B2 — pre-market hot reload (no full engine restart) ────
         # Conditions: structural change + market NOT open + same index + same timeframe.
         # Index / timeframe changes still go through the full stop+start path below.
-        market_open_now = False
-        try:
-            market_open_now = bool(is_market_open(datetime.now(pytz.timezone("Asia/Kolkata"))))
-        except Exception:
-            market_open_now = False
+        # is_market_open() takes NO argument. Passing one raised TypeError, which the
+        # old bare `except` swallowed into market_open_now=False — making this gate dead
+        # code and routing EVERY mid-session config save into the pre-market hot-reload
+        # path (2026-08-11 production, 09:33:55). Call it correctly and let a genuine
+        # failure surface: a config save that cannot determine market state must not
+        # silently pick the pre-market branch.
+        market_open_now = is_market_open()
         if structural_change and not market_open_now and not index_changed and not timeframe_changed:
             # Save BEFORE hot reload so the persisted config matches the runtime config.
             new_config.save_to_disk()

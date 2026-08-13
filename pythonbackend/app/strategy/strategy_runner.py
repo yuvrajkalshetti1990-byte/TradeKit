@@ -1493,6 +1493,16 @@ class StrategyRunner:
             f"expiry={new_config.expiry_yy:02d}-{new_config.expiry_mm:02d}-{new_config.expiry_dd:02d}"
         )
 
+        # ── 3b. Re-seed per-strike session state from today's DB trades ──
+        # Step 2 above replaced every StrikeState with a fresh object, zeroing
+        # cnt_short / cnt_long / banked / forced_entry_used. Without this re-seed the
+        # max-trades limit restarts from zero on every config save (2026-08-11: S2/S4
+        # with shortMaxTrades=2 took a 3rd trade). Runs BEFORE the WS swap so no tick or
+        # bar can act on zeroed counters. Keyed by strike price — this reload may have
+        # re-pointed the labels.
+        from app.strategy.recovery_service import RecoveryService as _RecoveryService
+        await _RecoveryService(self).reseed_strike_session_state(reason=f"HOT_RELOAD:{reason}")
+
         # ── 4. Mark warmup pending (gates _tick_update) before swapping WS ──
         self.state.is_warming_up = True
         self.state.is_ready_for_market = False

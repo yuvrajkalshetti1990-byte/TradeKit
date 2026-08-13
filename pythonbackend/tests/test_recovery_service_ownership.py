@@ -21,5 +21,7 @@ def test_recovery_service_owns_frozen_block_markers():
     """The frozen position-rehydration block (CLAUDE.md §16a) must live in the
     service, verbatim — spot-check its signature log lines are present."""
     src = inspect.getsource(RecoveryService)
-    for marker in ("CLEAN_START", "CRASH_RECOVERY", "PER_STRIKE_BANKED_SEEDED"):
+    # PER_STRIKE_SESSION_SEEDED superseded PER_STRIKE_BANKED_SEEDED (RCA 2026-08-11):
+    # the same seeding pass now owns counters + forced_entry_used, not just banked.
+    for marker in ("CLEAN_START", "CRASH_RECOVERY", "PER_STRIKE_SESSION_SEEDED"):
         assert marker in src, marker

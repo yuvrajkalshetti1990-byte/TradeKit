@@ -38,6 +38,76 @@ class RecoveryService:
     def __init__(self, runner: Any) -> None:
         self._r = runner
 
+    def _seed_strike_session_state(self, today_trades: list[dict], reason: str) -> None:
+        """Seed per-strike cnt_short / cnt_long / banked / forced_entry_used from today's
+        LIVE trades. Idempotent: resets the four fields first, so it is safe to call at
+        startup AND again after a hot reload rebuilds every StrikeState.
+
+        Keyed by STRIKE PRICE, not by label. A config save can re-point labels at
+        different strikes — 2026-08-11 production shifted the whole ladder 100 points, so
+        the trade recorded under label S2 (24500) belonged to what is now S3. The limit
+        these counters enforce is "max trades on this STRIKE", so the price is the
+        identity; label matching would attribute a trade to the wrong instrument.
+
+        DB does not expose FORCED_TICK as a top-level field; any same-direction trade
+        today with ignore_logic enabled conservatively consumes the bypass (unchanged
+        semantics, carried over from the CLEAN_START seeding this replaces).
+        """
+        lot_size = self._r._index_config.lot_size or 25
+        for strike in self._r.strikes.values():
+            strike.cnt_short = 0
+            strike.cnt_long = 0
+            strike.banked = 0.0
+            strike.forced_entry_used = False
+            if strike.strike_price <= 0:
+                continue
+            for t in today_trades:
+                if abs(float(t.get("strike_price") or 0.0) - strike.strike_price) > 0.01:
+                    continue
+                if t.get("direction") == "SHORT":
+                    strike.cnt_short += 1
+                    if self._r.config.short.ignore_logic:
+                        strike.forced_entry_used = True
+                else:
+                    strike.cnt_long += 1
+                    if self._r.config.long.ignore_logic:
+                        strike.forced_entry_used = True
+                if t.get("status") == "CLOSED":
+                    strike.banked += (t.get("realized_pnl") or 0.0) / ((t.get("lots") or 1) * lot_size)
+        logger.info(
+            f"PER_STRIKE_SESSION_SEEDED | reason={reason} | "
+            + ", ".join(
+                f"{lbl.value}@{s.strike_price:.0f}=S{s.cnt_short}/L{s.cnt_long}/"
+                f"banked={s.banked:.2f}/forced={s.forced_entry_used}"
+                for lbl, s in self._r.strikes.items()
+            )
+        )
+
+    async def reseed_strike_session_state(self, reason: str) -> None:
+        """Load today's LIVE trades and re-seed per-strike session state.
+
+        Called by hot_reload_config(), which replaces every StrikeState with a fresh
+        object. Without this the max-trades limit (leg-wide or per-strike) restarts from
+        zero on every mid-session config save — 2026-08-11 production: S2/S4 configured
+        shortMaxTrades=2 took a 3rd trade because the 09:33:55 save wiped the count of
+        the 09:15 entry. Also restores banked (per-strike Total PTS) and the
+        forced_entry_used one-shot.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from db.models import load_trade_history
+
+        today_str = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+        all_db_trades = await load_trade_history(limit=500)
+        today_trades = [
+            t for t in all_db_trades
+            if t["index_name"] == self._r.index_name
+            and str(t["entry_time"]).startswith(today_str)
+            and t["source"] == "LIVE"
+        ]
+        self._seed_strike_session_state(today_trades, reason=reason)
+
     async def _sync_strike_state_from_db(self) -> None:
         """
         Seeds daily/account P&L from today's closed DB trades on every startup.
@@ -75,22 +145,11 @@ class RecoveryService:
                 f"shorts={self._r.state.daily.short_trades} | longs={self._r.state.daily.long_trades}"
             )
 
-            # Seed per-strike banked from today's closed LIVE trades (CLEAN_START + CRASH_RECOVERY).
-            # For CRASH_RECOVERY this is overwritten by the per-strike rehydration block below.
-            for t in closed_today:
-                lbl_str = t.get("strike_label", "")
-                try:
-                    lbl = StrikeLabel(lbl_str)
-                    s = self._r.strikes.get(lbl)
-                    if s is not None:
-                        _lot_size = self._r._index_config.lot_size or 25
-                        s.banked += (t.get("realized_pnl") or 0.0) / ((t.get("lots") or 1) * _lot_size)
-                except ValueError:
-                    pass
-            logger.info(
-                "PER_STRIKE_BANKED_SEEDED: "
-                + ", ".join(f"{lbl.value}={s.banked:.2f}" for lbl, s in self._r.strikes.items())
-            )
+            # Seed per-strike counters + banked + forced_entry_used from today's LIVE trades
+            # (CLEAN_START + CRASH_RECOVERY). For CRASH_RECOVERY this is overwritten by the
+            # per-strike rehydration block below. Supersedes the Session-17 label-keyed
+            # banked-only loop — see _seed_strike_session_state() for why it is price-keyed.
+            self._seed_strike_session_state(today_trades, reason="STARTUP")
 
             # Restore MTM halt state for today's session (both CLEAN_START + CRASH_RECOVERY)
             from db.manual_models import load_mtm_state as _load_mtm_state
@@ -132,34 +191,10 @@ class RecoveryService:
                         f"confirmed={_do_strike.day_open_confirmed}"
                     )
 
-            # CLEAN_START: skip position rehydration — no active positions to restore
+            # CLEAN_START: skip position rehydration — no active positions to restore.
+            # Counters / banked / forced_entry_used were seeded above by
+            # _seed_strike_session_state() for both startup classifications.
             if getattr(self._r, "startup_classification", "CLEAN_START") != "CRASH_RECOVERY":
-                # DB does not expose FORCED_TICK as a top-level field; any same-direction
-                # trade today with ignore_logic enabled conservatively consumes the bypass.
-                for _t in today_trades:
-                    _lbl_str = _t.get("strike_label", "")
-                    try:
-                        _lbl = StrikeLabel(_lbl_str)
-                        _s = self._r.strikes.get(_lbl)
-                        if _s is None:
-                            continue
-                        if _t.get("direction") == "SHORT":
-                            _s.cnt_short += 1
-                            if self._r.config.short.ignore_logic:
-                                _s.forced_entry_used = True
-                        else:
-                            _s.cnt_long += 1
-                            if self._r.config.long.ignore_logic:
-                                _s.forced_entry_used = True
-                    except ValueError:
-                        pass
-                logger.info(
-                    "CLEAN_START_COUNTERS_SEEDED: "
-                    + ", ".join(
-                        f"{_lbl.value}=S{_s.cnt_short}/L{_s.cnt_long}/forced={_s.forced_entry_used}"
-                        for _lbl, _s in self._r.strikes.items()
-                    )
-                )
                 logger.info("CLEAN_START: position rehydration skipped.")
                 return
 
