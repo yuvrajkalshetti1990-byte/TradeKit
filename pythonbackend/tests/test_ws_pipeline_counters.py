@@ -260,3 +260,142 @@ def test_restart_ws_after_token_refresh_only_running_runners(monkeypatch):
 
     assert calls == ["stop", "start"], "must restart running runner only"
     assert running._ws_last_error is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Handshake truth in logs + health (RCA 2026-08-14)
+#
+# The Fyers SDK's connect() calls on_open() unconditionally after a 2s sleep and
+# never checks the handshake, so subscribe() returns clean against a socket that
+# got a 502/503. On 2026-08-14 that made the backend log six WS_RECONNECT_DONE
+# lines while framesReceived stayed 0 for ~70 minutes.
+#
+# These lock the fix AND the two regressions it must not introduce: the reconnect
+# watchdog is driven by `_market_data_armed` and `_ws_last_connect_at`, so a failed
+# handshake must still set both — otherwise the feed could never retry.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class _FakeSocket:
+    """WS handle with a controllable handshake verdict."""
+
+    def __init__(self, connected: bool = True, raises: bool = False):
+        self._connected = connected
+        self._raises = raises
+
+    def is_connected(self):
+        if self._raises:
+            raise RuntimeError("SDK probe blew up")
+        return self._connected
+
+
+def _ws_runner(monkeypatch, handle):
+    runner, fake = _wire_runner(monkeypatch)
+    fake.ws_handle = handle
+    return runner, fake
+
+
+def _in_loop(fn):
+    """_start_ws() calls asyncio.get_running_loop() for the WS->tick bridge, so
+    every path that reaches it must run inside a loop (same as the tests above)."""
+    async def _run():
+        return fn()
+    return asyncio.run(_run())
+
+
+def test_ws_is_connected_is_fail_closed(monkeypatch):
+    runner, _ = _wire_runner(monkeypatch)
+
+    runner._ws = None
+    assert runner._ws_is_connected() is False, "no handle → not connected"
+
+    runner._ws = _FakeSocket(connected=False)
+    assert runner._ws_is_connected() is False
+
+    runner._ws = _FakeSocket(raises=True)
+    assert runner._ws_is_connected() is False, "probe error must fail CLOSED"
+
+    runner._ws = object()  # handle without is_connected()
+    assert runner._ws_is_connected() is False
+
+    runner._ws = _FakeSocket(connected=True)
+    assert runner._ws_is_connected() is True
+
+
+def test_start_ws_logs_unconfirmed_when_handshake_failed(monkeypatch, caplog):
+    runner, _ = _ws_runner(monkeypatch, _FakeSocket(connected=False))
+
+    with caplog.at_level(logging.WARNING, logger="app.strategy.strategy_runner"):
+        _in_loop(runner._start_ws)
+
+    assert "WS_START_UNCONFIRMED" in caplog.text
+    assert "WS_STARTED" not in caplog.text, "dead socket must never log as started"
+
+
+def test_start_ws_logs_started_when_handshake_confirmed(monkeypatch, caplog):
+    runner, _ = _ws_runner(monkeypatch, _FakeSocket(connected=True))
+
+    with caplog.at_level(logging.INFO, logger="app.strategy.strategy_runner"):
+        _in_loop(runner._start_ws)
+
+    assert "WS_STARTED" in caplog.text
+    assert "WS_START_UNCONFIRMED" not in caplog.text
+
+
+def test_failed_handshake_still_arms_the_reconnect_watchdog(monkeypatch):
+    """REGRESSION GUARD. `_tick_feed_watchdog` early-returns unless
+    `_market_data_armed` is True, and its no-ticks-ever trigger needs
+    `_ws_last_connect_at`. Gating either on the handshake would mean a feed that
+    fails its FIRST connect can never retry — strictly worse than the bug fixed
+    here. Both must be set even when the handshake did not open."""
+    runner, _ = _ws_runner(monkeypatch, _FakeSocket(connected=False))
+
+    _in_loop(runner._start_ws)
+
+    assert runner._market_data_armed is True
+    assert runner._ws_last_connect_at is not None
+    assert runner._ws_subscribed_symbols, "subscription set is the intended set"
+
+
+def test_reconnect_preserves_last_error_and_reports_failure(monkeypatch, caplog):
+    """The watchdog used to clear `_ws_last_error` on every attempt, wiping the
+    502/503 evidence and flickering ws.lastError to '—' in the UI. The honest
+    clear lives in the tick loop, on a real frame."""
+    from datetime import datetime, timedelta
+    from app.strategy.strategy_runner import MARKET_TZ
+
+    runner, _ = _ws_runner(monkeypatch, _FakeSocket(connected=False))
+    _in_loop(runner._start_ws)
+
+    runner._ws_last_error = "Handshake status 503 Service Unavailable"
+    monkeypatch.setattr(runner, "_is_market_hours", lambda now: True)
+    # No symbol ever ticked → worst age is None; an old connect timestamp is what
+    # trips the "connected long enough, still nothing" trigger.
+    runner._ws_last_connect_at = datetime.now(MARKET_TZ) - timedelta(seconds=600)
+    runner._ws_last_reconnect_attempt_at = None
+
+    with caplog.at_level(logging.INFO):
+        _in_loop(lambda: runner._tick_feed_watchdog(datetime.now(MARKET_TZ)))
+
+    assert runner._ws_reconnect_count == 1, "an attempt must still be counted"
+    assert runner._ws_last_error == "Handshake status 503 Service Unavailable"
+    assert "WS_RECONNECT_FAILED" in caplog.text
+    assert "WS_RECONNECT_DONE" not in caplog.text
+
+
+def test_reconnect_reports_success_when_handshake_opens(monkeypatch, caplog):
+    from datetime import datetime, timedelta
+    from app.strategy.strategy_runner import MARKET_TZ
+
+    runner, _ = _ws_runner(monkeypatch, _FakeSocket(connected=True))
+    _in_loop(runner._start_ws)
+
+    monkeypatch.setattr(runner, "_is_market_hours", lambda now: True)
+    runner._ws_last_connect_at = datetime.now(MARKET_TZ) - timedelta(seconds=600)
+    runner._ws_last_reconnect_attempt_at = None
+
+    with caplog.at_level(logging.INFO):
+        _in_loop(lambda: runner._tick_feed_watchdog(datetime.now(MARKET_TZ)))
+
+    assert "WS_RECONNECT_DONE" in caplog.text
+    assert "WS_RECONNECT_FAILED" not in caplog.text

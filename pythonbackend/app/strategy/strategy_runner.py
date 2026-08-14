@@ -45,7 +45,7 @@ from app.strategy.recovery_service import RecoveryService
 from app.strategy.bar_processor import BarProcessor
 from app.strategy.entry_coordinator import EntryCoordinator
 from app.strategy.exit_coordinator import ExitCoordinator
-from app.strategy.tick_processor import TickProcessor
+from app.strategy.tick_processor import TickProcessor, ws_handshake_confirmed
 from app.strategy.runner_policy import (  # noqa: F401  (re-exports; moved in Phase 7)
     TICK_STALE_WARN_SEC, WS_RECONNECT_STALE_SEC,
     WS_RECONNECT_COOLDOWN_SEC, TICK_TRADE_BLOCK_SEC,
@@ -925,7 +925,18 @@ class StrategyRunner:
             self._ws_last_connect_at = datetime.now(MARKET_TZ)
             self._ws_subscribed_count = len(symbols)
             self._ws_subscribed_symbols = list(symbols)
-            logger.info(f"WS_STARTED | symbols={len(symbols)}")
+            # The Fyers SDK's connect() calls on_open() unconditionally after a 2s
+            # sleep — it never checks the handshake — so subscribe() returns clean
+            # against a socket that got a 502/503. Report what actually happened;
+            # a dead feed must never log as a live one (RCA 2026-08-14).
+            if self._ws_is_connected():
+                logger.info(f"WS_STARTED | symbols={len(symbols)}")
+            else:
+                logger.warning(
+                    f"WS_START_UNCONFIRMED | symbols={len(symbols)} "
+                    f"| handshake not confirmed — no frames will arrive until it opens "
+                    f"| last_error={self._ws_last_error}"
+                )
             # Phase B3 — market-data readiness transition. Log only on False→True
             # to avoid spam if _start_ws is re-entered (no-op when already armed).
             if not self._market_data_armed:
@@ -939,6 +950,14 @@ class StrategyRunner:
             logger.error(f"WS_START_ERROR | {e}", exc_info=True)
             self._ws = None
             self._log_startup_timing("WS_SUBSCRIBE_FAIL", error=type(e).__name__)
+
+    def _ws_is_connected(self) -> bool:
+        """True only when the WS handshake actually opened (fail-closed).
+
+        Thin accessor over the shared authority so callers holding a runner
+        (health route, logging below) do not each re-implement the probe.
+        """
+        return ws_handshake_confirmed(self._ws)
 
     def _stop_ws(self) -> None:
         """Close the active WebSocket connection, if any."""
