@@ -36,6 +36,25 @@ from app.strategy.trade_state import update_floating_pnl
 from app.strategy.types import STRIKE_ORDER, StrikeLabel, TradeSource
 from app.strategy.utils import MARKET_TZ
 
+
+def ws_handshake_confirmed(ws: Any) -> bool:
+    """True only when the WS handshake actually opened.
+
+    Single handshake-truth authority for logging, health and feed usability. The
+    Fyers SDK sets its internal socket object exclusively in __on_open, so
+    is_connected() is False for a socket whose handshake was rejected (502/503)
+    even though connect() and subscribe() returned without raising — the exact
+    state that logged six successful reconnects against a dead feed on
+    2026-08-14. Fail-closed: no handle, or any probe error → False.
+    """
+    if ws is None:
+        return False
+    try:
+        return bool(ws.is_connected())
+    except Exception:
+        return False
+
+
 logger = logging.getLogger("app.strategy.strategy_runner")
 
 
@@ -809,12 +828,8 @@ class TickProcessor:
         subs = list(self._r._ws_subscribed_symbols)
         sub_count = len(subs)
 
-        ws_connected = False
-        if self._r._ws is not None:
-            try:
-                ws_connected = bool(self._r._ws.is_connected())
-            except Exception:
-                ws_connected = True  # handle exists; SDK probe failed — assume connected
+        # Single handshake-truth authority (fail-closed).
+        ws_connected = ws_handshake_confirmed(self._r._ws)
 
         stale: list[str] = []
         worst_age: float | None = None
@@ -966,11 +981,20 @@ class TickProcessor:
             self._r._ws_reconnect_count += 1
             self._r._ws_last_reconnect_at = datetime.now(MARKET_TZ)
             self._r._ws_last_reconnect_reason = reason
-            self._r._ws_last_error = None  # cleared on reconnect; fresh ticks confirm recovery
-            logger.info(
-                f"WS_RECONNECT_DONE | count={self._r._ws_reconnect_count} "
-                f"| resubscribed={self._r._ws_subscribed_count}"
-            )
+            # _ws_last_error is NOT cleared here. Clearing it on every attempt wiped
+            # the 502/503 evidence and made a dead feed read as recovered; the honest
+            # clear already happens in the tick loop when a real frame arrives.
+            if ws_handshake_confirmed(self._r._ws):
+                logger.info(
+                    f"WS_RECONNECT_DONE | count={self._r._ws_reconnect_count} "
+                    f"| resubscribed={self._r._ws_subscribed_count}"
+                )
+            else:
+                logger.warning(
+                    f"WS_RECONNECT_FAILED | count={self._r._ws_reconnect_count} "
+                    f"| resubscribed={self._r._ws_subscribed_count} "
+                    f"| handshake not confirmed | last_error={self._r._ws_last_error}"
+                )
         except Exception as e:  # noqa: BLE001 — watchdog must never crash the tick loop
             logger.error(f"WS_RECONNECT_ERROR | {e}", exc_info=True)
         finally:

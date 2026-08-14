@@ -80,12 +80,10 @@ async def market_data_health(index: str = "NIFTY") -> dict[str, Any]:
     warnings: list[str] = []
 
     # ── WS section ────────────────────────────────────────────────────────────
-    ws_connected = False
-    if runner is not None and runner._ws is not None:
-        try:
-            ws_connected = bool(runner._ws.is_connected())
-        except Exception:
-            ws_connected = True  # handle exists; SDK call failed — assume connected
+    # Single handshake-truth authority, fail-closed: a handle that cannot be probed
+    # is not evidence of a live feed. Assuming connected here hid a dead socket
+    # behind a green health response (RCA 2026-08-14).
+    ws_connected = runner._ws_is_connected() if runner is not None else False
 
     ws_last_connect_at = runner._ws_last_connect_at if runner else None
     ws_last_disconnect_at = runner._ws_last_disconnect_at if runner else None
