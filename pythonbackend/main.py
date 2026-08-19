@@ -33,6 +33,8 @@ from app.routes.live_risk_routes import router as live_risk_router
 from app.routes.live_capability_routes import router as live_capability_router
 from app.routes.system_info_routes import router as system_info_router
 from app.routes.live_execution_arm_routes import router as live_execution_arm_router
+# BRANCH-ONLY (c6-single-leg-live-validation) — supervised single-leg validation API.
+from app.routes.c6_validation_routes import router as c6_validation_router
 from app.routes.live_execution_mode_routes import router as live_execution_mode_router
 from app.routes.broker_account_routes import router as broker_account_router
 from app.routes.symbol_validate_routes import router as symbol_validate_router
@@ -311,6 +313,7 @@ ROUTERS: list[tuple[Any, dict[str, Any]]] = [
     (live_capability_router, {}),
     (system_info_router, {}),
     (live_execution_arm_router, {}),
+    (c6_validation_router, {}),
     (live_execution_mode_router, {}),
     (broker_account_router, {}),
     (symbol_validate_router, {}),

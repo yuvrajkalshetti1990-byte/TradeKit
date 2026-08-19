@@ -221,18 +221,39 @@ class ExecutionService:
         # _build_live_legs and any broker submission. ENTRY ONLY: execute_exit is
         # deliberately NOT guarded, so an already-open single-leg position can
         # always be flattened. Lift this when reconciliation is leg-aware.
+        #
+        # ── BRANCH-ONLY (c6-single-leg-live-validation) — supervised validation ──
+        # Normal behavior is UNCHANGED: with no supervised-validation authorization
+        # held (the default, and the only state a plain deploy can produce), the
+        # decision below is a rejection for every LIVE CE/PE entry, with the SAME
+        # error code, the SAME blockers list and the SAME message as main. The only
+        # thing this branch adds is that an explicitly authorized operator can
+        # NARROW the rejection to a deliberately tiny supervised window: CE_ONLY or
+        # PE_ONLY, 1 lot, 1 strike, 1 open position, authorization held in process
+        # memory only (dies on restart). See app/services/c6_validation_gate.py.
+        # STRADDLE / BOTH / STR / absent option_type never enter this branch — _c6
+        # stays None and the dispatch below is byte-identical to main.
         _ot = getattr(kwargs.get("option_type"), "value", kwargs.get("option_type"))
+        _c6 = None
         if _ot in ("CE", "PE"):
+            from app.services.c6_validation_gate import decide_single_leg_entry
+            _c6 = decide_single_leg_entry(
+                self._runner, option_type=_ot, label=kwargs.get("label"),
+                is_long=getattr(kwargs.get("direction"), "value",
+                                kwargs.get("direction")) == "LONG")
+        if _c6 is not None and not _c6["allowed"]:
             logger.error(
                 "SR_ENTRY_BLOCKED | reason=SINGLE_LEG_LIVE_NOT_CERTIFIED | "
-                "mode=LIVE | optionType=%s | action=DROP_TRADE", _ot)
+                "mode=LIVE | optionType=%s | action=DROP_TRADE | c6Status=%s | "
+                "validationBlockers=%s", _ot, _c6["status"], _c6["blockers"])
             return self._result(
                 False, "SINGLE_LEG_LIVE_BLOCKED",
                 f"LIVE entry rejected: openingTradeMode {_ot}_ONLY is not "
                 "reconciliation-certified for LIVE execution (single-leg positions "
                 "are mis-reconciled as flat). Use BOTH for LIVE, or run "
                 f"{_ot}_ONLY in PAPER.",
-                {"blockers": ["SINGLE_LEG_LIVE_NOT_CERTIFIED"], "optionType": _ot})
+                {"blockers": ["SINGLE_LEG_LIVE_NOT_CERTIFIED"], "optionType": _ot,
+                 "c6Validation": _c6})
         return await self._live_entry(is_forced_entry=is_forced_entry, **kwargs)
 
     # ── Exit ─────────────────────────────────────────────────────────────────
@@ -245,6 +266,11 @@ class ExecutionService:
         fake-close a real broker position)."""
         if not self._is_live():
             return await self._runner.paper_execution_adapter.close_strategy_trade(**kwargs)
+        # BRANCH-ONLY: §7 validation exit marker. Fully guarded, log-only — it can
+        # neither block nor delay an exit. Exits stay UNGUARDED by design: an
+        # already-open single-leg position must always be flattenable.
+        from app.services.c6_validation_gate import log_validation_exit
+        log_validation_exit(self._runner, kwargs)
         return await self._live_exit(**kwargs)
 
     # ── LIVE (dormant / fail-closed) ─────────────────────────────────────────

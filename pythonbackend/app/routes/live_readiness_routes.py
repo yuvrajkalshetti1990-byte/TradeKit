@@ -68,6 +68,11 @@ async def live_readiness() -> dict[str, Any]:
         verdict["executionMode"] = "LIVE" if str(get_selected_mode()).upper() == "LIVE" else "PAPER"
     except Exception:
         verdict["executionMode"] = "PAPER"
+    # BRANCH-ONLY (c6-single-leg-live-validation) — §6 visibility. BLOCKED unless an
+    # operator holds a live supervised-validation authorization in this process.
+    from app.services.c6_validation_gate import status as _c6_status, authorization_state
+    verdict["c6SingleLegLive"] = _c6_status()
+    verdict["c6SingleLegValidation"] = authorization_state()
     return {"status": "success", "data": verdict}
 
 
