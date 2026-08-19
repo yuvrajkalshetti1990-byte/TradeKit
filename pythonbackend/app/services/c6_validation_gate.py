@@ -69,9 +69,10 @@ AUTHORIZATION_PHRASE = "AUTHORIZE C6 SUPERVISED SINGLE LEG LIVE VALIDATION"
 #: Supervised means supervised: one lot, one strike, one open position.
 MAX_VALIDATION_LOTS = 1
 
-#: Authorization self-expires. A supervised test is minutes; this is a backstop for
-#: an operator who forgets to revoke, not a working window.
-AUTH_TTL_SEC = 2 * 60 * 60
+#: Authorization self-expires after 60 minutes. A supervised test is minutes; this is
+#: a backstop for an operator who forgets to revoke, not a working window. Re-authorize
+#: (same phrase) to extend if a session genuinely runs longer.
+AUTH_TTL_SEC = 60 * 60
 
 _VALID_SHAPES = ("CE", "PE")
 

@@ -45,7 +45,7 @@ authorization constraint applies to it; it takes the unchanged production path.
 
 Process memory only. Not the DB, not a config file, not an env var, not a UI switch,
 not reachable from any trading configuration. `pm2 restart` / redeploy / crash →
-back to `BLOCKED`. Self-expires after 2 hours.
+back to `BLOCKED`. **Self-expires after 60 minutes** (re-POST the same phrase to extend).
 
 ```bash
 # state (read-only)
@@ -77,7 +77,7 @@ Nobody has to read source to know the state.
 ## Logs
 
 ```
-C6_SINGLE_LEG_VALIDATION_AUTHORIZED | status=SUPERVISED_VALIDATION | operator=… | ttlSec=7200 | gitSha=…
+C6_SINGLE_LEG_VALIDATION_AUTHORIZED | status=SUPERVISED_VALIDATION | operator=… | ttlSec=3600 | gitSha=…
 C6_SINGLE_LEG_VALIDATION      | mode=LIVE | shape=CE_ONLY | side=SHORT | strike=S3 | lots=1 | gitSha=…
 C6_SINGLE_LEG_VALIDATION_EXIT | shape=CE_ONLY | side=SHORT | strike=S3 | tradeId=… | reason=… | gitSha=…
 SR_ENTRY_BLOCKED | reason=SINGLE_LEG_LIVE_NOT_CERTIFIED | … | c6Status=BLOCKED | validationBlockers=[…]

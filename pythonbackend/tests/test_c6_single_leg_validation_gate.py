@@ -21,6 +21,7 @@ import ast
 import inspect
 import pathlib
 import time
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -151,6 +152,27 @@ async def test_validation_mode_allows_one_lot_one_strike(opt, long):
     assert reached[0]["option_type"] in ("CE", "PE")
 
 
+def test_readiness_reports_exactly_the_two_required_status_strings():
+    """§6 — the operator must never have to read source to know the state.
+    Behavioral: status() is BLOCKED unauthorized, SUPERVISED_VALIDATION authorized.
+    Structural: /api/v1/live/readiness publishes that SAME value as c6SingleLegLive."""
+    assert gate.status() == "BLOCKED"
+    _authorize()
+    assert gate.status() == "SUPERVISED_VALIDATION"
+    gate.revoke(operator="tester")
+    assert gate.status() == "BLOCKED"
+
+    tree = ast.parse(pathlib.Path(
+        "app/routes/live_readiness_routes.py").read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "live_readiness")
+    assigns = {ast.unparse(a.targets[0]): ast.unparse(a.value)
+               for a in ast.walk(fn) if isinstance(a, ast.Assign)}
+    assert assigns.get("verdict['c6SingleLegLive']") == "_c6_status()", \
+        "readiness must publish the gate's own status(), not a re-derived value"
+    assert assigns.get("verdict['c6SingleLegValidation']") == "authorization_state()"
+
+
 def test_validation_status_is_visible_and_names_the_constraints():
     _authorize()
     st = gate.authorization_state()
@@ -274,12 +296,44 @@ def test_revoke_returns_to_blocked_immediately():
     assert gate.status() == gate.STATUS_BLOCKED
 
 
-def test_authorization_expires_on_its_own():
+def test_authorization_ttl_is_sixty_minutes():
+    """Operator-set bound. A supervised test is minutes; 60m is the forget-to-revoke
+    backstop, not a working window."""
+    assert gate.AUTH_TTL_SEC == 60 * 60 == 3600
+    st = _authorize()
+    assert st["constraints"]["authTtlSec"] == 3600
+
+    authorized_at = datetime.fromisoformat(st["authorizedAt"])
+    expires_at = datetime.fromisoformat(st["expiresAt"])
+    assert (expires_at - authorized_at) == timedelta(minutes=60)
+
+
+def test_authorization_is_still_live_just_before_the_ttl_and_dead_just_after():
     _authorize()
-    gate._auth["_expires_monotonic"] = time.monotonic() - 1
+    # The stored value is the DEADLINE. Fresh grant -> ~AUTH_TTL_SEC of runway left.
+    assert gate.AUTH_TTL_SEC - 5 < gate._auth["_expires_monotonic"] - time.monotonic() \
+        <= gate.AUTH_TTL_SEC
+
+    gate._auth["_expires_monotonic"] = time.monotonic() + 30    # 59m30s elapsed
+    assert gate.is_authorized() is True
+    assert gate.status() == gate.STATUS_SUPERVISED_VALIDATION
+
+    gate._auth["_expires_monotonic"] = time.monotonic() - 1     # 60m01s elapsed
     assert gate.is_authorized() is False
     assert gate.status() == gate.STATUS_BLOCKED
     assert gate.authorization_state()["expired"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_expired_authorization_blocks_a_single_leg_live_entry():
+    """Expiry is not cosmetic — it must actually fail the entry closed."""
+    _authorize()
+    gate._auth["_expires_monotonic"] = time.monotonic() - 1
+    svc, reached = _svc(live=True, lots=1)
+    res = await _entry(svc, opt=OptionType.CE)
+    assert res.error_code == "SINGLE_LEG_LIVE_BLOCKED"
+    assert gate.REASON_NOT_AUTHORIZED in res.raw["c6Validation"]["blockers"]
+    assert not reached
 
 
 def test_authorization_is_process_memory_only_and_never_persisted():
