@@ -114,6 +114,27 @@ async def test_scorecard_hit_rates(client):
     assert d["observationMode"] is True
 
 
+@pytest.mark.asyncio
+async def test_scorecard_excludes_candle_fallback_rows(client):
+    """The two capture paths define a 'hit' differently (discrete samples vs
+    bar-high touch). Mixing them would bias hit rates by capture method — the
+    variable the scorecard exists to hold constant."""
+    from db.opening_move_models import upsert_outcomes, upsert_prediction
+    await upsert_prediction(_seed_prediction(tradingDate="2026-08-10"))
+    await upsert_outcomes([_seed_outcome("S2", True, trading_date="2026-08-10")])
+    # A fallback-captured session must not count toward the rates.
+    await upsert_prediction(_seed_prediction(tradingDate="2026-08-11"))
+    fb = _seed_outcome("S2", True, trading_date="2026-08-11")
+    fb["captureSource"] = "CANDLES_FALLBACK"
+    await upsert_outcomes([fb])
+
+    d = client.get("/api/v1/opening-move/scorecard").json()["data"]
+    methods = {m["method"]: m for m in d["methods"]}
+    assert methods["MAX_MOVEMENT"]["sessions"] == 1  # not 2
+    assert d["scoredCaptureSource"] == "SAMPLER_1S"
+    assert d["excludedFallbackSessions"] == 1
+
+
 def test_run_rate_limit(client, monkeypatch):
     async def fake_run(index, date, now, **kw):
         return {"tradingDate": date, "index": index, "status": "NO_TRADE",

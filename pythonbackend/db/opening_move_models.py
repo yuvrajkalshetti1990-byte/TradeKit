@@ -200,6 +200,19 @@ async def get_prediction(trading_date: str, index_name: str) -> dict[str, Any] |
     return _row_to_payload(row) if row else None
 
 
+async def get_all_predictions(index_name: str) -> list[dict[str, Any]]:
+    """Every prediction row for an index, newest first. Used by the scorecard,
+    which must not be silently truncated by the page-size clamp."""
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT * FROM opening_move_predictions WHERE index_name = ? "
+            "ORDER BY trading_date DESC",
+            (index_name,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [_row_to_payload(r) for r in rows]
+
+
 async def get_predictions_page(
     index_name: str, page: int = 1, page_size: int = 20
 ) -> dict[str, Any]:

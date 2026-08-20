@@ -83,13 +83,13 @@ function WinnerTile({ title, cand, side, showAdverse }: {
           </div>
           <div className="text-[11px] font-mono mt-1" style={{ color: 'var(--text)' }}>
             Expected 1-min: <span style={{ color: 'var(--bull)' }}>{fmt(cand.expMfePts, 1, true)} pts</span>
-            {showAdverse && (
+            {showAdverse && cand.expMaePts !== undefined && (
               <> · adverse <span style={{ color: 'var(--bear)' }}>−{fmt(cand.expMaePts)} pts</span></>
             )}
           </div>
           {showAdverse && cand.expMaePts !== undefined && (
             <div className="text-[11px] font-mono" style={{ color: 'var(--text)' }}>
-              R/R {cand.expMaePts && cand.expMfePts !== undefined
+              R/R {cand.expMfePts !== undefined
                 ? fmt(cand.expMfePts / Math.max(cand.expMaePts + (cand.spreadPts ?? 0), 0.01), 2)
                 : '—'} · spread {fmt(cand.spreadPts)}{cand.spreadSource === 'ESTIMATED' ? ' (est)' : ''}
             </div>

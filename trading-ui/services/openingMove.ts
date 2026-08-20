@@ -121,6 +121,12 @@ export interface OpeningMoveScorecardResponse {
     observationSessions: number;
     observationMode: boolean;
     probabilityBasis: string;
+    /** Only this capture path is scored — the 1s sampler and the 1-min-candle
+     *  fallback do not define a "hit" the same way, so mixing them would bias
+     *  hit rates by capture method rather than by ranking method. */
+    scoredCaptureSource: string;
+    /** Sessions captured by the candle fallback and therefore NOT scored. */
+    excludedFallbackSessions: number;
   };
 }
 

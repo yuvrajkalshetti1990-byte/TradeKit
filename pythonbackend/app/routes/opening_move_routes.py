@@ -19,6 +19,7 @@ from app.services import opening_move_model as omm
 from db.opening_move_models import (
     count_outcome_sessions,
     get_all_outcomes,
+    get_all_predictions,
     get_outcomes,
     get_prediction,
     get_predictions_page,
@@ -68,11 +69,18 @@ async def get_scorecard(index: str = "NIFTY") -> dict[str, Any]:
     calibration. Presents both methods symmetrically — no winner wording."""
     index = (index or "NIFTY").strip().upper()
     outcomes = await get_all_outcomes(index)
-    # 1-minute rows keyed by (date, label) — only the primary horizon scores.
+    # Only the primary 60s horizon scores, and only SAMPLER_1S rows: the two
+    # capture paths do not define a "hit" the same way (discrete samples vs
+    # bar-high touch), so mixing them would bias hit10Rate by capture method —
+    # the one variable this endpoint exists to hold constant.
     one_min = {(o["tradingDate"], o["label"], o["optionType"]): o
-               for o in outcomes if o["horizonS"] == 60}
+               for o in outcomes
+               if o["horizonS"] == 60 and o["captureSource"] == "SAMPLER_1S"}
+    excluded_fallback = len({o["tradingDate"] for o in outcomes
+                             if o["horizonS"] == 60
+                             and o["captureSource"] == "CANDLES_FALLBACK"})
 
-    history = await get_predictions_page(index, 1, 500)
+    history = {"rows": await get_all_predictions(index)}
     methods: dict[str, dict[str, Any]] = {
         "MAX_MOVEMENT": {"winnerKey": "maxMoveWinner"},
         "RISK_ADJUSTED": {"winnerKey": "riskAdjWinner"},
@@ -121,6 +129,8 @@ async def get_scorecard(index: str = "NIFTY") -> dict[str, Any]:
         "observationSessions": int(params["observationSessions"]),
         "observationMode": sessions < int(params["observationSessions"]),
         "probabilityBasis": "MODEL_UNCALIBRATED",
+        "scoredCaptureSource": "SAMPLER_1S",
+        "excludedFallbackSessions": excluded_fallback,
     }}
 
 

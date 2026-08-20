@@ -38,6 +38,14 @@ _INDEX_SYMBOL = {"NIFTY": "NSE:NIFTY50-INDEX"}
 
 MARKET_OPEN_HMS = (9, 15, 0)
 SAMPLER_END_SECONDS = 305  # 5m horizon + 5s slack
+# 2s, not 1s: the strategy tick loop already polls fetch_quotes at 1Hz through
+# 09:15–09:20, and that is exactly the window MarketOpenEntryService depends on
+# for session-tick validity + the 60s freshness gate (CLAUDE.md §13.5/§13.6).
+# An advisory subsystem must never risk throttling the P0 live feed (§1 priority
+# ladder). 2s still yields ~30 samples inside the primary 60s horizon.
+SAMPLER_INTERVAL_SEC = 2.0
+# Armed more than this many seconds after 09:15:00 → refuse to sample.
+LATE_ARM_TOLERANCE_SEC = 2.0
 
 
 def _now_ist() -> datetime:
@@ -97,10 +105,18 @@ def _leg_greeks(
     spot_ref: float,
     dte_eff: float | None,
     ref_premium: float | None,
+    iv_spot: float | None = None,
 ) -> tuple[dict[str, Any] | None, str, list[str]]:
     """Greeks + IV for one leg: broker chain first, computed BS fallback.
     Returns (greeks_dict|None, source, flags). greeks_dict keys follow
-    greeks_from_market: price, delta, gamma, theta_per_day, vega_per_pct + iv."""
+    greeks_from_market: price, delta, gamma, theta_per_day, vega_per_pct + iv.
+
+    `iv_spot` is the spot the reference premium was TRADED at (previous close);
+    `spot_ref` is today's indicative open. They differ on a gap day and must not
+    be mixed: inverting yesterday's premium against today's gapped spot makes
+    every ITM leg look cheaper than intrinsic, so calc_implied_volatility
+    returns 0 and the whole prediction dies with NO_IV on exactly the gap
+    mornings this feature exists to measure."""
     flags: list[str] = []
     if chain:
         leg = (chain.get("strikes", {}).get(strike) or {}).get(side) or {}
@@ -115,13 +131,16 @@ def _leg_greeks(
                 "vega_per_pct": float(leg.get("vega") or 0.0),
                 "price": None,  # broker chain has no repriced value; filled below
             }, "FYERS_CHAIN_GREEKS", flags)
-    # Computed fallback: invert IV from the reference premium (prev-close LTP),
-    # then Black-Scholes at the indicative-open spot.
+    # Computed fallback: invert IV from the reference premium AT THE SPOT THAT
+    # premium was traded at (prev close), then reprice/Greek at today's spot.
     from app.models.indicator_model import calc_implied_volatility
     from app.ai_intel.forecast.greeks import greeks_from_market
     if ref_premium is None or ref_premium <= 0 or dte_eff is None:
         return None, "UNAVAILABLE", ["GREEKS_UNAVAILABLE"]
-    iv = calc_implied_volatility(spot_ref, strike, ref_premium, dte_eff, side)
+    invert_spot = iv_spot if (iv_spot and iv_spot > 0) else spot_ref
+    if invert_spot != spot_ref:
+        flags.append("IV_INVERTED_AT_PREV_CLOSE")
+    iv = calc_implied_volatility(invert_spot, strike, ref_premium, dte_eff, side)
     if not iv or iv <= 0:
         return None, "UNAVAILABLE", ["IV_SOLVER_FAILED"]
     g = greeks_from_market(spot_ref, strike, iv, dte_eff, side)
@@ -196,7 +215,8 @@ async def _run_prediction_inner(
     # 3. Spot reference + previous close.
     indicative = await fetch_indicative_open(index)
     index_sym = _INDEX_SYMBOL.get(index)
-    idx_quote = _quotes_map([index_sym]).get(index_sym, {}) if index_sym else {}
+    idx_quote = ((await asyncio.to_thread(_quotes_map, [index_sym])).get(index_sym, {})
+                 if index_sym else {})
     prev_close = idx_quote.get("prev_close_price")
     spot_ref, spot_source, gap_pts = None, None, None
     if indicative and indicative.get("price"):
@@ -205,25 +225,30 @@ async def _run_prediction_inner(
         if prev_close:
             gap_pts = spot_ref - float(prev_close)
     elif prev_close:
+        # No indicative open. The gap is UNKNOWN, not zero — persisting 0.0 here
+        # would read downstream as "flat open confirmed" and silently invent
+        # data the module promises never to invent. Left None so
+        # expected_move_1m emits GAP_UNAVAILABLE.
         spot_ref = float(prev_close)
         spot_source = "PREV_CLOSE_FALLBACK"
-        gap_pts = 0.0
+        gap_pts = None
+        inputs.setdefault("flags", []).append("SPOT_FALLBACK_PREV_CLOSE")
     inputs["spot"] = {"spotRef": spot_ref, "source": spot_source,
                       "prevClose": prev_close, "gapPts": gap_pts}
-    if spot_ref is not None and gap_pts is None:
-        inputs.setdefault("flags", []).append("SPOT_FALLBACK_PREV_CLOSE")
+    if spot_ref is not None and prev_close is None:
+        inputs.setdefault("flags", []).append("PREV_CLOSE_UNAVAILABLE")
 
     side = "CE" if direction == "UP" else ("PE" if direction == "DOWN" else None)
     dte_eff = _dte_effective(trading_date, expiry, params)
 
     # 4. One quotes call for all 10 legs: bid/ask/volume/prev-close premiums.
     leg_syms = [s.get(k) for s in strikes for k in ("ceSymbol", "peSymbol") if s.get(k)]
-    leg_quotes = _quotes_map(leg_syms) if leg_syms else {}
+    leg_quotes = await asyncio.to_thread(_quotes_map, leg_syms) if leg_syms else {}
     inputs["quotes"] = {"requested": len(leg_syms), "received": len(leg_quotes)}
 
     # 5. Broker chain with Greeks (once/day; defensive — may be None).
-    chain = fetch_option_chain_with_greeks(index_sym, strikecount=15) if (
-        side and spot_ref is not None) else None
+    chain = (await asyncio.to_thread(fetch_option_chain_with_greeks, index_sym, 15)
+             if (side and spot_ref is not None) else None)
     inputs["chainGreeks"] = {"available": bool(chain and chain.get("strikes"))}
 
     # ATM IV: median strike of the ladder, prediction side leg.
@@ -236,7 +261,8 @@ async def _run_prediction_inner(
         atm_row = next((s for s in strikes if float(s.get("strike", 0)) == atm_strike), None)
         atm_sym = (atm_row or {}).get("ceSymbol" if side == "CE" else "peSymbol")
         atm_ref_ltp = (leg_quotes.get(atm_sym) or {}).get("lp")
-        g, iv_source, _ = _leg_greeks(chain, atm_strike, side, spot_ref, dte_eff, atm_ref_ltp)
+        g, iv_source, _ = _leg_greeks(chain, atm_strike, side, spot_ref, dte_eff,
+                                      atm_ref_ltp, iv_spot=prev_close)
         if g:
             atm_iv = g.get("iv")
 
@@ -303,7 +329,8 @@ async def _run_prediction_inner(
             strike = float(s.get("strike", 0))
             q = leg["quote"]
             ref_ltp = q.get("lp")
-            g, g_source, g_flags = _leg_greeks(chain, strike, side, spot_ref, dte_eff, ref_ltp)
+            g, g_source, g_flags = _leg_greeks(chain, strike, side, spot_ref, dte_eff,
+                                               ref_ltp, iv_spot=prev_close)
             if g is None:
                 candidates.append({
                     "label": s.get("label"), "strike": strike, "symbol": leg["symbol"],
@@ -392,18 +419,40 @@ async def capture_outcomes(index: str, trading_date: str) -> dict[str, Any]:
         wait = (open_dt - _now_ist()).total_seconds()
         if wait > 0:
             await asyncio.sleep(wait)
+        elif wait < -LATE_ARM_TOLERANCE_SEC:
+            # Armed after the open (restart mid-window). Sampling from here would
+            # anchor openPremium to a mid-window price and emit SAMPLER_1S rows
+            # that then suppress the candle fallback — a false miss recorded as
+            # real data. Bail loudly so the 09:21:30 fallback owns the capture.
+            logger.warning("OPENING_MOVE_SAMPLER_LATE_ARM | lateBy=%.1fs — "
+                           "deferring to candle fallback", -wait)
+            return {"status": "SKIPPED", "reason": "LATE_ARM"}
 
         series: dict[str, list[tuple[float, float]]] = {sym: [] for sym in symbols}
+        # A leg's first accepted sample must be a REAL today-session trade.
+        # Options have no pre-open session: at 09:15:00.0 `lp` is still
+        # yesterday's last trade, and anchoring openPremium to it would fold the
+        # entire overnight gap into movePts/MFE and fire phantom +10/+15 hits.
+        # Same guard the runner uses for the WS snapshot (CLAUDE.md "Broker
+        # snapshot corruption guard"): volume traded today > 0.
+        session_open: dict[str, bool] = {sym: False for sym in symbols}
         while True:
             t = (_now_ist() - open_dt).total_seconds()
             if t > SAMPLER_END_SECONDS:
                 break
             qm = await asyncio.to_thread(_quotes_map, symbols)
             for sym, v in qm.items():
+                if sym not in series:
+                    continue
                 lp = v.get("lp")
-                if lp and lp > 0 and sym in series:
-                    series[sym].append((t, float(lp)))
-            await asyncio.sleep(1.0)
+                if not lp or lp <= 0:
+                    continue
+                if not session_open[sym]:
+                    if not (v.get("volume") or 0) > 0:
+                        continue  # still yesterday's print — not a today tick
+                    session_open[sym] = True
+                series[sym].append((t, float(lp)))
+            await asyncio.sleep(SAMPLER_INTERVAL_SEC)
 
         rows = []
         for label, ot, sym in legs:

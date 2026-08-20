@@ -127,16 +127,23 @@ async def run_tick(now: datetime | None = None) -> None:
     if "predict" not in _state.fired and sec >= _hhmmss_to_seconds(PREDICT_FIRE_TIME_IST):
         from app.services.opening_move_service import run_prediction
         if sec > _hhmmss_to_seconds(PREDICT_DEADLINE_IST):
-            from db.opening_move_models import upsert_prediction
+            from db.opening_move_models import get_prediction, upsert_prediction
             _state.fired.add("predict")
-            reason = (_state.last_predict_result or {}).get("reason", "DEADLINE_PASSED")
-            await upsert_prediction({
-                "tradingDate": today, "index": _INDEX, "status": "SKIPPED_LATE",
-                "noTradeReason": reason, "triggerType": "SCHEDULED",
-                "probabilityBasis": "MODEL_UNCALIBRATED", "candidates": [],
-            })
-            logger.warning("OPENING_MOVE_SKIPPED_LATE | index=%s | lastRetry=%s",
-                           _INDEX, reason)
+            # Only stamp SKIPPED_LATE when nothing was persisted today. The
+            # upsert rewrites every column, so an unconditional write would
+            # destroy a real prediction (e.g. an operator's POST /run at
+            # 09:14) and leave arm_sampler with no candidates to measure.
+            if await get_prediction(today, _INDEX) is not None:
+                logger.info("OPENING_MOVE_DEADLINE_PASSED | row already exists — kept")
+            else:
+                reason = (_state.last_predict_result or {}).get("reason", "DEADLINE_PASSED")
+                await upsert_prediction({
+                    "tradingDate": today, "index": _INDEX, "status": "SKIPPED_LATE",
+                    "noTradeReason": reason, "triggerType": "SCHEDULED",
+                    "probabilityBasis": "MODEL_UNCALIBRATED", "candidates": [],
+                })
+                logger.warning("OPENING_MOVE_SKIPPED_LATE | index=%s | lastRetry=%s",
+                               _INDEX, reason)
         else:
             result = await run_prediction(
                 _INDEX, today, now, prev_day_levels=_state.prev_day_levels)
@@ -203,6 +210,17 @@ def start_scheduler() -> None:
 async def stop_scheduler() -> None:
     global _task, _running
     _running = False
+    # Cancel the outcome sampler too — a shutdown inside 09:15–09:20 would
+    # otherwise leave a 5-minute loop hitting the broker from a torn-down
+    # process ("Task was destroyed but it is pending").
+    sampler = _state.sampler_task
+    if sampler is not None and not sampler.done():
+        sampler.cancel()
+        try:
+            await sampler
+        except (asyncio.CancelledError, Exception):
+            pass
+    _state.sampler_task = None
     if _task is not None:
         _task.cancel()
         try:

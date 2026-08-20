@@ -108,6 +108,25 @@ async def test_skipped_late_row_written_after_deadline(om_env):
 
 
 @pytest.mark.asyncio
+async def test_skipped_late_never_overwrites_an_existing_prediction(om_env):
+    """Operator runs POST /run at 09:14; the deadline tick must not replace that
+    real prediction with an empty SKIPPED_LATE row (which would also leave
+    arm_sampler with no candidates and lose the whole session's capture)."""
+    calls, _ = om_env
+    await upsert_prediction({
+        "tradingDate": _DAY, "index": "NIFTY", "status": "TRADE",
+        "triggerType": "MANUAL", "maxMoveWinner": "S2",
+        "candidates": [{"label": "S2"}],
+    })
+    await oms.run_tick(_at("09:13:20"))
+    row = await get_prediction(_DAY, "NIFTY")
+    assert row["status"] == "TRADE"
+    assert row["triggerType"] == "MANUAL"
+    assert row["candidates"] == [{"label": "S2"}]
+    assert "predict" in oms._state.fired
+
+
+@pytest.mark.asyncio
 async def test_sampler_armed_once_only_with_candidates(om_env):
     calls, predict_results = om_env
     predict_results["value"] = {"status": "TRADE", "candidates": [{"label": "S3"}]}
