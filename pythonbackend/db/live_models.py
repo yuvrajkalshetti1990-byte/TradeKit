@@ -492,6 +492,46 @@ async def set_trade_execution_id(trade_id: str, execution_id: str) -> bool:
         return (cur.rowcount or 0) > 0
 
 
+async def set_trade_entry_price(trade_id: str, entry_price: float) -> bool:
+    """Lock a strategy trades row's ``entry_price`` to the BROKER FILL average.
+
+    Why this exists as a separate additive UPDATE (same precedent as
+    ``set_trade_execution_id`` above): ``db.models.save_trade`` writes ``entry_price``
+    ONLY in its INSERT branch — the UPDATE branch does not list the column at all. So
+    ``live_fill_bridge`` could set ``trade.entry_price`` in memory and persist, and the
+    fill price was silently dropped on every LIVE trade; the row kept the provisional
+    decision-time LTP forever. (Realized P&L was unaffected because ``_book_live_close``
+    computes it from raw fills, which is why this went unseen.)
+
+    STATUS-AGNOSTIC BY DESIGN. The broker fill is the truth about what was paid, and it
+    stays the truth after the trade closes — a position can be exited before its entry
+    fill is confirmed (observed 2026-08-20: exit at 09:15:14, entry fill confirmed at
+    09:15:15). Gating this on status would leave exactly that trade permanently wrong.
+    Writes ONE column; touches no status, P&L, exit or provenance field.
+
+    Rejects a non-positive or non-finite price (never overwrite a real entry with 0).
+    Returns True when a row was updated."""
+    import math
+
+    from db.database import get_db_connection
+
+    # Strict: a str/None/bool price is a CALLER error, not something to coerce — a
+    # money column must never be written from a guessed conversion.
+    if not isinstance(entry_price, (int, float)) or isinstance(entry_price, bool):
+        return False
+    price = float(entry_price)
+    if not math.isfinite(price) or price <= 0:
+        return False
+
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            "UPDATE trades SET entry_price = ? WHERE trade_id = ?",
+            (price, trade_id),
+        )
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
 async def get_trade_execution_id(trade_id: str) -> str | None:
     """Read back the execution_id stamped on a trades row, or None (legacy/PAPER)."""
     from db.database import get_db_connection
