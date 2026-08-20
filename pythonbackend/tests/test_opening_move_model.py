@@ -43,11 +43,22 @@ def test_gap_agreeing_adds_and_opposing_subtracts():
 def test_level_ahead_dampens_and_levels_missing_flagged():
     no_lvl = m.expected_move_1m("UP", 0.68, 18.7, None, None, 24000, P)
     assert "LEVELS_UNAVAILABLE" in no_lvl["flags"]
-    ahead = m.expected_move_1m("UP", 0.68, 18.7, None, {"prevHigh": 24005.0}, 24000, P)
+    ahead = m.expected_move_1m("UP", 0.68, 18.7, None, {"resistance": 24005.0}, 24000, P)
     assert ahead["muFavPts"] == pytest.approx(no_lvl["muFavPts"] * P["levelDampener"])
     assert "LEVEL_DAMPENED" in ahead["flags"]
-    behind = m.expected_move_1m("UP", 0.68, 18.7, None, {"prevLow": 23900.0}, 24000, P)
+    behind = m.expected_move_1m("UP", 0.68, 18.7, None, {"support": 23900.0}, 24000, P)
     assert behind["muFavPts"] == pytest.approx(no_lvl["muFavPts"])
+
+
+def test_non_numeric_provenance_keys_are_never_treated_as_prices():
+    """The levels dict also carries an asOf stamp; only support/resistance are
+    prices and everything else must be ignored, not coerced."""
+    res = m.expected_move_1m("UP", 0.68, 18.7, None,
+                             {"support": 23900.0, "resistance": 24005.0,
+                              "prevClose": 23950.0, "asOf": "2026-08-19T15:30:00+05:30"},
+                             24000, P)
+    assert "LEVEL_DAMPENED" in res["flags"]
+    assert isinstance(res["muFavPts"], float)
 
 
 # ── probabilities ────────────────────────────────────────────────────────────
@@ -108,11 +119,22 @@ def test_rank_empty_and_nonviable():
     ("UP", None, {}, "LOW_CONFIDENCE"),
     ("UP", 0.70, {"strikes": False}, "NO_STRIKES"),
     ("UP", 0.70, {"strikes": True, "spotRef": False}, "NO_SPOT_REFERENCE"),
-    ("UP", 0.70, {"strikes": True, "spotRef": True, "atmIv": False}, "NO_IV"),
-    ("UP", 0.70, {"strikes": True, "spotRef": True, "atmIv": True}, None),
+    ("UP", 0.70, {"strikes": True, "spotRef": True, "optionBaseline": False}, "NO_OPTION_BASELINE"),
+    ("UP", 0.70, {"strikes": True, "spotRef": True, "optionBaseline": True}, None),
 ])
 def test_no_trade_guard_order(direction, conf, avail, expected):
     assert m.no_trade_reason(direction, conf, avail, P) == expected
+
+
+def test_missing_live_preopen_greeks_is_not_a_no_trade_condition():
+    """Fyers does not refresh IV/Greeks/OI-change while the market is closed.
+    A previous-session baseline is a COMPLETE information set for this
+    prediction — absence of live pre-open Greeks must never block it."""
+    avail = {"strikes": True, "spotRef": True, "optionBaseline": True}
+    assert m.no_trade_reason("UP", 0.70, avail, P) is None
+    # Only the total absence of any previous-session option data blocks.
+    avail["optionBaseline"] = False
+    assert m.no_trade_reason("UP", 0.70, avail, P) == "NO_OPTION_BASELINE"
 
 
 # ── spread / liquidity flags ─────────────────────────────────────────────────

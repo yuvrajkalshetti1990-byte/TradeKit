@@ -158,9 +158,38 @@ export default function OpeningMoveCard({
           <div className="text-[11px] font-mono mt-1 flex flex-wrap gap-x-3 gap-y-1" style={{ color: 'var(--text-mid)' }}>
             <span>Spot {fmt(p.spotRef, 1)}{p.spotSource ? ` (${p.spotSource})` : ''}</span>
             <span>Prev close {fmt(p.prevClose, 1)}</span>
-            <span>Gap {fmt(p.gapPts, 1, true)}</span>
-            <span>ATM IV {fmt(p.atmIvPct)}%{p.ivSource ? ` (${p.ivSource === 'FYERS_CHAIN_GREEKS' ? 'broker' : 'computed'})` : ''}</span>
+            <span>Gap {fmt(p.gapPts, 1, true)}{p.gapPct != null ? ` (${fmt(p.gapPct, 2, true)}%)` : ''}</span>
+            <span>ATM IV {fmt(p.atmIvPct)}%</span>
             <span>predicted {istTime(p.updatedAt ?? p.createdAt)}</span>
+          </div>
+          <div className="text-[11px] font-mono mt-1 flex flex-wrap gap-x-3 gap-y-1" style={{ color: 'var(--text-mid)' }}>
+            <span>Support {fmt(p.support, 1)}</span>
+            <span>Resistance {fmt(p.resistance, 1)}</span>
+            <span>Invalidation {fmt(p.invalidationLevel, 1)}</span>
+            <span>Expected move {fmt(p.expectedMovePts, 1)}</span>
+          </div>
+          {/* The information boundary is the honesty guarantee of this whole
+              section: option sensitivities are the PREVIOUS session's, because
+              Fyers does not refresh Greeks/IV while the market is closed. */}
+          <div className="text-[10px] mt-1 flex flex-wrap gap-x-2 gap-y-1 items-center">
+            <span className="tk-pill tk-pill-dim" title={`Every input was frozen at ${istTime(p.informationSet?.freezeAt)} IST. Nothing observed after that time reached this prediction.`}>
+              FROZEN {istTime(p.informationSet?.freezeAt)}
+            </span>
+            <span className="tk-pill tk-pill-dim" title="Option sensitivities come from the previous session — Fyers does not refresh IV/Greeks/OI-change while the market is closed.">
+              BASELINE: PREV SESSION
+            </span>
+            {p.chainFreshness && (
+              <span className="tk-pill tk-pill-dim" title="Empirical check: pre-open chain LTP compared against the previous session's close.">
+                CHAIN {p.chainFreshness.replace(/_/g, ' ')}
+              </span>
+            )}
+            {p.chainUsedAsLive && <span className="tk-pill tk-pill-warn">LIVE CHAIN USED</span>}
+            {!!p.informationSet?.boundaryViolations?.length && (
+              <span className="tk-pill" style={{ color: 'var(--bear)' }}
+                title={p.informationSet.boundaryViolations.join(', ')}>
+                ⚠ {p.informationSet.boundaryViolations.length} BOUNDARY VIOLATION(S)
+              </span>
+            )}
           </div>
 
           {p.status === 'NO_TRADE' || p.status === 'SKIPPED_LATE' || p.status === 'ERROR' ? (
@@ -193,7 +222,9 @@ export default function OpeningMoveCard({
                 <table className="w-full text-[10px] font-mono">
                   <thead>
                     <tr>
-                      {['Leg', 'Premium est', 'Δ', 'Γ', 'IV', 'Spread', 'OI', 'Vol',
+                      {['Leg', 'Moneyness', 'Premium est', 'Prev prem', 'Intrinsic', 'Extrinsic',
+                        'Δ', 'Γ', 'Θ', 'V', 'IV', 'Spread', 'OI', 'ΔOI', 'Vol',
+                        'Dist spot', 'Dist ATM',
                         'exp MFE', 'exp MAE', 'P+10', 'P+15', 'Rank Max', 'Rank Risk', 'Flags'].map((h) => (
                         <th key={h} className="tk-th text-left whitespace-nowrap">{h}</th>
                       ))}
@@ -203,13 +234,22 @@ export default function OpeningMoveCard({
                     {p.candidates.map((c) => (
                       <tr key={c.label} className="tk-tr">
                         <td className="tk-td whitespace-nowrap">{c.label} {c.strike} {p.optionSide}</td>
+                        <td className="tk-td">{c.moneyness ?? '—'}</td>
                         <td className="tk-td">{fmt(c.premiumOpenEst, 2)}</td>
+                        <td className="tk-td">{fmt(c.baselinePremium, 2)}</td>
+                        <td className="tk-td">{fmt(c.intrinsicValue, 2)}</td>
+                        <td className="tk-td">{fmt(c.extrinsicValue, 2)}</td>
                         <td className="tk-td">{fmt(c.delta, 3)}</td>
                         <td className="tk-td">{c.gamma !== undefined ? c.gamma.toFixed(5) : '—'}</td>
+                        <td className="tk-td">{fmt(c.theta, 2)}</td>
+                        <td className="tk-td">{fmt(c.vega, 2)}</td>
                         <td className="tk-td">{fmt(c.iv)}</td>
                         <td className="tk-td">{fmt(c.spreadPts)}{c.spreadSource === 'ESTIMATED' ? '*' : ''}</td>
                         <td className="tk-td">{c.oi ?? '—'}</td>
+                        <td className="tk-td">{c.oiChange ?? '—'}</td>
                         <td className="tk-td">{c.volume ?? '—'}</td>
+                        <td className="tk-td">{fmt(c.distanceFromSpot, 0, true)}</td>
+                        <td className="tk-td">{fmt(c.distanceFromAtm, 0, true)}</td>
                         <td className="tk-td">{fmt(c.expMfePts)}</td>
                         <td className="tk-td">{fmt(c.expMaePts)}</td>
                         <td className="tk-td">{pct(c.p10)}</td>
@@ -225,7 +265,47 @@ export default function OpeningMoveCard({
                 </table>
               </div>
               <div className="text-[10px] mt-1" style={{ color: 'var(--text-lo)' }}>
-                * spread estimated (no live pre-open quote)
+                * spread estimated (options rarely quote pre-open) · Greeks/IV are the
+                previous session&apos;s baseline, repriced at today&apos;s pre-open spot
+              </div>
+            </details>
+          )}
+
+          {p.informationSet && (
+            <details className="mt-2">
+              <summary className="text-[11px] cursor-pointer select-none" style={{ color: 'var(--accent)' }}>
+                Information set ({p.informationSet.inputs.length} inputs, frozen {istTime(p.informationSet.freezeAt)})
+              </summary>
+              <div className="overflow-x-auto mt-1">
+                <table className="w-full text-[10px] font-mono">
+                  <thead>
+                    <tr>
+                      {['Input', 'Value', 'Source', 'As of', 'Category', 'Accepted'].map((h) => (
+                        <th key={h} className="tk-th text-left whitespace-nowrap">{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {p.informationSet.inputs.map((i, n) => (
+                      <tr key={`${i.name}-${n}`} className="tk-tr"
+                        style={!i.accepted ? { color: 'var(--bear)' } : undefined}>
+                        <td className="tk-td whitespace-nowrap">{i.name}</td>
+                        <td className="tk-td">{i.value === null || i.value === undefined ? '—' : String(i.value)}</td>
+                        <td className="tk-td whitespace-nowrap">{i.source}</td>
+                        <td className="tk-td whitespace-nowrap">
+                          {i.asOf ? i.asOf.replace('T', ' ').slice(0, 19) : 'unstamped'}
+                        </td>
+                        <td className="tk-td">{i.category}</td>
+                        <td className="tk-td">{i.accepted ? '✓' : '✗ refused'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="text-[10px] mt-1" style={{ color: 'var(--text-lo)' }}>
+                Inputs stamped after the freeze are refused, not consumed. &quot;unstamped&quot;
+                means the source could not prove an as-of time — recorded rather than
+                assumed. Sources used: {p.informationSet.sourcesUsed.join(', ') || '—'}
               </div>
             </details>
           )}

@@ -128,15 +128,26 @@ async def test_exception_returns_default_and_does_not_escape(db_ready):
 
 @pytest.mark.asyncio
 async def test_chain_timeout_still_falls_back_to_computed_greeks(db_ready):
-    """[7] chain=None (what a timeout yields) must route to the BS path."""
-    g, source, flags = svc._leg_greeks(
-        None, 24000.0, "CE", spot_ref=24010.0, dte_eff=2.75,
-        ref_premium=145.0, iv_spot=23950.0,
+    """[7] A chain timeout leaves the leg with no chain data; the previous
+    session's candle close must still carry it through Black-Scholes."""
+    import app.services.opening_move_model as omm
+    info = omm.InformationSet(freeze_at=datetime(2026, 8, 19, 9, 13, tzinfo=_IST))
+    leg = {"label": "S3", "strike": 24000.0, "symbol": "NSE:CE1",
+           "chain": None,  # what a timed-out chain call yields
+           "candle": {"timestamp": "2026-08-19T15:29:00+05:30", "close": 145.0,
+                      "volume": 90000}}
+    g, source, flags = svc._leg_sensitivity(
+        leg, "CE", 24000.0, spot_today=24010.0, baseline_spot=23950.0,
+        dte_eff=2.75, chain_is_live=False, info=info,
     )
     assert g is not None
     assert source == "COMPUTED_BS"
     assert g["delta"] > 0 and g["iv"] > 0
     assert "GREEKS_COMPUTED_BS" in flags
+    assert "IV_INVERTED_AT_BASELINE_SPOT" in flags
+    # And the provenance was recorded against the previous session.
+    names = {r.name for r in info.records}
+    assert "S3.prevSessionPremium" in names and "S3.iv" in names
 
 
 # ── [6] no overlapping prediction runs ───────────────────────────────────────

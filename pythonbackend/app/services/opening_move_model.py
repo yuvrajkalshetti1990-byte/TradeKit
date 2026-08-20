@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -53,9 +55,133 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "dteIntradayFraction": 0.75,  # expiry-day guard: dte_eff = days + this
     "pViableFloor": 0.02,
     "observationSessions": 10,    # observation-only window: record everything, recommend nothing
+    # Fyers documents that IV/Greeks/OI-change may not refresh while the market
+    # is closed, so a pre-open chain read cannot be assumed live. The chain is
+    # still called (it is the richest per-strike source and pre-open it carries
+    # the PREVIOUS session's values, which is exactly the baseline we want), but
+    # it is labelled PREV_SESSION unless freshness is empirically proven. Flip
+    # this only once the recorded freshness evidence justifies it.
+    "useLiveChainGreeks": False,
+    # Chain LTP within this many points of the previous-session close is treated
+    # as proof the chain did NOT refresh.
+    "chainStaleEpsilonPts": 0.05,
 }
 
 _cached_params: dict[str, Any] | None = None
+
+# ── Information boundary ─────────────────────────────────────────────────────
+# Categories an input can belong to. The prediction may consume the first two
+# ONLY; anything observed after the freeze instant is validation data.
+CAT_PREMARKET_TODAY = "PREMARKET_TODAY"   # today, before the freeze (pre-open NIFTY state)
+CAT_PREV_SESSION = "PREV_SESSION"         # last completed session (option sensitivities)
+CAT_DERIVED = "DERIVED"                   # computed from the above, no new information
+
+
+@dataclass
+class InputRecord:
+    """One consumed input, with the provenance needed to audit the boundary."""
+    name: str
+    value: Any
+    source: str
+    as_of: str | None          # ISO8601 instant the value was true at
+    category: str
+    accepted: bool
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "value": self.value if _is_jsonable(self.value) else str(self.value),
+            "source": self.source,
+            "asOf": self.as_of,
+            "category": self.category,
+            "accepted": self.accepted,
+            "stamped": self.as_of is not None,
+            "note": self.note,
+        }
+
+
+def _is_jsonable(v: Any) -> bool:
+    return v is None or isinstance(v, (str, int, float, bool, list, dict))
+
+
+@dataclass
+class InformationSet:
+    """Provenance ledger enforcing the pre-open information boundary.
+
+    Every input the prediction consumes is recorded with its source and the
+    instant the value was true at. Anything stamped AFTER `freeze_at` is
+    REFUSED — the prediction must be reproducible from information that
+    existed at the freeze, and post-open data belongs to validation only.
+
+    An input whose source cannot stamp a time is accepted but recorded with
+    `stamped=false`, so the audit shows exactly which values carry no proof
+    rather than silently implying they were verified.
+    """
+    freeze_at: datetime
+    records: list[InputRecord] = field(default_factory=list)
+
+    def record(self, name: str, value: Any, *, source: str, category: str,
+               as_of: datetime | str | None = None, note: str | None = None) -> Any:
+        """Record an input and return it, or return None if it breaches the
+        boundary (the caller then treats it as unavailable)."""
+        iso = as_of.isoformat() if isinstance(as_of, datetime) else as_of
+        accepted = True
+        breach = False
+        if isinstance(as_of, datetime) and as_of > self.freeze_at:
+            accepted = False
+            breach = True
+            note = (note + " | " if note else "") + "POST_FREEZE_REJECTED"
+        self.records.append(InputRecord(
+            name=name, value=value, source=source, as_of=iso,
+            category=category, accepted=accepted, note=note,
+        ))
+        return None if breach else value
+
+    @property
+    def violations(self) -> list[str]:
+        return [r.name for r in self.records if not r.accepted]
+
+    @property
+    def unstamped(self) -> list[str]:
+        return [r.name for r in self.records if r.accepted and r.as_of is None]
+
+    def sources_used(self) -> list[str]:
+        seen: list[str] = []
+        for r in self.records:
+            if r.accepted and r.source not in seen:
+                seen.append(r.source)
+        return seen
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "freezeAt": self.freeze_at.isoformat(),
+            "inputs": [r.to_dict() for r in self.records],
+            "boundaryViolations": self.violations,
+            "unstampedInputs": self.unstamped,
+            "sourcesUsed": self.sources_used(),
+        }
+
+
+# ── Option descriptive maths (pure) ──────────────────────────────────────────
+def intrinsic_value(side: str, strike: float, spot: float) -> float:
+    return max(0.0, spot - strike) if side == "CE" else max(0.0, strike - spot)
+
+
+def extrinsic_value(side: str, strike: float, spot: float, premium: float | None) -> float | None:
+    if premium is None:
+        return None
+    return round(premium - intrinsic_value(side, strike, spot), 2)
+
+
+def classify_moneyness(side: str, strike: float, spot: float, atm_strike: float | None = None) -> str:
+    """ITM / ATM / OTM. ATM is the ladder's own ATM strike when known — never
+    inferred by rounding the spot (Architecture Law #6 keeps ATM authoritative)."""
+    if atm_strike is not None and float(strike) == float(atm_strike):
+        return "ATM"
+    if side == "CE":
+        return "ITM" if spot > strike else "OTM"
+    return "ITM" if spot < strike else "OTM"
 
 
 def _params_path() -> Path:
@@ -116,13 +242,17 @@ def expected_move_1m(
                        float(params["gapCapFrac"]) * sigma)
         mu += gap_term if (gap_pts * sign) > 0 else -gap_term
 
-    if prev_day_levels:
-        # A prior-day H/L/C level sitting close ahead in the favorable path
-        # dampens the expected push through it.
+    # Support/resistance from the previous session. Only these two named levels
+    # are consulted — the dict may also carry provenance keys (asOf) and other
+    # non-numeric metadata, which must never be treated as a price.
+    levels = prev_day_levels or {}
+    named = [levels.get("resistance"), levels.get("support")]
+    numeric = [float(x) for x in named if isinstance(x, (int, float))]
+    if numeric:
+        # A level sitting just ahead in the favorable path dampens the expected
+        # push through it.
         prox = float(params["levelProximityPts"])
-        for level in prev_day_levels.values():
-            if level is None:
-                continue
+        for level in numeric:
             ahead = (level - spot_ref) * sign
             if 0.0 < ahead <= prox:
                 mu *= float(params["levelDampener"])
@@ -273,7 +403,15 @@ def no_trade_reason(
     params: dict[str, Any],
 ) -> str | None:
     """First failing NO TRADE guard, or None when tradeable. Checked in order.
-    `availability` keys: strikes, spotRef, atmIv."""
+    `availability` keys: strikes, spotRef, optionBaseline.
+
+    NOTE: the absence of LIVE pre-open Greeks/IV is explicitly NOT a NO TRADE
+    condition. Fyers documents that IV, Greeks and OI-change may not refresh
+    while the market is closed, so a pre-open chain read is expected to be
+    unavailable or stale. The option-sensitivity baseline legitimately comes
+    from the PREVIOUS session; only the total absence of any previous-session
+    option data (`optionBaseline`) blocks a prediction.
+    """
     if direction is None:
         return "NO_DIRECTION"
     if direction in ("FLAT", "NO_TRADE"):
@@ -284,8 +422,8 @@ def no_trade_reason(
         return "NO_STRIKES"
     if not availability.get("spotRef"):
         return "NO_SPOT_REFERENCE"
-    if not availability.get("atmIv"):
-        return "NO_IV"
+    if not availability.get("optionBaseline"):
+        return "NO_OPTION_BASELINE"
     return None
 
 
