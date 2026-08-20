@@ -145,8 +145,24 @@ async def run_tick(now: datetime | None = None) -> None:
                 logger.warning("OPENING_MOVE_SKIPPED_LATE | index=%s | lastRetry=%s",
                                _INDEX, reason)
         else:
-            result = await run_prediction(
-                _INDEX, today, now, prev_day_levels=_state.prev_day_levels)
+            # Hard budget to the 09:13 deadline, mirroring the watchdog phases.py
+            # already puts on its own pre-open work. Without it a stalled broker
+            # call (the SDK sets no socket timeout) would block this tick, and
+            # with it every later job — deadline, sampler arming, fallback — for
+            # the rest of the session.
+            budget = max(_hhmmss_to_seconds(PREDICT_DEADLINE_IST) - sec, 5)
+            try:
+                result = await asyncio.wait_for(
+                    run_prediction(_INDEX, today, now,
+                                   prev_day_levels=_state.prev_day_levels),
+                    timeout=budget,
+                )
+            except asyncio.TimeoutError:
+                # Deliberately NOT marked fired: the next tick is past the
+                # deadline and writes SKIPPED_LATE, and 09:14:30 arming still
+                # happens on schedule.
+                logger.warning("OPENING_MOVE_PREDICT_WATCHDOG | budget=%.1fs", budget)
+                result = {"status": "RETRY", "reason": "WATCHDOG_TIMEOUT"}
             _state.last_predict_result = result
             if result.get("status") != "RETRY":
                 _state.fired.add("predict")

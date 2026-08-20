@@ -38,14 +38,54 @@ _INDEX_SYMBOL = {"NIFTY": "NSE:NIFTY50-INDEX"}
 
 MARKET_OPEN_HMS = (9, 15, 0)
 SAMPLER_END_SECONDS = 305  # 5m horizon + 5s slack
-# 2s, not 1s: the strategy tick loop already polls fetch_quotes at 1Hz through
-# 09:15–09:20, and that is exactly the window MarketOpenEntryService depends on
-# for session-tick validity + the 60s freshness gate (CLAUDE.md §13.5/§13.6).
-# An advisory subsystem must never risk throttling the P0 live feed (§1 priority
-# ladder). 2s still yields ~30 samples inside the primary 60s horizon.
+# 2s, not 1s. The live tick path is WS-driven (strategy_runner._ltp_cache is fed
+# by the websocket), so this REST polling does not contend with it for the tick
+# feed. It does still share the Fyers REST quotes endpoint with other REST
+# callers during 09:15–09:20 — the window MarketOpenEntryService depends on for
+# session-tick validity (§13.5/§13.6) — and an advisory subsystem must never
+# risk throttling anything the P0 path touches (§1 priority ladder). 2s still
+# yields ~30 samples inside the primary 60s horizon.
 SAMPLER_INTERVAL_SEC = 2.0
 # Armed more than this many seconds after 09:15:00 → refuse to sample.
 LATE_ARM_TOLERANCE_SEC = 2.0
+
+# The Fyers SDK passes no timeout to `requests`, so a stalled connection hangs
+# the calling thread FOREVER. Off-loading to a thread keeps the event loop
+# responsive but does not bound the await — without these budgets a single hung
+# call would block the scheduler tick, and with it the 09:13 deadline, the
+# sampler arming and the candle fallback, for the rest of the session.
+QUOTES_TIMEOUT_SEC = 8.0
+CHAIN_TIMEOUT_SEC = 10.0
+SAMPLER_QUOTES_TIMEOUT_SEC = 3.0
+
+# Serializes the scheduled run against a manual POST /run. Both call
+# run_prediction and upsert the SAME (trading_date, index) row; overlapping
+# runs would double the broker calls and let the loser's payload win.
+_predict_lock = asyncio.Lock()
+
+
+async def _call_broker(fn, *args, timeout: float, label: str, default):
+    """Run a blocking Fyers SDK call off the event loop with a hard timeout.
+
+    Follows the codebase's documented off-loading pattern
+    (context_builder._to_thread_call) and adds the deadline budget that
+    phases.py already applies to its own pre-09:13 work. On timeout or error
+    returns `default`, so the documented degraded path (computed Greeks,
+    unavailable-marked fields) owns the outcome instead of a hang.
+
+    ponytail: a timed-out call's thread keeps running to completion in the
+    default executor — Python cannot cancel it. Bounded in practice (a handful
+    of calls per session, 32-worker default pool); revisit only if the pool is
+    ever shared with something high-volume.
+    """
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("OPENING_MOVE_BROKER_TIMEOUT | call=%s | budget=%.1fs", label, timeout)
+        return default
+    except Exception:
+        logger.exception("OPENING_MOVE_BROKER_ERROR | call=%s", label)
+        return default
 
 
 def _now_ist() -> datetime:
@@ -163,10 +203,11 @@ async def run_prediction(
     or {"status": "RETRY", "reason": ...} when a required upstream row isn't
     written yet (scheduler retries until the 09:13 deadline). Never raises."""
     try:
-        return await _run_prediction_inner(
-            index, trading_date, now or _now_ist(),
-            trigger_type=trigger_type, prev_day_levels=prev_day_levels,
-        )
+        async with _predict_lock:
+            return await _run_prediction_inner(
+                index, trading_date, now or _now_ist(),
+                trigger_type=trigger_type, prev_day_levels=prev_day_levels,
+            )
     except Exception as exc:
         logger.exception("OPENING_MOVE_PREDICT_ERROR | index=%s", index)
         payload = {
@@ -215,7 +256,8 @@ async def _run_prediction_inner(
     # 3. Spot reference + previous close.
     indicative = await fetch_indicative_open(index)
     index_sym = _INDEX_SYMBOL.get(index)
-    idx_quote = ((await asyncio.to_thread(_quotes_map, [index_sym])).get(index_sym, {})
+    idx_quote = ((await _call_broker(_quotes_map, [index_sym], timeout=QUOTES_TIMEOUT_SEC,
+                                     label="index_quote", default={})).get(index_sym, {})
                  if index_sym else {})
     prev_close = idx_quote.get("prev_close_price")
     spot_ref, spot_source, gap_pts = None, None, None
@@ -243,11 +285,16 @@ async def _run_prediction_inner(
 
     # 4. One quotes call for all 10 legs: bid/ask/volume/prev-close premiums.
     leg_syms = [s.get(k) for s in strikes for k in ("ceSymbol", "peSymbol") if s.get(k)]
-    leg_quotes = await asyncio.to_thread(_quotes_map, leg_syms) if leg_syms else {}
+    leg_quotes = (await _call_broker(_quotes_map, leg_syms, timeout=QUOTES_TIMEOUT_SEC,
+                                     label="leg_quotes", default={})) if leg_syms else {}
     inputs["quotes"] = {"requested": len(leg_syms), "received": len(leg_quotes)}
 
     # 5. Broker chain with Greeks (once/day; defensive — may be None).
-    chain = (await asyncio.to_thread(fetch_option_chain_with_greeks, index_sym, 15)
+    # A timeout here is NOT fatal: chain=None routes every leg to the computed
+    # Black-Scholes path in _leg_greeks, exactly as an error response does.
+    chain = (await _call_broker(fetch_option_chain_with_greeks, index_sym, 15,
+                                timeout=CHAIN_TIMEOUT_SEC, label="chain_greeks",
+                                default=None)
              if (side and spot_ref is not None) else None)
     inputs["chainGreeks"] = {"available": bool(chain and chain.get("strikes"))}
 
@@ -440,7 +487,9 @@ async def capture_outcomes(index: str, trading_date: str) -> dict[str, Any]:
             t = (_now_ist() - open_dt).total_seconds()
             if t > SAMPLER_END_SECONDS:
                 break
-            qm = await asyncio.to_thread(_quotes_map, symbols)
+            qm = await _call_broker(_quotes_map, symbols,
+                                    timeout=SAMPLER_QUOTES_TIMEOUT_SEC,
+                                    label="sampler_quotes", default={})
             for sym, v in qm.items():
                 if sym not in series:
                     continue
