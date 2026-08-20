@@ -3,7 +3,7 @@
 #
 #   SHAPE=CE_ONLY STRIKE=S3 bash /root/TradeKit/deploy/c6_validation_run.sh
 #
-# Defaults: SHAPE=CE_ONLY STRIKE=S3 TARGET=150 SL=40 START=09:15:00
+# Defaults: SHAPE=CE_ONLY STRIKE=S3 TARGET=150 SL=20 START=09:15:00
 # Overridable: SHAPE (CE_ONLY|PE_ONLY), STRIKE (S1..S5), TARGET, SL, START.
 #
 # Does, in order: config (LONG only, chosen shape+strike, 1 lot, maxTrades 1,
@@ -18,7 +18,7 @@
 # This file exists ONLY on c6-single-leg-live-validation and goes away on rollback.
 set -u
 SHAPE="${SHAPE:-CE_ONLY}"; STRIKE="${STRIKE:-S3}"
-TARGET="${TARGET:-150}"; SL="${SL:-40}"; START="${START:-09:15:00}"
+TARGET="${TARGET:-150}"; SL="${SL:-20}"; START="${START:-09:15:00}"
 B=localhost:8000; R=/root/TradeKit
 
 case "$SHAPE" in CE_ONLY|PE_ONLY) ;; *) echo "SHAPE must be CE_ONLY or PE_ONLY"; exit 1;; esac
@@ -54,22 +54,32 @@ curl -s -X POST $B/api/v1/live/c6-single-leg-validation/authorize -H 'Content-Ty
 curl -s $B/api/v1/live/readiness | jq -c '{c6:.data.c6SingleLegLive,blockers:.data.blockers}'
 
 echo "-- 4/4 waiting for entry at $START (resolve fires automatically) --"
+# 0.3s poll: the position can be closed by an exit within ~1s (observed 2026-08-20
+# S2 STRUCTURE_BREAK at T+1s), and a reconciliation that lands after the close proves
+# nothing. Detection latency is the whole game here.
 TID=""; DEADLINE=$(( $(date -d "$START" +%s) + 165 ))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   TID=$(sqlite3 $R/strategy_data.db "SELECT trade_id FROM trades WHERE date=date('now','localtime') AND strike_label='$STRIKE' ORDER BY entry_time DESC LIMIT 1;")
-  [ -n "$TID" ] && break; sleep 2
+  [ -n "$TID" ] && break; sleep 0.3
 done
 if [ -z "$TID" ]; then
   echo "NO ENTRY by deadline — check MARKET_OPEN_ENTRY_DECISION in pm2 logs"
 else
   echo "ENTERED: $TID"
+  # RESOLVE FIRST, ask questions after. Everything else can be read post-close; a
+  # reconciliation against an OPEN single-leg position cannot. Capture the trade
+  # status at the same instant so the evidence is self-certifying: a verdict taken
+  # while status=ACTIVE is the proof, one taken after close is not.
   for LABEL in "T+0s" "T+90s"; do
     [ "$LABEL" = "T+90s" ] && sleep 90
-    echo "--- RECONCILIATION $LABEL ---"
+    ST=$(sqlite3 $R/strategy_data.db "SELECT status FROM trades WHERE trade_id='$TID';")
+    echo "--- RECONCILIATION $LABEL (trade status at call time: $ST) ---"
+    curl -s -X POST "$B/api/v1/live/reconciliation/resolve" -H "X-API-Key: $K" \
+      | jq -c --arg st "$ST" '{tradeStatusAtCall:$st,status:.data.statusValue,shapeMismatches:.data.shapeMismatches,checkedAt:.data.checkedAt}'
+    [ "$ST" = "ACTIVE" ] && echo ">>> EVIDENCE CAPTURED: reconciliation ran against an OPEN single-leg position" \
+                        || echo ">>> position already closed — this verdict does NOT close the gap"
     sqlite3 -header $R/strategy_data.db "SELECT option_type,lots,entry_price,exit_price,exit_reason,status FROM trades WHERE trade_id='$TID';"
     sqlite3 -header $R/strategy_data.db "SELECT broker_symbol,order_side,filled_qty,avg_fill_price,status FROM live_orders WHERE trade_id='$TID';"
-    curl -s -X POST "$B/api/v1/live/reconciliation/resolve" -H "X-API-Key: $K" \
-      | jq -c '{status:.data.statusValue,shapeMismatches:.data.shapeMismatches,checkedAt:.data.checkedAt}'
   done
 fi
 
