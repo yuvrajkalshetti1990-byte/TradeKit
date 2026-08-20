@@ -204,6 +204,7 @@ async def _prev_session_candle(symbol: str, trading_date: str) -> dict[str, Any]
 
 async def load_prev_session_baseline(
     index: str, trading_date: str, strikes: list[dict[str, Any]], side: str,
+    prev_close: float | None = None,
 ) -> dict[str, Any]:
     """Assemble the PREVIOUS-SESSION option baseline for the S1–S5 legs on
     `side`, merging every source this repo already persists:
@@ -224,7 +225,8 @@ async def load_prev_session_baseline(
     """
     from app.models.fyers_model import fetch_option_chain_with_greeks
     out: dict[str, Any] = {"legs": {}, "packSpot": None, "packAtmIv": None,
-                           "packDate": None, "chainRaw": None, "sources": []}
+                           "packDate": None, "chainRaw": None, "sources": [],
+                           "chainUnderlying": None, "prevClose": prev_close}
 
     # (1) chain — pre-open read, treated as previous-session values.
     index_sym = _INDEX_SYMBOL.get(index)
@@ -234,6 +236,11 @@ async def load_prev_session_baseline(
                                    default=None)
         if chain and chain.get("strikes"):
             out["chainRaw"] = chain
+            # The spot the chain's OWN premiums belong to. Inverting a chain
+            # premium at any other spot puts ITM legs below intrinsic and the
+            # solver returns 0 — silently deleting exactly the high-delta
+            # candidates MAX MOVEMENT would rank first.
+            out["chainUnderlying"] = chain.get("underlying")
             out["sources"].append("FYERS_CHAIN_PREOPEN")
 
     # (2) previous session's AI context pack.
@@ -353,7 +360,7 @@ def _leg_sensitivity(
     side: str,
     strike: float,
     spot_today: float,
-    baseline_spot: float | None,
+    baseline_spots: dict[str, float | None],
     dte_eff: float | None,
     chain_is_live: bool,
     info: "omm.InformationSet",
@@ -366,10 +373,14 @@ def _leg_sensitivity(
       2. IV inverted by Black-Scholes from the previous session's premium AT
          THE SPOT IT TRADED AT, then Greeks computed at today's pre-open spot.
 
-    `baseline_spot` is the spot the previous-session premium traded at. It must
-    not be mixed with `spot_today`: inverting yesterday's premium against a
-    gapped-open spot puts every ITM leg below intrinsic, the solver returns 0,
-    and the leg drops out on exactly the gap mornings this feature measures.
+    `baseline_spots` maps each premium source to the spot THAT source's premium
+    belongs to ({"chain": chain underlying, "candle": previous close}). Pairing a
+    premium with any other spot puts ITM legs below intrinsic, so
+    calc_implied_volatility returns 0 and the leg silently disappears — and the
+    legs lost that way are the high-delta ones MAX MOVEMENT ranks first, which
+    biases the whole ranking toward OTM. Equally, neither may be confused with
+    `spot_today`: inverting a previous-session premium at a gapped-open spot
+    fails the same way on exactly the gap mornings this feature measures.
     """
     from app.ai_intel.forecast.greeks import greeks_from_market
     from app.models.indicator_model import calc_implied_volatility
@@ -381,11 +392,15 @@ def _leg_sensitivity(
     category = omm.CAT_PREV_SESSION
 
     # Previous-session premium: chain LTP, else the previous session's close.
+    # `prem_spot_key` tracks WHICH spot this premium belongs to — the two must
+    # travel together through the IV inversion below.
     ref_premium = chain.get("ltp")
-    prem_source, prem_as_of = "FYERS_CHAIN_PREOPEN", None
+    prem_source, prem_as_of, prem_spot_key = "FYERS_CHAIN_PREOPEN", None, "chain"
     if ref_premium is None and candle:
         ref_premium = candle.get("close")
-        prem_source, prem_as_of = "PREV_SESSION_CANDLE", candle.get("timestamp")
+        prem_source = "PREV_SESSION_CANDLE"
+        prem_as_of = candle.get("timestamp")
+        prem_spot_key = "candle"
     ref_premium = info.record(
         f"{label}.prevSessionPremium", ref_premium,
         source=prem_source, category=category, as_of=prem_as_of,
@@ -410,15 +425,24 @@ def _leg_sensitivity(
     # (2) Black-Scholes from the previous session's premium.
     if not ref_premium or ref_premium <= 0 or dte_eff is None:
         return None, "UNAVAILABLE", ["NO_PREV_SESSION_PREMIUM"]
-    invert_spot = baseline_spot if (baseline_spot and baseline_spot > 0) else spot_today
-    if invert_spot != spot_today:
-        flags.append("IV_INVERTED_AT_BASELINE_SPOT")
+    matched_spot = baseline_spots.get(prem_spot_key)
+    invert_spot = matched_spot if (matched_spot and matched_spot > 0) else spot_today
+    if matched_spot:
+        flags.append(f"IV_INVERTED_AT_{prem_spot_key.upper()}_SPOT")
+    else:
+        flags.append("BASELINE_SPOT_UNAVAILABLE")
     iv_c = calc_implied_volatility(invert_spot, strike, ref_premium, dte_eff, side)
     if not iv_c or iv_c <= 0:
-        return None, "UNAVAILABLE", ["IV_SOLVER_FAILED"]
+        # Below intrinsic even at its own spot — a stale or illiquid quote on a
+        # deep-ITM leg. Honestly unusable; the leg is dropped, not guessed at.
+        info.record(f"{label}.iv", None, source="COMPUTED_BS_FROM_PREV_SESSION_PREMIUM",
+                    category=category, as_of=prem_as_of,
+                    note=f"solver failed at {prem_spot_key} spot {invert_spot} "
+                         f"(premium {ref_premium} <= intrinsic)")
+        return None, "UNAVAILABLE", flags + ["IV_SOLVER_FAILED"]
     info.record(f"{label}.iv", iv_c, source="COMPUTED_BS_FROM_PREV_SESSION_PREMIUM",
                 category=category, as_of=prem_as_of,
-                note="Black-Scholes inversion at the baseline spot")
+                note=f"Black-Scholes inversion at the {prem_spot_key} spot {invert_spot}")
     g = greeks_from_market(spot_today, strike, iv_c, dte_eff, side)
     if g is None:
         return None, "UNAVAILABLE", ["GREEKS_UNAVAILABLE"]
@@ -570,7 +594,8 @@ async def _run_prediction_inner(
     freshness = {"verdict": "NOT_ATTEMPTED"}
     chain_is_live = False
     if side:
-        baseline = await load_prev_session_baseline(index, trading_date, strikes, side)
+        baseline = await load_prev_session_baseline(index, trading_date, strikes, side,
+                                                    prev_close=prev_close)
         freshness = verify_chain_freshness(baseline, params)
         # The optional live path: only ever taken when the operator has enabled
         # it AND this session's evidence says the chain actually moved. Fyers
@@ -594,7 +619,17 @@ async def _run_prediction_inner(
     }
 
     # Baseline spot: the spot the previous-session premiums traded at.
-    baseline_spot = baseline.get("packSpot") or prev_close
+    # Each premium source keeps its OWN spot. Never collapse these into one
+    # number — a chain premium inverted at the pack's or yesterday's spot puts
+    # ITM legs below intrinsic and deletes them from the ranking.
+    baseline_spots = {
+        "chain": baseline.get("chainUnderlying") or baseline.get("packSpot") or prev_close,
+        "candle": prev_close or baseline.get("packSpot"),
+    }
+    info.record("baselineSpotChain", baseline_spots["chain"],
+                source="FYERS_CHAIN_PREOPEN.underlying", category=omm.CAT_PREV_SESSION)
+    info.record("baselineSpotCandle", baseline_spots["candle"],
+                source="PREV_SESSION_CLOSE", category=omm.CAT_PREV_SESSION)
 
     # ATM IV from the baseline (never a live pre-open read).
     atm_iv, iv_source = None, None
@@ -605,7 +640,7 @@ async def _run_prediction_inner(
                           if float(s.get("strike", 0)) == atm_strike), None)
         atm_leg = (baseline.get("legs") or {}).get(atm_label) or {}
         g, iv_source, _ = _leg_sensitivity(atm_leg, side, atm_strike, spot_ref,
-                                           baseline_spot, dte_eff, chain_is_live, info)
+                                           baseline_spots, dte_eff, chain_is_live, info)
         if g:
             atm_iv = g.get("iv")
     if atm_iv is None and baseline.get("packAtmIv"):
@@ -695,7 +730,7 @@ async def _run_prediction_inner(
             strike = float(s.get("strike", 0))
             q = leg["quote"]
             g, g_source, g_flags = _leg_sensitivity(
-                leg["baseline"], side, strike, spot_ref, baseline_spot,
+                leg["baseline"], side, strike, spot_ref, baseline_spots,
                 dte_eff, chain_is_live, info)
             if g is None:
                 candidates.append({

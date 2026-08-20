@@ -137,17 +137,60 @@ async def test_chain_timeout_still_falls_back_to_computed_greeks(db_ready):
            "candle": {"timestamp": "2026-08-19T15:29:00+05:30", "close": 145.0,
                       "volume": 90000}}
     g, source, flags = svc._leg_sensitivity(
-        leg, "CE", 24000.0, spot_today=24010.0, baseline_spot=23950.0,
+        leg, "CE", 24000.0, spot_today=24010.0,
+        baseline_spots={"chain": 24231.85, "candle": 23950.0},
         dte_eff=2.75, chain_is_live=False, info=info,
     )
     assert g is not None
     assert source == "COMPUTED_BS"
     assert g["delta"] > 0 and g["iv"] > 0
     assert "GREEKS_COMPUTED_BS" in flags
-    assert "IV_INVERTED_AT_BASELINE_SPOT" in flags
+    # Premium came from the candle, so it must invert at the CANDLE spot.
+    assert "IV_INVERTED_AT_CANDLE_SPOT" in flags
     # And the provenance was recorded against the previous session.
     names = {r.name for r in info.records}
     assert "S3.prevSessionPremium" in names and "S3.iv" in names
+
+
+@pytest.mark.asyncio
+async def test_premium_is_inverted_at_its_own_source_spot(db_ready):
+    """REGRESSION (found running the real pipeline on live data): a chain
+    premium inverted at any spot other than the chain's own `underlying` puts
+    ITM legs below intrinsic, so calc_implied_volatility returns 0 and the leg
+    silently vanishes. The legs lost that way are the high-delta ones MAX
+    MOVEMENT ranks first, biasing the whole ranking toward OTM.
+
+    Real numbers from prod 2026-08-20: 24250 PE at 76.05 belongs to spot
+    24231.85; inverting it at the pack spot 24152.05 or prev close 24078.3
+    fails outright.
+    """
+    import app.services.opening_move_model as omm
+    leg = {"label": "S3", "strike": 24250.0, "symbol": "NSE:NIFTY26AUG24250PE",
+           "chain": {"ltp": 76.05, "iv": None}, "candle": None}
+
+    # Correct pairing → the leg resolves.
+    info = omm.InformationSet(freeze_at=datetime(2026, 8, 20, 9, 13, tzinfo=_IST))
+    g, source, flags = svc._leg_sensitivity(
+        leg, "PE", 24250.0, spot_today=24225.45,
+        baseline_spots={"chain": 24231.85, "candle": 24078.3},
+        dte_eff=5.75, chain_is_live=False, info=info,
+    )
+    assert g is not None, "chain premium at its own spot must solve"
+    assert g["iv"] > 0 and g["delta"] < 0          # a put
+    assert "IV_INVERTED_AT_CHAIN_SPOT" in flags
+
+    # Mispaired (the bug) → below intrinsic, leg lost.
+    info2 = omm.InformationSet(freeze_at=datetime(2026, 8, 20, 9, 13, tzinfo=_IST))
+    g_bad, _, flags_bad = svc._leg_sensitivity(
+        leg, "PE", 24250.0, spot_today=24225.45,
+        baseline_spots={"chain": 24078.3, "candle": 24078.3},   # wrong spot
+        dte_eff=5.75, chain_is_live=False, info=info2,
+    )
+    assert g_bad is None
+    assert "IV_SOLVER_FAILED" in flags_bad
+    # The failure is explained in the ledger, not silent.
+    note = next(r.note for r in info2.records if r.name == "S3.iv")
+    assert "intrinsic" in note
 
 
 # ── [6] no overlapping prediction runs ───────────────────────────────────────
