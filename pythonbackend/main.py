@@ -45,6 +45,7 @@ from app.routes.market_quotes_routes import router as market_quotes_router
 from app.routes.backtest_routes import router as backtest_router
 from app.routes.automation_routes import router as automation_router
 from app.routes.ai_intel_routes import router as ai_intel_router
+from app.routes.opening_move_routes import router as opening_move_router
 
 
 from db.database import init_db
@@ -135,6 +136,16 @@ async def _straddle_report_schema_step() -> None:
     await ensure_straddle_report_tables()
 
 
+async def _opening_move_schema_step() -> None:
+    # Opening Move Strike — advisory-only pre-open prediction subsystem.
+    # Creates the two additive `opening_move_*` tables; zero ALTER TABLE on
+    # existing tables. Applied HERE (not from the FROZEN db/database.py::init_db),
+    # mirroring _ai_schema_step. Wrapped in _startup_step so a failed schema logs
+    # and boots anyway — advisory analytics must never block trading startup.
+    from db.opening_move_models import ensure_opening_move_tables
+    await ensure_opening_move_tables()
+
+
 async def _daily_reset_step() -> None:
     # LIVE-20 — daily source-of-truth reset. BEFORE any recovery scan or
     # reconciliation, archive prior-IST-session unresolved live_orders so yesterday's
@@ -200,6 +211,15 @@ def _ai_scheduler_step() -> None:
     start_ai_scheduler()
 
 
+def _opening_move_scheduler_step() -> None:
+    # Opening Move Strike — advisory-only pre-open scheduler (predict before
+    # 09:13, capture 1m/3m/5m actuals after open). Third sibling scheduler —
+    # never a modification of auto_schedule.py or ai_intel/scheduler.py.
+    # Wrapped in _startup_step: a failure here must never block trading startup.
+    from app.services.opening_move_scheduler import start_scheduler as start_om_scheduler
+    start_om_scheduler()
+
+
 def _diagnostics_step() -> None:
     # SCOPE 3 — runtime configuration parity snapshot. Captures git SHA, config hash,
     # strategy hash, broker account, selected mode, and runtime versions at startup.
@@ -238,6 +258,7 @@ async def lifespan(app: FastAPI):
     await ensure_manual_trades_table()
     await _startup_step("AI_SCHEMA_STARTUP", _ai_schema_step)
     await _startup_step("STRADDLE_REPORT_SCHEMA_STARTUP", _straddle_report_schema_step)
+    await _startup_step("OPENING_MOVE_SCHEMA_STARTUP", _opening_move_schema_step)
     # Token auto-refresh FIRST: everything below (reconciliation, recovery,
     # scheduler) talks to the broker, and both 2026-07-10/07-13 market opens
     # died on an expired token. With a stored refresh_token + FYERS_PIN this
@@ -253,6 +274,7 @@ async def lifespan(app: FastAPI):
     await _startup_step("RUNTIME_DIAGNOSTICS_STARTUP", _diagnostics_step)
     await _startup_step("SYMBOL_MASTER_FRESHNESS", _symbol_master_freshness_step)
     await _startup_step("AI_SCHEDULER_STARTUP", _ai_scheduler_step)
+    await _startup_step("OPENING_MOVE_SCHEDULER_STARTUP", _opening_move_scheduler_step)
     yield
     # Shutdown: stop the scheduler + poller cleanly.
     try:
@@ -268,6 +290,11 @@ async def lifespan(app: FastAPI):
     try:
         from app.ai_intel.scheduler import stop_scheduler as stop_ai_scheduler
         await stop_ai_scheduler()
+    except Exception:
+        pass
+    try:
+        from app.services.opening_move_scheduler import stop_scheduler as stop_om_scheduler
+        await stop_om_scheduler()
     except Exception:
         pass
 
@@ -324,6 +351,7 @@ ROUTERS: list[tuple[Any, dict[str, Any]]] = [
     (backtest_router, {}),
     (automation_router, {}),
     (ai_intel_router, {}),
+    (opening_move_router, {}),
 ]
 for _router, _kwargs in ROUTERS:
     app.include_router(_router, **_kwargs)
