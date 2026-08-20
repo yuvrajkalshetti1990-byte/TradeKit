@@ -383,7 +383,6 @@ def _leg_sensitivity(
     fails the same way on exactly the gap mornings this feature measures.
     """
     from app.ai_intel.forecast.greeks import greeks_from_market
-    from app.models.indicator_model import calc_implied_volatility
 
     flags: list[str] = []
     label = leg_baseline.get("label")
@@ -431,14 +430,18 @@ def _leg_sensitivity(
         flags.append(f"IV_INVERTED_AT_{prem_spot_key.upper()}_SPOT")
     else:
         flags.append("BASELINE_SPOT_UNAVAILABLE")
-    iv_c = calc_implied_volatility(invert_spot, strike, ref_premium, dte_eff, side)
+    # European inversion — NIFTY options cannot be exercised early, so a
+    # deep-ITM put legitimately prices below K - S. See omm.implied_vol.
+    iv_c = omm.implied_vol(invert_spot, strike, ref_premium, dte_eff, side)
     if not iv_c or iv_c <= 0:
-        # Below intrinsic even at its own spot — a stale or illiquid quote on a
-        # deep-ITM leg. Honestly unusable; the leg is dropped, not guessed at.
+        # At or below the arbitrage-free European floor — no volatility explains
+        # this quote. Honestly unusable; the leg is dropped, not guessed at.
+        floor = omm.european_price_floor(side, invert_spot, strike,
+                                         (dte_eff or 0) / 365.0)
         info.record(f"{label}.iv", None, source="COMPUTED_BS_FROM_PREV_SESSION_PREMIUM",
                     category=category, as_of=prem_as_of,
-                    note=f"solver failed at {prem_spot_key} spot {invert_spot} "
-                         f"(premium {ref_premium} <= intrinsic)")
+                    note=f"no solution at {prem_spot_key} spot {invert_spot}: "
+                         f"premium {ref_premium} <= European floor {floor:.2f}")
         return None, "UNAVAILABLE", flags + ["IV_SOLVER_FAILED"]
     info.record(f"{label}.iv", iv_c, source="COMPUTED_BS_FROM_PREV_SESSION_PREMIUM",
                 category=category, as_of=prem_as_of,

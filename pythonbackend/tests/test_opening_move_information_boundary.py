@@ -134,3 +134,47 @@ def test_moneyness_uses_the_ladder_atm_never_spot_rounding():
     assert omm.classify_moneyness("CE", 24200, 24012, atm_strike=24050) == "OTM"
     assert omm.classify_moneyness("PE", 24200, 24012, atm_strike=24050) == "ITM"
     assert omm.classify_moneyness("PE", 24000, 24012, atm_strike=24050) == "OTM"
+
+
+# ── European implied volatility ──────────────────────────────────────────────
+def test_deep_itm_european_put_is_solvable_not_rejected():
+    """REGRESSION: prod 2026-08-20 S5 = 24400 PE at 154.00, spot 24231.85.
+
+    The shared calc_implied_volatility guards on the AMERICAN intrinsic
+    (K - S = 168.15) and returns 0, silently deleting the highest-delta leg in
+    the ladder — exactly the candidate MAX MOVEMENT ranks first. NIFTY options
+    are European: the real floor is K.e^(-rT) - S = 141.26, leaving 12.74 pts
+    of genuine time value and a valid IV near 4.76%.
+    """
+    iv = omm.implied_vol(24231.85, 24400.0, 154.0, 5.75, "PE")
+    assert iv is not None, "a valid European put price must solve"
+    assert 4.0 < iv < 6.0, f"expected IV near 4.76%, got {iv}"
+
+    # The shared helper is the thing we are deliberately not using.
+    from app.models.indicator_model import calc_implied_volatility
+    assert calc_implied_volatility(24231.85, 24400.0, 154.0, 5.75, "PE") == 0
+
+
+def test_european_floor_is_the_discounted_strike_for_puts():
+    t = 5.75 / 365
+    floor = omm.european_price_floor("PE", 24231.85, 24400.0, t)
+    assert 141.0 < floor < 141.5                      # not the 168.15 American value
+    assert floor < max(24400.0 - 24231.85, 0)
+
+
+def test_price_at_or_below_the_floor_returns_none():
+    assert omm.implied_vol(24231.85, 24400.0, 141.0, 5.75, "PE") is None
+    assert omm.implied_vol(24231.85, 24400.0, 0.0, 5.75, "PE") is None
+    assert omm.implied_vol(None, 24400.0, 154.0, 5.75, "PE") is None
+    assert omm.implied_vol(24231.85, 24400.0, 154.0, 0, "PE") is None
+
+
+def test_round_trip_call_and_put():
+    """Invert a BS price and get its own vol back, both sides."""
+    from app.ai_intel.forecast.greeks import bs_call_price, bs_put_price
+    t = 5.75 / 365
+    for side, pricer in (("CE", bs_call_price), ("PE", bs_put_price)):
+        for sigma in (0.05, 0.12, 0.30):
+            px = pricer(24225.0, 24300.0, t, sigma, 0.07)
+            iv = omm.implied_vol(24225.0, 24300.0, px, 5.75, side)
+            assert iv == pytest.approx(sigma * 100, abs=0.05), (side, sigma, iv)
