@@ -15,14 +15,27 @@ export interface OpeningMoveCandidate {
   strike: number;
   symbol: string | null;
   premiumOpenEst: number | null;
+  /** The previous session's premium — the sensitivity baseline. */
+  baselinePremium?: number | null;
   delta?: number;
   gamma?: number;
+  theta?: number;
+  vega?: number;
   iv?: number;
   oi?: number | null;
+  oiChange?: number | null;
   volume?: number | null;
+  bid?: number | null;
+  ask?: number | null;
   spreadPts?: number;
   spreadSource?: "QUOTED" | "ESTIMATED";
+  intrinsicValue?: number | null;
+  extrinsicValue?: number | null;
+  distanceFromSpot?: number | null;
+  distanceFromAtm?: number | null;
+  moneyness?: string;
   greeksSource?: string;
+  baselineCategory?: string;
   expMfePts?: number;
   expMaePts?: number;
   p10?: number;
@@ -63,6 +76,36 @@ export interface OpeningMovePrediction {
   error?: string | null;
   createdAt?: string;
   updatedAt?: string;
+  // Pre-market NIFTY context (today, before the freeze).
+  gapPct?: number | null;
+  support?: number | null;
+  resistance?: number | null;
+  invalidationLevel?: number | null;
+  expectedMovePts?: number | null;
+  // Where the option sensitivities came from, and the 09:13 audit trail.
+  baselineSource?: string | null;
+  chainFreshness?: string | null;
+  chainUsedAsLive?: boolean;
+  informationSet?: OpeningMoveInformationSet;
+}
+
+/** The auditable 09:13 information boundary: every input the prediction
+ *  consumed, with its source and the instant the value was true at. */
+export interface OpeningMoveInformationSet {
+  freezeAt: string;
+  inputs: {
+    name: string;
+    value: unknown;
+    source: string;
+    asOf: string | null;
+    category: "PREMARKET_TODAY" | "PREV_SESSION" | "DERIVED" | string;
+    accepted: boolean;
+    stamped: boolean;
+    note: string | null;
+  }[];
+  boundaryViolations: string[];
+  unstampedInputs: string[];
+  sourcesUsed: string[];
 }
 
 export interface OpeningMoveOutcome {
