@@ -24,7 +24,10 @@ import { getAiToday, getAiPredictions, getAiStatus, getAiTimeline, getAiScoreboa
 import type {
   AiTodayResponse, AiPredictionsResponse, AiStatusResponse, AiTimelineRow, AiScoreboardResponse,
 } from '@/services/aiIntel';
+import { getOpeningMoveToday, getOpeningMoveScorecard } from '@/services/openingMove';
+import type { OpeningMoveTodayResponse, OpeningMoveScorecardResponse } from '@/services/openingMove';
 import AiTodayCard from './AiTodayCard';
+import OpeningMoveCard from './OpeningMoveCard';
 import AiAgreementStrip from './AiAgreementStrip';
 import AiHistoryTable from './AiHistoryTable';
 import AiRunStatus from './AiRunStatus';
@@ -51,6 +54,9 @@ export default function AiIntelView({ index }: { index: string }) {
   const [scoreboard, setScoreboard] = useState<AiScoreboardResponse['data'] | null>(null);
   const [historyPage, setHistoryPage] = useState(1);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [openingMove, setOpeningMove] = useState<OpeningMoveTodayResponse['data'] | null>(null);
+  const [openingMoveScorecard, setOpeningMoveScorecard] =
+    useState<OpeningMoveScorecardResponse['data'] | null>(null);
 
   const pollMs = isWithinAiSession() ? IN_SESSION_POLL_MS : OFF_SESSION_POLL_MS;
 
@@ -89,8 +95,24 @@ export default function AiIntelView({ index }: { index: string }) {
     if (res) setScoreboard(res.data);
   }, [index]);
 
+  const refreshOpeningMove = useCallback(async (isCancelled: () => boolean) => {
+    const res = await getOpeningMoveToday(index);
+    if (isCancelled()) return;
+    if (res) setOpeningMove(res.data);
+  }, [index]);
+
+  const refreshOpeningMoveScorecard = useCallback(async (isCancelled: () => boolean) => {
+    const res = await getOpeningMoveScorecard(index);
+    if (isCancelled()) return;
+    if (res) setOpeningMoveScorecard(res.data);
+  }, [index]);
+
   // /today and /status: continuous polling at the session-aware cadence.
   usePolling(refreshToday, pollMs, { deps: [index, pollMs] });
+  // Opening Move: session cadence (prediction lands 09:11–09:13, outcomes ~09:20);
+  // scorecard changes at most once/day → slow poll.
+  usePolling(refreshOpeningMove, pollMs, { deps: [index, pollMs] });
+  usePolling(refreshOpeningMoveScorecard, OFF_SESSION_POLL_MS, { deps: [index], immediate: true });
   usePolling(refreshStatus, pollMs, { deps: [pollMs] });
   // /timeline: same session-aware cadence — it's the confidence chart's live feed.
   usePolling(refreshTimeline, pollMs, { deps: [index, pollMs] });
@@ -129,6 +151,15 @@ export default function AiIntelView({ index }: { index: string }) {
           onApplied={() => refreshToday(() => false)}
         />
       )}
+
+      <OpeningMoveCard
+        prediction={openingMove?.prediction ?? null}
+        outcomes={openingMove?.outcomes ?? []}
+        outcomeSessions={openingMove?.outcomeSessions ?? 0}
+        observationSessions={openingMove?.observationSessions ?? 10}
+        observationMode={openingMove?.observationMode ?? true}
+        methods={openingMoveScorecard?.methods ?? null}
+      />
 
       <AiRunStatus status={status} index={index} onRerun={() => refreshToday(() => false)} />
 

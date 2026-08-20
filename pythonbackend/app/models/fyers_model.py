@@ -460,6 +460,65 @@ def fetch_fyers_option_chain(spot_price, count=5):
         
     return None
 
+def fetch_option_chain_with_greeks(symbol="NSE:NIFTY50-INDEX", strikecount=15):
+    """Option chain WITH broker Greeks (`greeks=1` — delta/gamma/theta/vega/iv
+    per leg, per the fyers_apiv3 SDK docs). Additive sibling of
+    fetch_fyers_option_chain; that function and its callers are untouched.
+
+    No cache: the one consumer (Opening Move Strike) calls this once per day
+    pre-open. Parsed DEFENSIVELY — the greeks-field response shape is not
+    documented beyond the SDK docstring, so every field is a plain .get() and
+    the caller must fall back to computed Black-Scholes when a leg is missing.
+
+    Returns {"underlying": float|None, "strikes": {strike: {"CE": {...}, "PE": {...}}}}
+    with per-leg keys ltp, iv, delta, gamma, theta, vega, oi, oich, volume —
+    or None on any failure.
+    """
+    fyers = get_fyers_instance()
+    if not fyers:
+        return None
+    try:
+        response = fyers.optionchain({
+            "symbol": symbol,
+            "strikecount": strikecount,
+            "greeks": 1,
+        })
+        if not response or response.get("s") != "ok":
+            logger.error(f"Fyers optionchain(greeks=1) failed: {response}")
+            return None
+        oc_data = response.get("data", {})
+        underlying = oc_data.get("underlying_lp")
+        strikes: dict = {}
+        for opt in oc_data.get("optionsChain", []):
+            strike = opt.get("strike_price")
+            sym = opt.get("symbol", "")
+            if (strike is None or strike < 0) and "INDEX" in sym:
+                if not underlying:
+                    underlying = opt.get("ltp")
+                continue
+            if strike is None or strike < 0:
+                continue
+            otype = opt.get("option_type")
+            if otype not in ("CE", "PE"):
+                continue
+            strikes.setdefault(float(strike), {})[otype] = {
+                "ltp": opt.get("ltp"),
+                "iv": opt.get("iv"),
+                "delta": opt.get("delta"),
+                "gamma": opt.get("gamma"),
+                "theta": opt.get("theta"),
+                "vega": opt.get("vega"),
+                "oi": opt.get("oi"),
+                "oich": opt.get("oich"),
+                "volume": opt.get("volume"),
+                "symbol": sym,
+            }
+        return {"underlying": underlying, "strikes": strikes}
+    except Exception as e:
+        logger.error(f"Fyers optionchain(greeks=1) error: {e}")
+        return None
+
+
 _history_cache = {}
 _history_cache_expiry = 30  # seconds — short enough for live candle fetches to see fresh data
 _history_semaphore = asyncio.Semaphore(1)
