@@ -101,7 +101,10 @@ reaches it.
       `CERT_UNEXPECTED_LEG` catches the reverse. An explicit `option_type` argument lets
       an operator certify the STR signal-entry path while the opening mode is single-leg.
       STRADDLE byte-identical: the whole LIVE-11A suite passes unmodified.
-- [ ] A supervised LIVE session with `openingTradeMode = CE_ONLY` on one side.
+- [x] A supervised LIVE session with `openingTradeMode = CE_ONLY` on one side —
+      **done 2026-08-20** (CE_ONLY ×2 and PE_ONLY ×1, real Zerodha fills). See
+      "Supervised LIVE validation — 2026-08-20" below. **The guard does NOT lift on
+      this alone**: two gaps that section states explicitly remain open.
 
 **All four layers now agree on shape** — reconciliation (what exists), exit (what to
 close), the validator (does reality match expectation), certification (is this safe to
@@ -192,3 +195,93 @@ strategy-owned by construction). The per-symbol `POSITION_QTY_MISMATCH` keeps it
 not block the strategy.
 
 **Detect only.** Nothing adopts, repairs or flattens.
+
+---
+
+## Supervised LIVE validation — 2026-08-20
+
+Three single-leg LIVE trades on real Zerodha fills, on the temporary
+`c6-single-leg-live-validation` branch (`56a8e0d`, then `6e0fe69`). Operator: yuvi.
+Authorization was granted per-run through the in-process supervised-validation gate
+(1 lot / 1 strike / 1 open position) and revoked after each run.
+
+### Runs
+
+| # | time | shape | strike | lots | entry (fill) | exit (fill) | exit reason | P&L |
+|---|------|-------|--------|------|--------------|-------------|-------------|-----|
+| 1 | 09:15:11 | PE_ONLY LONG | S5 24400 | 1 | 207.65 | 210.10 | FIXED_TARGET (auto) | +₹159.25 |
+| 2 | 10:40:00 | CE_ONLY LONG | S1 24100 | 1 | 202.60 | 203.05 | SQUARE_OFF (manual) | +₹29.25 |
+| 3 | 11:00:00 | CE_ONLY LONG | S2 24200 | 1 | 138.80 | 138.25 | STRUCTURE_BREAK (auto) | −₹35.75 |
+
+Net +₹152.75. Every run: `outcome=ENTER` within ~1s of arming, both CE and PE session
+ticks valid (the gate requires both legs even for a single-leg shape).
+
+### What is PROVEN
+
+* **The broker held exactly one leg, every time.** `live_orders` shows one BUY and one
+  SELL on the same option symbol, 65 qty each, no opposite leg on any run.
+  `EXECUTION_CONSISTENCY_OK | optionType=CE|PE | legs=1` fired independently each time.
+* **Both shapes execute LIVE.** CE_ONLY ×2, PE_ONLY ×1, through the unchanged
+  `_live_entry → _live_two_leg → _build_live_legs` path.
+* **Both exit paths work on a single leg.** Automatic (FIXED_TARGET, STRUCTURE_BREAK)
+  and operator (`SQUARE_OFF` / `MANUAL_BOOK`). No `EXIT_SHAPE_UNKNOWN`, no
+  `EXIT_QTY_FALLBACK_RECOMPUTE`, no `LIVE_EXIT_BOOK_LEG_UNMATCHED`. This confirms the
+  deliberate choice to leave `execute_exit` unguarded: an open single-leg position was
+  flattenable on demand.
+* **Flat after every run**, engine and broker agreeing; no orphaned leg.
+* **No hard-stop condition fired** on any run.
+
+### What this session ALSO found (fixed, PR #156)
+
+Run 1 exposed that `trades.entry_price` never received the broker fill:
+`db.models.save_trade` writes `entry_price` only on INSERT, so
+`LIVE_ENTRY_FILL_CONFIRMED` was a no-op on the row for EVERY LIVE trade of EVERY shape.
+Run 1's row read `entry 203.90 / exit 210.10 / realized 159.25` — the price columns imply
+₹403, a 2.5× overstatement. Not shape-related; straddles were equally affected.
+
+Fixed by `db.live_models.set_trade_entry_price` (additive UPDATE, off the frozen
+`save_trade` path) + status-correct persistence in `live_fill_bridge`. Runs 2 and 3 both
+recorded the fill correctly (`persisted=True`), and run 3 did so in the exact adverse
+ordering — exit triggered 11:00:01, entry fill confirmed 11:00:04 — with the row
+arithmetic `(138.25 − 138.80) × 65 = −₹35.75` matching `realized_pnl` exactly.
+
+### What is NOT proven — the guard stays until these are closed
+
+1. **Reconciliation against an OPEN single-leg position.** This is the exact defect the
+   blocker was raised about, and it was never exercised. The three positions lived 3s,
+   54s and 1s. Worse, the `CLEAN` verdicts sampled during run 3 carried
+   `checkedAt=2026-08-20T04:56:48Z` (10:26 IST) — the *persisted* verdict from before the
+   trade, not a fresh comparison against a broker book holding one leg. No reconciliation
+   pass has ever run against an open single-leg position.
+
+2. **Restart with an open single-leg position.** Never attempted. Restart churn around
+   two-leg positions is what produced the 2026-07-16/17 orphans and a naked leg; the
+   single-leg equivalent is untested.
+
+**Why the positions would not hold, and how to get this evidence.** A *mid-session*
+forced entry cannot be held: `ignore_logic` bypasses the ENTRY signal but not the EXIT
+engine, which evaluates on the next tick. `STRUCTURE_BREAK` reads the COMBINED synthetic
+straddle close (not the held leg), and mid-session that condition is frequently already
+true before the entry — run 3 exited one second after entering, with SL 30 / target 60
+never in play. Widening the risk parameters does not help. The evidence needs a genuine
+**09:15 market-open** forced entry, where structure is not yet established, with a wide
+target, left alone for 10–15 minutes, sampling a FRESH reconciliation while open.
+
+### Environment
+
+Zerodha LIVE, NIFTY 26AUG expiry, lot size 65, `maxLotsPerOrder=1`. Kill switch
+disengaged, execution armed, static IP allowlisted, reconciliation CLEAN at session
+start, E-Stop off throughout. Backend `6e0fe69` for runs 2–3 (`56a8e0d` for run 1, which
+predates PR #156).
+
+### Unrelated defects observed (separate PRs, not blockers)
+
+* **Day-open confirmation lost across a mid-session restart.** `day_open` survives
+  rehydration but `day_open_source` / `day_open_confirmed` come back `None` / `False`
+  (`DAY_OPEN_RESTORED | source=None | confirmed=False` at 10:50:30, while the persisted
+  row read `REST_CANDLE_0915 / 1` a minute later once the next bar re-derived it). Cost:
+  `NOT_READY_dayOpenOk` blocks normal signal LIVE entries for up to one candle after every
+  restart — and a config save during market hours always restarts the engine. Forced
+  entries are unaffected (they relax `day_open_ok`). Root cause not yet established.
+* **`FORENSIC_*` diagnostics log at `CRITICAL`**, including
+  `FORENSIC_DATE_FORMAT ... formats_match=False`, which reads as a failure but is routine.
