@@ -79,11 +79,34 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
         filled, summaries = await _all_filled(entry)
         if filled:
             combined = round(sum(float(s.get("avg_fill_price") or 0) for s in summaries.values()), 2)
+            persisted = False
             if combined > 0:
                 trade.entry_price = combined
+                # The in-memory assignment above is NOT enough: db.models.save_trade
+                # writes entry_price only on INSERT — its UPDATE branch omits the
+                # column, so every confirmation silently kept the provisional
+                # decision-time LTP in the row. This dedicated additive UPDATE (off
+                # the frozen save_trade path) makes the broker fill authoritative,
+                # and does so regardless of trade status: an exit can be booked
+                # before the entry fill confirms, and that trade's paid price is
+                # still the fill.
+                try:
+                    from db.live_models import set_trade_entry_price
+                    persisted = await set_trade_entry_price(trade.trade_id, combined)
+                except Exception as exc:  # noqa: BLE001 — this module never raises
+                    logger.warning("LIVE_ENTRY_PRICE_PERSIST_FAILED | trade=%s | %s",
+                                   trade.trade_id, type(exc).__name__)
             trade._live_entry_confirmed = True
-            await _persist_trade(trade, status="ACTIVE")
-            logger.warning("LIVE_ENTRY_FILL_CONFIRMED | trade=%s | entryPrice=%s", trade.trade_id, combined)
+            # Persist the rest of the row under the trade's ACTUAL status. Hardcoding
+            # "ACTIVE" here resurrected an already-closed row as ACTIVE when the fill
+            # confirmation landed after the close — which restart rehydration would
+            # then reload as a phantom open position. Keyed on exit_time, the same
+            # field save_trade itself uses to decide whether to write exit columns.
+            still_open = getattr(trade, "exit_time", None) is None
+            await _persist_trade(trade, status="ACTIVE" if still_open else "CLOSED")
+            logger.warning(
+                "LIVE_ENTRY_FILL_CONFIRMED | trade=%s | entryPrice=%s | persisted=%s | open=%s",
+                trade.trade_id, combined, persisted, still_open)
             actions.append("entry_confirmed")
 
     # ── EXIT booking: realized P&L from actual fills, then close the trade row ─────
