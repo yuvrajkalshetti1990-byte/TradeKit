@@ -188,9 +188,10 @@ async def test_premium_is_inverted_at_its_own_source_spot(db_ready):
     )
     assert g_bad is None
     assert "IV_SOLVER_FAILED" in flags_bad
-    # The failure is explained in the ledger, not silent.
+    # The failure is explained in the ledger, not silent — and it names the
+    # EUROPEAN floor, since NIFTY options cannot be exercised early.
     note = next(r.note for r in info2.records if r.name == "S3.iv")
-    assert "intrinsic" in note
+    assert "European floor" in note
 
 
 # ── [6] no overlapping prediction runs ───────────────────────────────────────

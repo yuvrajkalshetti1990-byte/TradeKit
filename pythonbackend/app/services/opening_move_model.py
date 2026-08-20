@@ -163,6 +163,67 @@ class InformationSet:
         }
 
 
+# ── Implied volatility (European) ────────────────────────────────────────────
+DEFAULT_RATE = 0.07
+
+
+def european_price_floor(side: str, spot: float, strike: float, t: float,
+                         rate: float = DEFAULT_RATE) -> float:
+    """Arbitrage-free lower bound for a EUROPEAN option.
+
+    NIFTY options cannot be exercised early, so a put's floor is the DISCOUNTED
+    strike minus spot, K·e^(-rT) − S — not the undiscounted K − S. A deep-ITM
+    put legitimately trades below K − S because the holder only receives K at
+    expiry.
+    """
+    discounted_k = strike * math.exp(-rate * t)
+    if side == "PE":
+        return max(discounted_k - spot, 0.0)
+    return max(spot - discounted_k, 0.0)
+
+
+def implied_vol(spot: float | None, strike: float | None, price: float | None,
+                days_to_expiry: float | None, side: str,
+                rate: float = DEFAULT_RATE) -> float | None:
+    """European implied volatility, in PERCENT, by bisection. None when the
+    price is genuinely unsolvable (at or below the arbitrage-free floor).
+
+    Deliberately NOT app.models.indicator_model.calc_implied_volatility: that
+    shared helper guards on the AMERICAN intrinsic
+    (`max(strike - spot, 0)` for a put), so it rejects perfectly valid deep-ITM
+    European put prices and returns 0. Observed on prod 2026-08-20: 24400 PE at
+    154.00 against spot 24231.85 has a real IV of 4.76% (floor 141.26, so 12.74
+    points of true time value), yet the shared helper returned 0 and the leg —
+    the highest-delta candidate in the ladder, exactly what MAX MOVEMENT ranks
+    first — silently vanished from the ranking.
+
+    Bisection rather than Newton: no vega-blowup or divergence on deep ITM/OTM
+    legs, and a hard bracket means it either converges or honestly returns None.
+    """
+    if not spot or not strike or not price or price <= 0:
+        return None
+    if not days_to_expiry or days_to_expiry <= 0:
+        return None
+    t = float(days_to_expiry) / 365.0
+    floor = european_price_floor(side, float(spot), float(strike), t, rate)
+    if price <= floor:
+        return None  # at/below the arbitrage bound — no volatility explains it
+
+    from app.ai_intel.forecast.greeks import bs_call_price, bs_put_price
+    pricer = bs_put_price if side == "PE" else bs_call_price
+
+    lo, hi = 1e-6, 5.0
+    if pricer(spot, strike, t, hi, rate) < price:
+        return None  # beyond 500% vol — not a believable quote
+    for _ in range(120):
+        mid = (lo + hi) / 2.0
+        if pricer(spot, strike, t, mid, rate) < price:
+            lo = mid
+        else:
+            hi = mid
+    return round((lo + hi) / 2.0 * 100.0, 2)
+
+
 # ── Option descriptive maths (pure) ──────────────────────────────────────────
 def intrinsic_value(side: str, strike: float, spot: float) -> float:
     return max(0.0, spot - strike) if side == "CE" else max(0.0, strike - spot)
