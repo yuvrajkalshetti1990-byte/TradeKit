@@ -1,0 +1,79 @@
+#!/bin/bash
+# C6 supervised single-leg LIVE validation — ONE-COMMAND run. BRANCH-ONLY.
+#
+#   SHAPE=CE_ONLY STRIKE=S3 bash /root/TradeKit/deploy/c6_validation_run.sh
+#
+# Defaults: SHAPE=CE_ONLY STRIKE=S3 TARGET=150 SL=40 START=09:15:00
+# Overridable: SHAPE (CE_ONLY|PE_ONLY), STRIKE (S1..S5), TARGET, SL, START.
+#
+# Does, in order: config (LONG only, chosen shape+strike, 1 lot, maxTrades 1,
+# ignore-logic, trailing off, SHORT disabled) -> precondition readout -> authorize
+# the supervised-validation gate -> wait for the entry -> fire a FRESH reconciliation
+# the moment the trade appears and again 90s later -> REVOKE the gate.
+#
+# Refuses to run outside 08:20-09:14 IST: the authorization lives 60 minutes, so an
+# early run expires before the entry.
+#
+# LONG only, by design. SHORT + CE_ONLY is a naked short call.
+# This file exists ONLY on c6-single-leg-live-validation and goes away on rollback.
+set -u
+SHAPE="${SHAPE:-CE_ONLY}"; STRIKE="${STRIKE:-S3}"
+TARGET="${TARGET:-150}"; SL="${SL:-40}"; START="${START:-09:15:00}"
+B=localhost:8000; R=/root/TradeKit
+
+case "$SHAPE" in CE_ONLY|PE_ONLY) ;; *) echo "SHAPE must be CE_ONLY or PE_ONLY"; exit 1;; esac
+case "$STRIKE" in S1|S2|S3|S4|S5) ;; *) echo "STRIKE must be S1..S5"; exit 1;; esac
+
+NOW=$(date +%H%M); if [ "$NOW" -lt 0820 ] || [ "$NOW" -gt 0914 ]; then
+  echo "REFUSING: run this between 08:20 and 09:14 IST (now $(date +%H:%M))."
+  echo "Authorization lives 60 minutes; too early and it expires before $START."; exit 1; fi
+
+K=$(grep '^TRADEKIT_API_KEY=' $R/pythonbackend/.env | cut -d= -f2- | tr -d '"'"'"'" ')
+[ -n "$K" ] || { echo "no API key"; exit 1; }
+lc=$(echo "$STRIKE" | tr 'A-Z' 'a-z')
+SCOPE=$(python3 -c "print(__import__('json').dumps({('s%d'%i):(('s%d'%i)=='$lc') for i in range(1,6)}))")
+
+echo "== C6 validation setup =================================="
+echo "shape=$SHAPE strike=$STRIKE lots=1 target=$TARGET sl=$SL start=$START"
+echo "branch: $(git -C $R rev-parse --abbrev-ref HEAD) @ $(git -C $R rev-parse --short HEAD)"
+
+echo "-- 1/4 config --"
+curl -s -X PUT $B/api/v1/strategy/config -H 'Content-Type: application/json' -H "X-API-Key: $K" \
+ -d "{\"config\":{\"index\":\"NIFTY\",\"short\":{\"enabled\":false},\"long\":{\"enabled\":true,\"lots\":1,\"maxTrades\":1,\"ignoreLogic\":true,\"startTime\":\"$START\",\"openingTradeMode\":\"$SHAPE\",\"restrictScope\":true,\"scope\":$SCOPE,\"fixedSL\":$SL,\"fixedTarget\":$TARGET,\"trailingSL\":{\"enabled\":false,\"activation\":15,\"distance\":10}}}}" | jq -r .status
+curl -s "$B/api/v1/strategy/config?index=NIFTY" | jq -c '.data.long|{openingTradeMode,startTime,lots,maxTrades,fixedSL,fixedTarget,scope:(.scope|with_entries(select(.value))|keys)}'
+
+echo "-- 2/4 preconditions --"
+curl -s $B/api/v1/strategy/status | jq -c '{engine:.data.engineRunning}'
+curl -s $B/api/v1/live/execution-mode | jq -c '{mode:.data.selectedMode,estop:.data.emergencyStop}'
+curl -s $B/api/v1/live/reconciliation | jq -c '{recon:.data.statusValue,blocked:.data.entriesBlocked}'
+
+echo "-- 3/4 authorize --"
+curl -s -X POST $B/api/v1/live/c6-single-leg-validation/authorize -H 'Content-Type: application/json' -H "X-API-Key: $K" \
+ -d "{\"phrase\":\"AUTHORIZE C6 SUPERVISED SINGLE LEG LIVE VALIDATION\",\"operator\":\"yuvi\",\"reason\":\"C6 $SHAPE held-position validation, $STRIKE, 1 lot\"}" \
+ | jq -c '{status:.data.status,expiresAt:.data.expiresAt}'
+curl -s $B/api/v1/live/readiness | jq -c '{c6:.data.c6SingleLegLive,blockers:.data.blockers}'
+
+echo "-- 4/4 waiting for entry at $START (resolve fires automatically) --"
+TID=""; DEADLINE=$(( $(date -d "$START" +%s) + 165 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  TID=$(sqlite3 $R/strategy_data.db "SELECT trade_id FROM trades WHERE date=date('now','localtime') AND strike_label='$STRIKE' ORDER BY entry_time DESC LIMIT 1;")
+  [ -n "$TID" ] && break; sleep 2
+done
+if [ -z "$TID" ]; then
+  echo "NO ENTRY by deadline — check MARKET_OPEN_ENTRY_DECISION in pm2 logs"
+else
+  echo "ENTERED: $TID"
+  for LABEL in "T+0s" "T+90s"; do
+    [ "$LABEL" = "T+90s" ] && sleep 90
+    echo "--- RECONCILIATION $LABEL ---"
+    sqlite3 -header $R/strategy_data.db "SELECT option_type,lots,entry_price,exit_price,exit_reason,status FROM trades WHERE trade_id='$TID';"
+    sqlite3 -header $R/strategy_data.db "SELECT broker_symbol,order_side,filled_qty,avg_fill_price,status FROM live_orders WHERE trade_id='$TID';"
+    curl -s -X POST "$B/api/v1/live/reconciliation/resolve" -H "X-API-Key: $K" \
+      | jq -c '{status:.data.statusValue,shapeMismatches:.data.shapeMismatches,checkedAt:.data.checkedAt}'
+  done
+fi
+
+echo "-- revoking authorization --"
+curl -s -X POST $B/api/v1/live/c6-single-leg-validation/revoke -H 'Content-Type: application/json' -H "X-API-Key: $K" \
+ -d '{"operator":"yuvi"}' | jq -r .data.status
+echo "== done =================================================="
