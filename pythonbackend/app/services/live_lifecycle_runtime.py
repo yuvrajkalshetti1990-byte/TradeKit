@@ -366,7 +366,7 @@ async def startup_recovery_scan() -> dict[str, Any]:
 
 async def ensure_session_reconciliation_clean(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
-    reason: str = "STARTUP",
+    reason: str = "STARTUP", force: bool = False,
 ) -> dict[str, Any]:
     """Serialized public entry — see _ensure_session_reconciliation_clean_impl for the
     full contract. The lock guarantees that concurrent callers (e.g. two rapid Zerodha
@@ -380,12 +380,13 @@ async def ensure_session_reconciliation_clean(
     Serializing merely removes the redundant concurrent run and any persist race."""
     async with _recon_run_lock:
         return await _ensure_session_reconciliation_clean_impl(
-            broker=broker, execution_account_id=execution_account_id, reason=reason)
+            broker=broker, execution_account_id=execution_account_id, reason=reason,
+            force=force)
 
 
 async def _ensure_session_reconciliation_clean_impl(
     *, broker: str = "ZERODHA", execution_account_id: str | None = None,
-    reason: str = "STARTUP",
+    reason: str = "STARTUP", force: bool = False,
 ) -> dict[str, Any]:
     """Establish a CLEAN reconciliation verdict for the CURRENT IST session (2026-07-14 P0).
 
@@ -414,10 +415,21 @@ async def _ensure_session_reconciliation_clean_impl(
     )
 
     state = await get_reconciliation_state(broker, execution_account_id)
-    if (state is not None and state.get("status") == RECON_CLEAN
+    if (not force and state is not None and state.get("status") == RECON_CLEAN
             and _recon_is_same_ist_session(state.get("checked_at"))):
         logger.info("LIVE_SESSION_RECON_ALREADY_CLEAN | reason=%s", reason)
         return {"clean": True, "ran": False, "reason": "ALREADY_CLEAN_THIS_SESSION"}
+    if force:
+        # ``force`` skips ONLY the already-clean short-circuit above, so an operator can
+        # obtain a FRESH broker-vs-DB comparison while a position is open. Every other
+        # gate below is untouched: the runtime-enabled check, the broker-token defer, and
+        # the real read-only reconciliation that persists the GENUINE verdict. It cannot
+        # manufacture CLEAN — a mismatch, orphan or fetch failure still records the block.
+        # Motivation (2026-08-21): the C6 single-leg validation could never evidence a
+        # reconciliation against an OPEN position, because the 09:08 pre-open pass had
+        # already recorded CLEAN and every later call replayed that cached verdict.
+        logger.info("LIVE_SESSION_RECON_FORCED | reason=%s | prior=%s", reason,
+                    (state or {}).get("status"))
 
     if not is_runtime_reconciliation_enabled():
         logger.warning(

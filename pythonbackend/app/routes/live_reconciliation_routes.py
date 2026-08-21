@@ -68,7 +68,8 @@ async def reconciliation_status() -> dict[str, Any]:
 
 
 @router.post("/resolve")
-async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY") -> dict[str, Any]:
+async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY",
+                                 force: bool = False) -> dict[str, Any]:
     """Operator action — the exit hatch for a stuck reconciliation block.
 
     Default (recover=false): delegates to ensure_session_reconciliation_clean() — a
@@ -93,7 +94,12 @@ async def resolve_reconciliation(recover: bool = False, index: str = "NIFTY") ->
         result = await operator_reconcile_and_recover(index=index)
         return {"status": "success", "data": result}
     from app.services.live_lifecycle_runtime import ensure_session_reconciliation_clean
-    result = await ensure_session_reconciliation_clean(reason="OPERATOR_RESOLVE")
+    # force=true skips ONLY the already-clean-this-session short-circuit, so a fresh
+    # broker-vs-DB comparison runs while a position is open (the verdict's checked_at
+    # then advances). Still READ-ONLY: it places, cancels and squares off nothing, and
+    # it records CLEAN only when broker truth and DB truth genuinely agree.
+    result = await ensure_session_reconciliation_clean(
+        reason="OPERATOR_RESOLVE_FORCED" if force else "OPERATOR_RESOLVE", force=force)
     return {"status": "success", "data": result}
 
 
