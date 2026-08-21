@@ -79,11 +79,26 @@ else
   for LABEL in "T+0s" "T+90s"; do
     [ "$LABEL" = "T+90s" ] && sleep 90
     ST=$(sqlite3 $R/strategy_data.db "SELECT status FROM trades WHERE trade_id='$TID';")
+    BEFORE=$(curl -s "$B/api/v1/live/reconciliation" | jq -r '.data.checkedAt')
     echo "--- RECONCILIATION $LABEL (trade status at call time: $ST) ---"
-    curl -s -X POST "$B/api/v1/live/reconciliation/resolve" -H "X-API-Key: $K" \
+    # force=true: skip the already-clean short-circuit so this is a REAL broker-vs-DB
+    # comparison, not the cached pre-open verdict. Still read-only; places nothing.
+    curl -s -X POST "$B/api/v1/live/reconciliation/resolve?force=true" -H "X-API-Key: $K" >/dev/null
+    AFTER=$(curl -s "$B/api/v1/live/reconciliation" | jq -r '.data.checkedAt')
+    curl -s "$B/api/v1/live/reconciliation" \
       | jq -c --arg st "$ST" '{tradeStatusAtCall:$st,status:.data.statusValue,shapeMismatches:.data.shapeMismatches,checkedAt:.data.checkedAt}'
-    [ "$ST" = "ACTIVE" ] && echo ">>> EVIDENCE CAPTURED: reconciliation ran against an OPEN single-leg position" \
-                        || echo ">>> position already closed — this verdict does NOT close the gap"
+    # BOTH conditions are required. Position ACTIVE alone is NOT evidence: on 2026-08-21
+    # the trade was ACTIVE at call time while the endpoint replayed a verdict computed
+    # 34 minutes earlier, and an earlier version of this script reported that as
+    # captured. The verdict must have been computed DURING the open position.
+    if [ "$ST" = "ACTIVE" ] && [ "$AFTER" != "$BEFORE" ] && [ "$AFTER" != "null" ]; then
+      echo ">>> EVIDENCE CAPTURED: FRESH reconciliation ran against an OPEN single-leg position"
+      echo ">>>   checkedAt advanced: $BEFORE -> $AFTER"
+    else
+      echo ">>> NOT evidence — status=$ST checkedAt: $BEFORE -> $AFTER"
+      [ "$ST" != "ACTIVE" ] && echo ">>>   reason: position was already closed"
+      [ "$AFTER" = "$BEFORE" ] && echo ">>>   reason: verdict did not re-run (cached)"
+    fi
     sqlite3 -header $R/strategy_data.db "SELECT option_type,lots,entry_price,exit_price,exit_reason,status FROM trades WHERE trade_id='$TID';"
     sqlite3 -header $R/strategy_data.db "SELECT broker_symbol,order_side,filled_qty,avg_fill_price,status FROM live_orders WHERE trade_id='$TID';"
   done
