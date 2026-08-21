@@ -17,6 +17,12 @@
 # LONG only, by design. SHORT + CE_ONLY is a naked short call.
 # This file exists ONLY on c6-single-leg-live-validation and goes away on rollback.
 set -u
+# The production server runs in UTC. Every time comparison here is about IST (market
+# hours, the 09:15 arm time, the run window), so pin the timezone for this script and
+# every child it spawns (date, sqlite3 date('now','localtime')). Without this the
+# 08:20-09:14 guard reads UTC and refuses at 09:02 IST, and — silently worse — the
+# entry-wait deadline resolves 09:15 UTC = 14:45 IST and waits five hours.
+export TZ=Asia/Kolkata
 SHAPE="${SHAPE:-CE_ONLY}"; STRIKE="${STRIKE:-S3}"
 TARGET="${TARGET:-150}"; SL="${SL:-20}"; START="${START:-09:15:00}"
 B=localhost:8000; R=/root/TradeKit
