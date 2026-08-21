@@ -490,28 +490,6 @@ class TickProcessor:
                     if _px is not None:
                         _trade.current_price = _px
 
-            # Update intra-bar running high/low (None = no valid quote yet this bar)
-            was_first_quote = strike.tick_high is None
-            if strike.tick_high is None or tick_price > strike.tick_high:
-                strike.tick_high = tick_price
-            if strike.tick_low is None or tick_price < strike.tick_low:
-                strike.tick_low = tick_price
-            # Fix B — same running-extreme tracking per leg, for single-leg
-            # (CE_ONLY/PE_ONLY) risk controls. Identical None-semantics and reset
-            # lifecycle as the combined pair above. STR trades never read these.
-            if ce_ltp > 0:
-                if strike.ce_tick_high is None or ce_ltp > strike.ce_tick_high:
-                    strike.ce_tick_high = ce_ltp
-                if strike.ce_tick_low is None or ce_ltp < strike.ce_tick_low:
-                    strike.ce_tick_low = ce_ltp
-            if pe_ltp > 0:
-                if strike.pe_tick_high is None or pe_ltp > strike.pe_tick_high:
-                    strike.pe_tick_high = pe_ltp
-                if strike.pe_tick_low is None or pe_ltp < strike.pe_tick_low:
-                    strike.pe_tick_low = pe_ltp
-            if was_first_quote:
-                logger.info(f"TICK_FIRST_QUOTE_RECEIVED | strike={label.value} | ltp={tick_price:.2f}")
-
             # ── Phase 1 hard tick-freshness gate (fail-closed trading freeze) ──────
             # If this strike's CE/PE ticks are stale (older than TICK_TRADE_BLOCK_SEC)
             # or the whole feed is all-stale, FREEZE trading on this strike: no tick
@@ -542,6 +520,45 @@ class TickProcessor:
                 if getattr(self._r, "_tick_gate_state", {}).get(label) is True:
                     self._r._tick_gate_state[label] = False
                     logger.info(f"TICK_GATE_CLEAR | strike={label.value} | fresh ticks restored")
+
+            # ── Intra-bar running high/low — FRESH QUOTES ONLY ────────────────────
+            # DELIBERATELY BELOW THE FRESHNESS GATE (2026-08-21 RCA). This block used
+            # to sit above it, so a quote the gate was about to REJECT still latched
+            # itself into the running extremes. Production 2026-08-21: the 09:15:00
+            # S3 quote was 299s stale (a pre-market snapshot, TICK_GATE_BLOCK
+            # ce_age=299.36); it seeded ce_tick_low, the gate froze that tick and
+            # `continue`d, and two seconds later a fresh entry at epLong=100.25 was
+            # stopped out by `r_low <= epLong - 20` reading that stale low. The exit
+            # then filled at 98.95 — the real market — so the stop triggered on a
+            # price this session never printed. Extremes reset only on a new bar, so
+            # one stale seed governs the whole first bar of the session, which is
+            # exactly when the market-open forced entry opens its position.
+            # Combined (STR) and per-leg (CE/PE) alike: an extreme is a claim about
+            # what the market DID, and a stale snapshot is not evidence of that.
+            # The display LTP above still updates from stale quotes (flagged
+            # tick_stale for the UI) — only the RISK series is protected here.
+            was_first_quote = strike.tick_high is None
+            if strike.tick_high is None or tick_price > strike.tick_high:
+                strike.tick_high = tick_price
+            if strike.tick_low is None or tick_price < strike.tick_low:
+                strike.tick_low = tick_price
+            # Fix B — same running-extreme tracking per leg, for single-leg
+            # (CE_ONLY/PE_ONLY) risk controls. Identical None-semantics and reset
+            # lifecycle as the combined pair above. STR trades never read these.
+            if ce_ltp > 0:
+                if strike.ce_tick_high is None or ce_ltp > strike.ce_tick_high:
+                    strike.ce_tick_high = ce_ltp
+                if strike.ce_tick_low is None or ce_ltp < strike.ce_tick_low:
+                    strike.ce_tick_low = ce_ltp
+            if pe_ltp > 0:
+                if strike.pe_tick_high is None or pe_ltp > strike.pe_tick_high:
+                    strike.pe_tick_high = pe_ltp
+                if strike.pe_tick_low is None or pe_ltp < strike.pe_tick_low:
+                    strike.pe_tick_low = pe_ltp
+            if was_first_quote:
+                # Now means "first FRESH quote this bar" — the stale-seeded variant
+                # was never a meaningful signal.
+                logger.info(f"TICK_FIRST_QUOTE_RECEIVED | strike={label.value} | ltp={tick_price:.2f}")
 
             bar = self._r._build_bar_data(strike, label)
 
