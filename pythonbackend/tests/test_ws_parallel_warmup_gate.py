@@ -62,6 +62,9 @@ def _runner(monkeypatch, *, is_ready: bool) -> StrategyRunner:
     r._ws = None
     r._ws_last_error = None
     r._finalized_ohlc = {}
+    r._strike_buffers = {StrikeLabel.S3: []}
+    r._time_exit_latencies = {}
+    r._time_exit_fired = set()
     r._market_data_armed = True
     r._mtm_halted = {}
     r._build_bar_data = lambda strike, label: SimpleNamespace(ema=0.0, vwap=0.0, vwma=0.0)
@@ -81,6 +84,16 @@ def _runner(monkeypatch, *, is_ready: bool) -> StrategyRunner:
     r._ltt_cache[pe] = int(so + 30)
     r._vol_cache[ce] = 1000
     r._vol_cache[pe] = 1000
+    # Tick-ARRIVAL timestamps. These tests are about the WARMUP gate (is_ready), not the
+    # tick-freshness gate — but since the 2026-08-21 fix the intra-bar extremes are
+    # written BELOW the freshness gate, so a harness with no arrival times reads as
+    # stale and legitimately writes no extremes. Seeding fresh arrivals keeps these
+    # tests asserting what they mean (warmup gating) instead of depending on a stale
+    # quote reaching the risk series.
+    _recv = datetime.now(MARKET_TZ)
+    r._tick_received_at_cache[ce] = _recv
+    r._tick_received_at_cache[pe] = _recv
+    r._ws_subscribed_symbols = [ce, pe]
     return r, strike
 
 
