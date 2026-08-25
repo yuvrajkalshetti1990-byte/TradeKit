@@ -22,6 +22,13 @@ from typing import Any
 
 # ── Statuses that require a broker order to exist (had a broker_order_id assigned) ─
 _REQUIRES_BROKER_ORDER = {"SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED"}
+# Terminal broker statuses. A terminal order that filled NOTHING moved no quantity and
+# therefore carries ZERO position information — it must never block reconciliation
+# (2026-08-25: one manually-placed, CANCELLED, zero-fill SL order blocked LIVE entries
+# indefinitely; the adopt path correctly refuses to adopt an unfilled order, so the
+# block could never clear by any operator action). Terminal orders that DID fill are
+# reconciled normally on their actual filled quantity — nothing about that changes.
+_TERMINAL_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED"}
 # Non-dry-run statuses where a missing broker_order_id is itself a defect.
 _ACTIVE_NEEDS_ID = {"SUBMITTING", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED"}
 
@@ -396,6 +403,14 @@ async def reconcile_live_state(
     # ── 2) Broker orders with no DB match ────────────────────────────────────
     for boid, sim in sim_by_oid.items():
         if boid not in matched_oids:
+            # Terminal + zero fill -> no position implication, never blocking. This is
+            # the ONLY exemption: a terminal order that filled any quantity, and every
+            # non-terminal order, still blocks exactly as before.
+            if (str(_g(sim, "status") or "").upper() in _TERMINAL_STATUSES
+                    and int(_g(sim, "filled_qty") or 0) == 0):
+                report.matches.append({"brokerOrderId": boid,
+                                       "type": "TERMINAL_ZERO_FILL_IGNORED"})
+                continue
             add_mismatch(ReconciliationMismatch(
                 "BROKER_ORDER_DB_MISSING", BLOCKING, brokerOrderId=boid,
                 brokerSymbol=_g(sim, "broker_symbol"), brokerStatus=_g(sim, "status"),
