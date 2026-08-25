@@ -532,6 +532,33 @@ async def set_trade_entry_price(trade_id: str, entry_price: float) -> bool:
         return (cur.rowcount or 0) > 0
 
 
+async def set_trade_option_type(trade_id: str, option_type: str) -> bool:
+    """Correct a strategy trade's recorded SHAPE to what the broker actually opened.
+
+    Same additive-UPDATE precedent as ``set_trade_execution_id`` / ``set_trade_entry_price``
+    — deliberately OFF the frozen ``db.models.save_trade`` path, whose UPDATE branch does
+    not write ``option_type``.
+
+    WHY (2026-08-25): a broker ACK is not an acceptance. A STR entry ACKed both legs, the
+    trades row was created as a straddle, and Zerodha REJECTED the CE one second later on
+    insufficient margin. Only the PE ever existed, but the row still claimed STR — so risk
+    controls measured a combined price that was never held, the exit tried to close a leg
+    that was never opened, and shape reconciliation reported SHAPE_MISSING_EXPECTED_LEG
+    against a broker that was correct.
+
+    Only ever narrows a shape to what actually filled. Writes ONE column; touches no
+    price, status, P&L or provenance field. Returns True when a row was updated."""
+    from db.database import get_db_connection
+
+    if option_type not in ("CE", "PE", "STR"):
+        return False
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            "UPDATE trades SET option_type = ? WHERE trade_id = ?", (option_type, trade_id))
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
 async def get_trade_execution_id(trade_id: str) -> str | None:
     """Read back the execution_id stamped on a trades row, or None (legacy/PAPER)."""
     from db.database import get_db_connection

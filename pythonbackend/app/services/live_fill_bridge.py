@@ -74,6 +74,16 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
              and str(o.get("status") or "").upper() != "CANCELLED"]
     actions: list[str] = []
 
+    # ── ACK != ACCEPTANCE: reconcile the shape a broker rejection actually left ───
+    # A leg can be ACKNOWLEDGED (which is what creates the trades row) and REJECTED by
+    # the broker moments later. Production 2026-08-25: a STR entry ACKed both legs at
+    # 09:30:09; Zerodha rejected the CE at 09:30:10 on insufficient margin. Only the PE
+    # ever existed, yet the row still said STR — so the risk controls measured a combined
+    # price never held, the exit tried to close a leg never opened, and shape
+    # reconciliation blocked against a broker that was right. Correct the record to what
+    # the broker actually opened, as soon as the rejection is visible.
+    await _reconcile_rejected_entry_legs(runner, trade, entry, actions)
+
     # ── ENTRY confirmation: lock entry price to combined broker fill average ──────
     if entry and not getattr(trade, "_live_entry_confirmed", False):
         filled, summaries = await _all_filled(entry)
@@ -125,6 +135,85 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
     return {"action": "reconciled", "trade_id": trade.trade_id, "did": actions} if actions \
         else {"action": "noop", "trade_id": trade.trade_id}
 
+
+
+_TERMINAL_ORDER_STATUSES = frozenset({"REJECTED", "CANCELLED", "EXPIRED"})
+
+
+async def _reconcile_rejected_entry_legs(runner: Any, trade: Any,
+                                         entry: list[dict[str, Any]],
+                                         actions: list[str]) -> None:
+    """Narrow a trade's recorded shape to the legs the broker actually opened.
+
+    Runs only when an ENTRY leg is TERMINAL with zero fills — i.e. the broker refused
+    it after acknowledging it. Never widens a shape and never invents a leg: it can only
+    remove a leg that provably never existed.
+
+      * some legs filled  -> option_type narrowed to the filled leg(s)
+      * NO leg filled     -> nothing was opened; flag for reconciliation, do NOT guess
+      * no rejected legs  -> no-op, byte-identical to before (the overwhelming case)
+
+    Idempotent and fully guarded — this module must never raise."""
+    try:
+        if getattr(trade, "_live_shape_reconciled", False):
+            return
+        rejected = [o for o in entry
+                    if str(o.get("status") or "").upper() in _TERMINAL_ORDER_STATUSES
+                    and int(o.get("filled_qty") or 0) == 0]
+        if not rejected:
+            return
+
+        filled_legs = sorted({_leg_of(o) for o in entry if int(o.get("filled_qty") or 0) > 0})
+        current = getattr(getattr(trade, "option_type", None), "value",
+                          getattr(trade, "option_type", None))
+
+        if not filled_legs:
+            trade._live_shape_reconciled = True   # log-once; there is no write to retry
+            # Every leg refused: the trades row represents a position that does not
+            # exist. Do NOT auto-close here — closing touches strike state and banked
+            # P&L, and an operator-visible block is the safer failure. Reconciliation
+            # will surface it; this line is the evidence.
+            logger.critical(
+                "LIVE_ENTRY_ALL_LEGS_REJECTED | trade=%s | shape=%s | rejected=%s | "
+                "no leg filled — trades row has NO broker position | "
+                "reconciliationRequired=True",
+                trade.trade_id, current,
+                [(_leg_of(o), o.get("broker_rejection_reason")) for o in rejected])
+            actions.append("entry_all_legs_rejected")
+            return
+
+        new_shape = filled_legs[0] if len(filled_legs) == 1 else "STR"
+        if new_shape == current:
+            trade._live_shape_reconciled = True   # already correct; nothing to do
+            return
+
+        from db.live_models import set_trade_option_type
+        persisted = await set_trade_option_type(trade.trade_id, new_shape)
+        # The DB write is the contract, and in-memory state follows it — never leads.
+        # Latching (or mutating memory) before a successful write would lose the
+        # correction on a transient fault and leave the trade claiming a shape the
+        # broker never held: the exact memory-ahead-of-DB divergence this function
+        # exists to repair.
+        if persisted:
+            trade._live_shape_reconciled = True
+            try:
+                from app.strategy.types import OptionType
+                trade.option_type = OptionType(new_shape)
+            except Exception:  # noqa: BLE001
+                pass
+            strike = _strike_for(runner, trade)
+            if strike is not None:
+                strike.active_option_type = new_shape
+
+        logger.critical(
+            "LIVE_ENTRY_SHAPE_CORRECTED | trade=%s | %s -> %s | filledLegs=%s | "
+            "rejectedLegs=%s | persisted=%s | reason=broker rejected an ACKNOWLEDGED leg",
+            trade.trade_id, current, new_shape, filled_legs,
+            [(_leg_of(o), o.get("broker_rejection_reason")) for o in rejected], persisted)
+        actions.append("entry_shape_corrected")
+    except Exception as exc:  # noqa: BLE001 — never break reconciliation
+        logger.error("LIVE_ENTRY_SHAPE_RECONCILE_FAILED | trade=%s | %s",
+                     getattr(trade, "trade_id", "?"), type(exc).__name__)
 
 # Detection threshold: an exit leg non-terminal longer than this is "stuck" and handed
 # to the actuator (ExecutionService). The DETECTOR owns this timeout; the actuator owns
