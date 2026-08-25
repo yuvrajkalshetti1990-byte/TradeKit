@@ -42,6 +42,7 @@ class _Trade:
         self.option_type = shape
         self.source = TradeSource.LIVE
         self.strike_label = "S4"
+        self._live_shape_reconciled = False
 
 
 class _Strike:
@@ -185,3 +186,34 @@ async def test_paper_trades_never_reach_this_path(monkeypatch):
     t = _Trade(); t.source = TradeSource.REPLAY
     res = await bridge.reconcile_trade(_Runner(), t)
     assert res == {"action": "skip", "reason": "not_live"}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_persist_is_retried_not_latched(monkeypatch):
+    """Latching before the write would lose the correction forever on a transient DB
+    fault, leaving the trade claiming a shape the broker never held."""
+    attempts: list = []
+
+    async def _flaky(trade_id, option_type):
+        attempts.append(option_type)
+        return len(attempts) > 1          # fail the first write, succeed the second
+
+    monkeypatch.setattr("db.live_models.set_trade_option_type", _flaky)
+    r, t, acts = _Runner(), _Trade(), []
+    entry = [_leg("CE", 0, "REJECTED"), _leg("PE", 130)]
+
+    await bridge._reconcile_rejected_entry_legs(r, t, entry, acts)
+    assert attempts == ["PE"] and t._live_shape_reconciled is False
+
+    await bridge._reconcile_rejected_entry_legs(r, t, entry, acts)
+    assert attempts == ["PE", "PE"], "a failed persist must be retried on the next pass"
+    assert t._live_shape_reconciled is True, "a successful persist must latch"
+
+
+@pytest.mark.asyncio
+async def test_already_correct_shape_latches_without_writing(persisted):
+    """PE trade, CE rejected: nothing to change, but stop re-checking every pass."""
+    r, t, acts = _Runner(), _Trade(OptionType.PE), []
+    await bridge._reconcile_rejected_entry_legs(
+        r, t, [_leg("CE", 0, "REJECTED"), _leg("PE", 130)], acts)
+    assert persisted == [] and t._live_shape_reconciled is True

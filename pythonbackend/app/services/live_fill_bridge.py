@@ -166,9 +166,9 @@ async def _reconcile_rejected_entry_legs(runner: Any, trade: Any,
         filled_legs = sorted({_leg_of(o) for o in entry if int(o.get("filled_qty") or 0) > 0})
         current = getattr(getattr(trade, "option_type", None), "value",
                           getattr(trade, "option_type", None))
-        trade._live_shape_reconciled = True
 
         if not filled_legs:
+            trade._live_shape_reconciled = True   # log-once; there is no write to retry
             # Every leg refused: the trades row represents a position that does not
             # exist. Do NOT auto-close here — closing touches strike state and banked
             # P&L, and an operator-visible block is the safer failure. Reconciliation
@@ -184,18 +184,26 @@ async def _reconcile_rejected_entry_legs(runner: Any, trade: Any,
 
         new_shape = filled_legs[0] if len(filled_legs) == 1 else "STR"
         if new_shape == current:
+            trade._live_shape_reconciled = True   # already correct; nothing to do
             return
 
         from db.live_models import set_trade_option_type
         persisted = await set_trade_option_type(trade.trade_id, new_shape)
-        try:
-            from app.strategy.types import OptionType
-            trade.option_type = OptionType(new_shape)
-        except Exception:  # noqa: BLE001 — DB is the contract; in-memory is best effort
-            pass
-        strike = _strike_for(runner, trade)
-        if strike is not None:
-            strike.active_option_type = new_shape
+        # The DB write is the contract, and in-memory state follows it — never leads.
+        # Latching (or mutating memory) before a successful write would lose the
+        # correction on a transient fault and leave the trade claiming a shape the
+        # broker never held: the exact memory-ahead-of-DB divergence this function
+        # exists to repair.
+        if persisted:
+            trade._live_shape_reconciled = True
+            try:
+                from app.strategy.types import OptionType
+                trade.option_type = OptionType(new_shape)
+            except Exception:  # noqa: BLE001
+                pass
+            strike = _strike_for(runner, trade)
+            if strike is not None:
+                strike.active_option_type = new_shape
 
         logger.critical(
             "LIVE_ENTRY_SHAPE_CORRECTED | trade=%s | %s -> %s | filledLegs=%s | "
