@@ -559,6 +559,32 @@ async def set_trade_option_type(trade_id: str, option_type: str) -> bool:
         return (cur.rowcount or 0) > 0
 
 
+async def count_active_live_trades() -> int:
+    """How many trades rows are still ACTIVE with execution_mode='LIVE'.
+
+    This is LIVE exposure the runtime may not know about. `has_active_positions()` reads
+    the RUNNER's in-memory active trades and additionally requires them to be
+    broker-backed, so a LIVE row whose broker legs were never linked is invisible to it.
+
+    Production 2026-08-27: trade e24e3340 filled at the broker, its trades row was
+    written, but the exception that followed meant _link_legs_to_trade never ran — an
+    ACTIVE LIVE row with ZERO linked orders. The broker read flat, the runtime saw no
+    broker-backed position, so the LIVE->PAPER switch was permitted, and the PAPER book
+    then closed that LIVE trade at an LTP (fabricating +539.50 against a true -1199.25).
+
+    Deliberately NOT date-scoped: an ACTIVE LIVE row is exposure however old it is.
+    ORPHANED / CLOSED rows are excluded — they are already resolved states."""
+    from db.database import get_db_connection
+
+    async with get_db_connection() as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM trades WHERE status = 'ACTIVE' "
+            "AND UPPER(COALESCE(execution_mode, '')) = 'LIVE'"
+        ) as cur:
+            row = await cur.fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 async def get_trade_execution_id(trade_id: str) -> str | None:
     """Read back the execution_id stamped on a trades row, or None (legacy/PAPER)."""
     from db.database import get_db_connection
