@@ -221,6 +221,24 @@ async def unresolved_live_exposure(index: str) -> dict[str, Any]:
     if recon:
         reasons.append("RECONCILIATION_REQUIRED")
 
+    # 4. ACTIVE LIVE trades rows (2026-08-27). Signals 1-3 all read broker/runtime state,
+    #    so a LIVE row whose broker legs were never linked is invisible to every one of
+    #    them: has_active_positions() requires the trade to be broker-backed, the broker
+    #    itself read flat, and there were no open orders. The LIVE->PAPER switch was
+    #    therefore permitted and the PAPER book closed a LIVE trade at an LTP, fabricating
+    #    +539.50 against a true -1199.25 from broker fills. An ACTIVE LIVE row is exposure
+    #    until something resolves it. Unknown/unreadable → fail-closed, like the rest.
+    try:
+        from db.live_models import count_active_live_trades
+        active_live_rows = await count_active_live_trades()
+    except Exception:
+        evidence["activeLiveTradeRows"] = None
+        reasons.append("ACTIVE_LIVE_TRADE_ROWS_UNKNOWN")
+        return {"blocked": True, "reasons": reasons, "evidence": evidence}
+    evidence["activeLiveTradeRows"] = active_live_rows
+    if active_live_rows:
+        reasons.append("ACTIVE_LIVE_TRADE_ROWS")
+
     return {"blocked": bool(reasons), "reasons": reasons, "evidence": evidence}
 
 
