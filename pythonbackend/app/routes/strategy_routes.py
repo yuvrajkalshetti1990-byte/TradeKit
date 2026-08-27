@@ -78,6 +78,13 @@ _STRATEGY_OWNED_KEYS = frozenset({
     "strategyTag", "timeframeMinutes", "initialCapital",
 })
 
+# `risk` is deliberately NOT strategy-owned (test_config_integrity_merge pins that a
+# payload cannot smuggle mtm/broker/risk). Exactly ONE field inside it is operator-
+# editable from Strategy Settings — the consecutive-loss kill switch — so it is
+# allowlisted by name rather than opening the whole section. Everything else in
+# config.risk stays unreachable from this route.
+_RISK_FIELDS_EDITABLE_FROM_STRATEGY_SETTINGS = frozenset({"maxConsecutiveLosses"})
+
 
 def _merge_strike_list(
     base: list[Any] | None, override: list[Any] | None
@@ -511,6 +518,21 @@ async def update_config(request: ConfigUpdateRequest) -> dict[str, Any]:
     # Do NOT save yet.
     existing_cfg = StrategyConfig.load_from_disk(idx)
     owned_payload = {k: v for k, v in request.config.items() if k in _STRATEGY_OWNED_KEYS}
+    # Narrow, per-field risk allowlist (see above). Validated here so a bad value can
+    # never disable the kill switch: must be an int >= 1.
+    _risk_in = request.config.get("risk")
+    if isinstance(_risk_in, dict):
+        _risk_owned = {}
+        for _k in _RISK_FIELDS_EDITABLE_FROM_STRATEGY_SETTINGS:
+            if _k in _risk_in:
+                try:
+                    _v = int(_risk_in[_k])
+                except (TypeError, ValueError):
+                    continue
+                if _v >= 1:
+                    _risk_owned[_k] = _v
+        if _risk_owned:
+            owned_payload["risk"] = _risk_owned
     merged_cfg = _deep_merge(existing_cfg.to_dict(), owned_payload)
     new_config = StrategyConfig.from_dict(merged_cfg)
 

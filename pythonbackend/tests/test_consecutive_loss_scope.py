@@ -169,3 +169,88 @@ async def test_date_filter_backward_compatible(throwaway_db):
     assert len(all_rows) == 2
     # ORDER BY entry_time DESC -> most recent first
     assert all_rows[0]["trade_id"] == "b"
+
+
+# ── Execution-mode scoping (2026-08-27) ──────────────────────────────────────
+# The day-scoping above fixed prior-day bleed. This fixes MODE bleed: the streak
+# counted PAPER and LIVE trades together, so two PAPER losses carried the LIVE streak
+# to 6 against a limit of 5 and self-halted the engine seconds after every start:
+#
+#   RISK HALT: 5 consecutive losses reached (today=2026-08-27, streak=6)
+#   LIFECYCLE_SELF_HALT | reason=RISK_LIMIT_BREACH
+#
+# PAPER losses have no money behind them and must never halt LIVE trading; equally a
+# real LIVE losing run must not be masked or extended by paper activity.
+
+from app.strategy.strategy_runner import (  # noqa: E402
+    _scope_trades_to_execution_mode, _trailing_closed_loss_streak,
+)
+
+
+def _tm(mode, pnl, status="CLOSED"):
+    return {"execution_mode": mode, "realized_pnl": pnl, "status": status}
+
+
+def test_paper_losses_do_not_halt_live():
+    """The exact production list, most-recent-first."""
+    day = [
+        _tm("PAPER", -848.25), _tm("PAPER", -669.50),      # paper — must not count for LIVE
+        _tm("LIVE", -1199.25), _tm("LIVE", -659.75),
+        _tm("LIVE", -9.75), _tm("LIVE", -1062.75),
+        _tm("LIVE", 370.50),                               # the win that ends the run
+    ]
+    assert _trailing_closed_loss_streak(day) == 6          # unscoped: trips a limit of 5
+    live = _scope_trades_to_execution_mode(day, "LIVE")
+    assert _trailing_closed_loss_streak(live) == 4         # scoped: 4 < 5, no halt
+
+
+def test_live_losses_do_not_halt_paper():
+    day = [_tm("LIVE", -100.0), _tm("LIVE", -100.0), _tm("PAPER", 50.0)]
+    paper = _scope_trades_to_execution_mode(day, "PAPER")
+    assert _trailing_closed_loss_streak(paper) == 0
+
+
+def test_scoping_preserves_order_and_is_pure():
+    day = [_tm("LIVE", -1.0), _tm("PAPER", -2.0), _tm("LIVE", -3.0)]
+    out = _scope_trades_to_execution_mode(day, "LIVE")
+    assert [t["realized_pnl"] for t in out] == [-1.0, -3.0]
+    assert len(day) == 3, "input must not be mutated"
+
+
+@pytest.mark.parametrize("mode", ["live", "Live", " LIVE "])
+def test_mode_matching_is_case_and_whitespace_insensitive(mode):
+    day = [_tm("LIVE", -1.0), _tm("PAPER", -2.0)]
+    assert len(_scope_trades_to_execution_mode(day, mode)) == 1
+
+
+def test_legacy_rows_without_a_mode_still_count():
+    """Fail-conservative: for a kill switch, halting sooner is the safe direction."""
+    day = [_tm(None, -1.0), _tm("LIVE", -2.0), _tm("PAPER", -3.0)]
+    live = _scope_trades_to_execution_mode(day, "LIVE")
+    assert len(live) == 2 and _trailing_closed_loss_streak(live) == 2
+
+
+@pytest.mark.parametrize("mode", ["", None, "   "])
+def test_unreadable_mode_does_not_filter(mode):
+    """If the selected mode cannot be read, count everything rather than under-count."""
+    day = [_tm("LIVE", -1.0), _tm("PAPER", -2.0)]
+    assert len(_scope_trades_to_execution_mode(day, mode)) == 2
+
+
+def test_open_trades_still_neither_extend_nor_reset_within_a_mode():
+    day = [_tm("LIVE", None, status="ACTIVE"), _tm("LIVE", -1.0), _tm("LIVE", -2.0)]
+    live = _scope_trades_to_execution_mode(day, "LIVE")
+    assert _trailing_closed_loss_streak(live) == 2
+
+
+# ── The single-field risk allowlist on PUT /api/v1/strategy/config ───────────
+def test_only_max_consecutive_losses_is_editable_from_strategy_settings():
+    """`risk` is deliberately NOT strategy-owned (test_config_integrity_merge pins that
+    a payload cannot smuggle mtm/broker/risk). Exactly one field is operator-editable
+    from Strategy Settings; opening the whole section would weaken that boundary."""
+    from app.routes.strategy_routes import (
+        _RISK_FIELDS_EDITABLE_FROM_STRATEGY_SETTINGS, _STRATEGY_OWNED_KEYS,
+    )
+    assert _RISK_FIELDS_EDITABLE_FROM_STRATEGY_SETTINGS == {"maxConsecutiveLosses"}
+    assert "risk" not in _STRATEGY_OWNED_KEYS, \
+        "risk must stay unowned — the allowlist is per-field, not per-section"

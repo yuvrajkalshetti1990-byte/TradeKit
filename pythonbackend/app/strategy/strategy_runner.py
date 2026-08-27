@@ -113,6 +113,28 @@ from app.strategy.types import STRIKE_ORDER  # moved to types.py in Phase 5 (sha
 
 
 
+def _scope_trades_to_execution_mode(trades: list[dict], mode: str) -> list[dict]:
+    """Keep only trades belonging to ``mode`` ("LIVE" / "PAPER").
+
+    The consecutive-loss kill switch must not mix execution modes: PAPER losses have no
+    money behind them and must never halt LIVE trading, and a LIVE losing run must not be
+    masked or extended by paper activity. Production 2026-08-27: two PAPER trades sat at
+    the top of the day's list and carried the streak to 6 against a limit of 5, halting
+    the engine seconds after every start.
+
+    Pure function (no DB/clock) so it is unit-testable alongside
+    ``_trailing_closed_loss_streak``.
+
+    Fail-conservative on unknowns — a row with no ``execution_mode`` (legacy) and an
+    unreadable current mode both COUNT toward the streak. For a risk kill switch the safe
+    direction is halting sooner, never later."""
+    m = (mode or "").strip().upper()
+    if not m:
+        return list(trades)
+    return [t for t in trades
+            if str(t.get("execution_mode") or m).strip().upper() == m]
+
+
 def _trailing_closed_loss_streak(trades_desc: list[dict]) -> int:
     """Count trailing consecutive CLOSED losing trades from a most-recent-first list.
 
@@ -1915,6 +1937,15 @@ class StrategyRunner:
         from db.models import load_trade_history
         today_str = self.state.daily.date or datetime.now(MARKET_TZ).date().isoformat()
         today_trades = await load_trade_history(date=today_str)  # entry_time DESC
+        #    Scope to the SELECTED execution mode: PAPER losses must never halt LIVE
+        #    trading, nor vice versa (2026-08-27 — two PAPER trades pushed the LIVE
+        #    streak to 6/5 and halted the engine seconds after every start).
+        try:
+            from app.services.execution_orchestrator import get_selected_mode
+            _sel_mode = str(get_selected_mode()).strip().upper()
+        except Exception:  # noqa: BLE001 — unreadable mode → do not filter (halt sooner)
+            _sel_mode = ""
+        today_trades = _scope_trades_to_execution_mode(today_trades, _sel_mode)
         streak = _trailing_closed_loss_streak(today_trades)
         if streak >= cfg.max_consecutive_losses:
             msg = (
