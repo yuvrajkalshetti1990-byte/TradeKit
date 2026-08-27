@@ -296,3 +296,142 @@ def test_flatten_no_longer_cancel_only():
     src = inspect.getsource(ExecutionService._flatten_after_trade_row_failure)
     assert "submit_fn" in src and "SQUAREOFF" in src
     assert "_MARKET_PROTECTION_AUTO" in src
+
+
+# ── The invariant, end to end ────────────────────────────────────────────────
+# "There must never be a state where the broker has a live position but TradeKit
+#  continues operating without a valid local trade record."
+#
+# Asserted as a whole chain, not as separate properties, because the 2026-08-27 incident
+# was not any single step failing — every step behaved as written. It was the chain
+# having a gap: the exception skipped the recovery, so nothing downstream ever ran.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape,legnames,entry_side,close_side", [
+    ("STR",     ["CE", "PE"], "SELL", "BUY"),
+    ("CE_ONLY", ["CE"],       "SELL", "BUY"),
+    ("PE_ONLY", ["PE"],       "SELL", "BUY"),
+    ("STR_LONG", ["CE", "PE"], "BUY",  "SELL"),
+])
+async def test_persistence_failure_after_fills_cannot_leave_an_untracked_position(
+        shape, legnames, entry_side, close_side):
+    """broker fill -> DB persistence failure -> detect exception -> verify fills ->
+    square off filled exposure -> halt LIVE -> require reconciliation."""
+    import sqlite3
+
+    legs = [_leg(n, side=entry_side, filled=65) for n in legnames]
+    exc = sqlite3.IntegrityError("UNIQUE constraint failed: trades.trade_id")
+    svc = _svc(legs=legs, adapter=_Adapter(exc=exc))
+
+    submitted, halted = [], []
+    verified: list = []
+    by_id = {l["liveOrderId"]: l for l in legs}
+
+    async def sync_fn(loid):
+        verified.append(loid)                       # the fill WAS checked at the broker
+        return {"filled_qty": by_id[loid]["_filled"]}
+
+    async def submit_fn(order):
+        submitted.append(order)
+        return {"sent": True, "leg": order.get("leg")}
+
+    orig = svc._flatten_after_trade_row_failure
+
+    async def _flatten(**kw):
+        return await orig(**kw, sync_fn=sync_fn, submit_fn=submit_fn,
+                          halt_fn=lambda r: halted.append(r))
+
+    svc._flatten_after_trade_row_failure = _flatten
+
+    res = await svc._live_entry(label=StrikeLabel.S3)
+
+    # 1. the exception is DETECTED, never propagated to the caller
+    assert res.accepted is False
+    assert res.error_code == "LIVE_TRADE_ROW_FAILED"
+
+    # 2. fills are VERIFIED at the broker — never assumed
+    assert sorted(verified) == sorted(l["liveOrderId"] for l in legs)
+
+    # 3. every filled leg is CLOSED, at exactly the filled quantity, in the right direction
+    assert [o["leg"] for o in submitted] == legnames
+    for o in submitted:
+        assert o["side"] == close_side
+        assert o["order_type"] == "MARKET"
+        assert o["qty"] == 65
+        assert o["intent"] == "EXIT"
+
+    # 4. LIVE is HALTED
+    assert halted, f"{shape}: LIVE must be halted"
+
+    # 5. reconciliation is REQUIRED — the engine cannot silently carry on
+    assert res.raw["reconciliationRequired"] is True
+    assert res.raw["halted"] is True
+    assert res.raw["flattenFailed"] == []
+
+    # 6. and no trade row is claimed as usable
+    assert getattr(res, "order_id", None) in (None, "")
+
+
+@pytest.mark.asyncio
+async def test_square_off_for_confirmed_fills_cancel_for_unfilled_and_unknown():
+    """The discrimination that makes the recovery correct rather than merely loud.
+
+    A filled MARKET order cannot be cancelled — it must be closed. An unfilled order must
+    be cancelled, never 'closed', because closing a position you do not hold OPENS an
+    opposite one. An unverifiable order is treated as the unfilled case: cancel is
+    harmless either way, and the halt is the containment."""
+    legs = [
+        _leg("CE", filled=65),   # confirmed filled  -> SQUARE OFF
+        _leg("PE", filled=0),    # confirmed unfilled -> CANCEL
+    ]
+    svc = _svc(legs=legs, adapter=_Adapter())
+
+    cancelled_ids, submitted, halted = [], [], []
+    by_id = {l["liveOrderId"]: l for l in legs}
+
+    async def sync_fn(loid):
+        return {"filled_qty": by_id[loid]["_filled"]}
+
+    async def submit_fn(order):
+        submitted.append(order)
+        return {"sent": True, "leg": order.get("leg")}
+
+    import app.services.live_execution_service as les
+
+    async def fake_cancel(*, broker_order_id, send_adapter=None):
+        cancelled_ids.append(broker_order_id)
+        return {"sent": True}
+
+    orig_cancel = getattr(les, "cancel_live_order", None)
+    les.cancel_live_order = fake_cancel
+    try:
+        res = await svc._flatten_after_trade_row_failure(
+            intent="ENTRY", legs=legs, reason="test",
+            sync_fn=sync_fn, submit_fn=submit_fn, halt_fn=lambda r: halted.append(r))
+    finally:
+        if orig_cancel is not None:
+            les.cancel_live_order = orig_cancel
+
+    # filled -> squared off, and NOT cancelled
+    assert [o["leg"] for o in submitted] == ["CE"]
+    assert res.raw["squaredOff"] == ["CE"]
+    assert "bo_CE" not in cancelled_ids, "a filled order must never be sent to cancel"
+
+    # unfilled -> cancelled, and NOT squared off
+    assert res.raw["cancelled"] == ["PE"]
+    assert "bo_PE" in cancelled_ids
+    assert "PE" not in [o["leg"] for o in submitted], \
+        "an unfilled leg must never be 'squared off' — that would OPEN a position"
+
+    assert halted
+
+
+@pytest.mark.asyncio
+async def test_unknown_fill_is_never_squared_off():
+    """Unverifiable status takes the cancel path, and is reported so an operator sees it."""
+    legs = [_leg("CE")]
+    svc = _svc(legs=legs, adapter=_Adapter())
+    res, submitted, halted = await _run_flatten(svc, legs, sync_raises=True)
+    assert submitted == []
+    assert res.raw["unresolvedFills"] == ["CE"]
+    assert halted
