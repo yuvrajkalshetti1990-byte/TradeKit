@@ -95,11 +95,23 @@ async def _default_sync_order(live_order_id: Any) -> dict[str, Any]:
 
 
 def _default_halt_live(reason: str) -> None:
-    """Halt LIVE after an untracked-position recovery. The kill switch is the existing
-    single authority that blocks broker mutation; engaging it is what makes
-    "TradeKit never keeps trading without a valid local record" true rather than aspirational."""
-    from app.adapters.live_kill_switch import engage_kill_switch
-    engage_kill_switch(reason=reason)
+    """Halt LIVE after an untracked-position recovery: freeze NEW ENTRIES, keep exits
+    transmittable.
+
+    Emergency Stop, NOT the kill switch. The kill switch gates EVERY broker mutation at
+    live_execution_service gate #1 (assert_broker_mutation_allowed), which includes exits
+    and even cancels — so engaging it would leave healthy positions on OTHER strikes
+    unmanageable by the engine, recreating the very "live position nobody can act on"
+    class this recovery exists to prevent. set_emergency_stop is the codebase's own tool
+    for exactly this trade-off; its docstring notes it deliberately does not engage the
+    kill switch "either would also block exits".
+
+    This still satisfies the invariant: no NEW LIVE entry can be opened while local state
+    is inconsistent (enforced at the ExecutionService routing boundary), and the caller
+    additionally returns reconciliationRequired=True, which independently blocks submits
+    until an operator resolves it."""
+    from app.services.execution_orchestrator import set_emergency_stop
+    set_emergency_stop(True, reason=reason, updated_by="SYSTEM_UNTRACKED_POSITION")
 
 
 def _event_meta(event: dict[str, Any]) -> dict[str, Any]:
@@ -937,7 +949,7 @@ class ExecutionService:
                 summary = await (sync_fn or _default_sync_order)(loid) if loid else {}
                 if isinstance(summary, dict) and summary.get("filled_qty") is not None:
                     filled = int(summary.get("filled_qty") or 0)
-            except Exception:  # noqa: BLE001 — unknown fill; fall through to square off
+            except Exception:  # noqa: BLE001 — unverifiable; handled as the cancel case below
                 filled = None
 
             # UNKNOWN (None) or provably unfilled (0) -> cancel, never trade blind.
@@ -980,7 +992,7 @@ class ExecutionService:
             logger.critical("LIVE_HALT_FAILED after trade-row failure — LIVE may still be armed")
 
         logger.critical(
-            "LIVE_%s_TRADE_ROW_FAILED | reason=%s | action=SQUAREOFF+HALT | "
+            "LIVE_%s_TRADE_ROW_FAILED | reason=%s | action=SQUAREOFF/CANCEL+HALT | "
             "squaredOff=%s | cancelled=%s | unresolvedFills=%s | failed=%s | "
             "reconciliationRequired=True",
             intent, reason, squared, cancelled, unresolved, failed)

@@ -298,6 +298,24 @@ def test_flatten_no_longer_cancel_only():
     assert "_MARKET_PROTECTION_AUTO" in src
 
 
+def test_halt_freezes_entries_but_never_blocks_exits():
+    """The halt must NOT be the kill switch. live_execution_service gate #1
+    (assert_broker_mutation_allowed) gates every broker mutation including exits and
+    cancels, so a kill switch here would strand healthy positions on OTHER strikes —
+    recreating the unmanageable-live-position class this recovery prevents."""
+    import inspect
+    from app.services import execution_service as es
+
+    src = inspect.getsource(es._default_halt_live)
+    assert "set_emergency_stop" in src, "halt must freeze ENTRIES via Emergency Stop"
+    assert "engage_kill_switch" not in src, \
+        "the kill switch also blocks EXITS — it must not be the halt used here"
+
+    from app.services.execution_orchestrator import set_emergency_stop
+    assert "exits transmittable" in (set_emergency_stop.__doc__ or ""), \
+        "relying on E-Stop leaving exits transmittable — re-verify if this changes"
+
+
 # ── The invariant, end to end ────────────────────────────────────────────────
 # "There must never be a state where the broker has a live position but TradeKit
 #  continues operating without a valid local trade record."
