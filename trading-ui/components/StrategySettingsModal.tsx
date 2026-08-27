@@ -265,6 +265,12 @@ export default function StrategySettingsModal({
         if (config.initialCapital !== undefined && config.initialCapital !== null) {
           setInitialCapital(String(config.initialCapital));
         }
+
+        // Strategy kill switch (only maxConsecutiveLosses is editable here — the
+        // route allowlists that single field inside config.risk).
+        if (config.risk?.maxConsecutiveLosses != null) {
+          setMaxConsecutiveLosses(String(config.risk.maxConsecutiveLosses));
+        }
       }
     } catch (err) {
       console.error('Error fetching config:', err);
@@ -314,6 +320,10 @@ export default function StrategySettingsModal({
   // does not consume them (position size is by Lots), so no setters are wired.
   const [maxCapitalPerTrade] = useState('10000');
   const [riskPercentage] = useState('2');
+
+  // Strategy kill switches (config.risk.*). Distinct from the LIVE risk store
+  // (/api/v1/live/risk-config), which owns dailyMtmLimit / maxLotsPerOrder.
+  const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState('5');
 
   const [isSaving, setIsSaving] = useState(false);
 
@@ -430,7 +440,12 @@ export default function StrategySettingsModal({
       tradingMode: 'live', // Use 'live' to match engine expectation for actual integration
       initialCapital: parseFloat(initialCapital) || 100000,
       maxCapitalPerTrade: parseFloat(maxCapitalPerTrade) || 10000,
-      riskPercentage: parseFloat(riskPercentage) || 2
+      riskPercentage: parseFloat(riskPercentage) || 2,
+      // The route allowlists exactly this one field inside config.risk; anything
+      // else sent here would be ignored, so nothing else is sent.
+      risk: {
+        maxConsecutiveLosses: Math.max(1, parseInt(maxConsecutiveLosses) || 5),
+      }
     };
 
     try {
@@ -771,7 +786,12 @@ export default function StrategySettingsModal({
             </div>
           )}
 
-          {activeTab === 'trading' && <TradingTabContent />}
+          {activeTab === 'trading' && (
+            <TradingTabContent
+              maxConsecutiveLosses={maxConsecutiveLosses}
+              setMaxConsecutiveLosses={setMaxConsecutiveLosses}
+            />
+          )}
         </div>
 
         {/* FOOTER */}
