@@ -115,15 +115,31 @@ async def ensure_daily_counters(state: StrategyState, current_date: str) -> None
 
 
 async def record_trade_entry(state: StrategyState, trade: TradeState, current_date: str) -> None:
-    """Record a trade entry in state and persist to DB."""
+    """Record a trade entry in state and persist to DB.
+
+    PERSIST BEFORE PUBLISH — the ordering is load-bearing (2026-08-27 P0). This used to
+    append to ``state.active_trades`` FIRST and INSERT afterwards. The 1 Hz tick loop
+    (tick_processor.py:737 -> update_floating_pnl) iterates that same list and calls
+    ``save_trade`` for every active trade, and ``save_trade`` is SELECT-then-INSERT with
+    no atomicity. So between the append and the INSERT completing, the tick loop could
+    see the trade, run its own SELECT (finding nothing) and INSERT the row first — after
+    which THIS call's INSERT raised ``UNIQUE constraint failed: trades.trade_id``.
+
+    Reproduced deterministically 12/12 times, with the loser scheduling-dependent
+    (6 entry-path, 6 tick-path, never clean). In production on 2026-08-27 the entry path
+    lost: the exception escaped ``open_strategy_trade`` as ENTRY_DISPATCH_FAILED, the
+    trades row was left behind by the TICK loop's INSERT (which is why it had zero legs),
+    and a real filled S3 straddle went untracked at the broker for 108 minutes.
+
+    Persisting first closes the window: the tick loop cannot observe the trade until the
+    row exists, so its ``save_trade`` takes the UPDATE branch. A persistence failure now
+    also leaves the trade OUT of active_trades rather than half-published."""
+    await save_trade(trade, status="ACTIVE", date_str=current_date)
     state.active_trades.append(trade)
     if trade.is_short:
         state.daily.short_trades += 1
     else:
         state.daily.long_trades += 1
-    
-    # Save to DB asynchronously
-    await save_trade(trade, status="ACTIVE", date_str=current_date)
     await save_strategy_state(state.index.value, state.day_open, state.daily.short_trades, state.daily.long_trades, current_date)
 
 

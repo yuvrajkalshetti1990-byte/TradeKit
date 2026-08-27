@@ -94,6 +94,26 @@ async def _default_sync_order(live_order_id: Any) -> dict[str, Any]:
         live_order_id, api_key=api_key, access_token=access_token)
 
 
+def _default_halt_live(reason: str) -> None:
+    """Halt LIVE after an untracked-position recovery: freeze NEW ENTRIES, keep exits
+    transmittable.
+
+    Emergency Stop, NOT the kill switch. The kill switch gates EVERY broker mutation at
+    live_execution_service gate #1 (assert_broker_mutation_allowed), which includes exits
+    and even cancels — so engaging it would leave healthy positions on OTHER strikes
+    unmanageable by the engine, recreating the very "live position nobody can act on"
+    class this recovery exists to prevent. set_emergency_stop is the codebase's own tool
+    for exactly this trade-off; its docstring notes it deliberately does not engage the
+    kill switch "either would also block exits".
+
+    This still satisfies the invariant: no NEW LIVE entry can be opened while local state
+    is inconsistent (enforced at the ExecutionService routing boundary), and the caller
+    additionally returns reconciliationRequired=True, which independently blocks submits
+    until an operator resolves it."""
+    from app.services.execution_orchestrator import set_emergency_stop
+    set_emergency_stop(True, reason=reason, updated_by="SYSTEM_UNTRACKED_POSITION")
+
+
 def _event_meta(event: dict[str, Any]) -> dict[str, Any]:
     import json
     m = event.get("meta")
@@ -888,25 +908,100 @@ class ExecutionService:
             pass
 
     async def _flatten_after_trade_row_failure(self, *, intent: str,
-                                               legs: list[dict[str, Any]], reason: Any) -> Any:
-        """Both legs acknowledged but the strategy trade row could not be created →
-        a real broker position with no strategy tracking. Best-effort cancel both legs,
-        halt, and fail closed (reconciliation required)."""
+                                               legs: list[dict[str, Any]], reason: Any,
+                                               sync_fn: Any = None, submit_fn: Any = None,
+                                               halt_fn: Any = None) -> Any:
+        """Broker legs are live but the strategy trade row could not be persisted → a real
+        broker position with no strategy tracking.
+
+        CANCELLING IS NOT ENOUGH (2026-08-27 P0). Entry legs are MARKET orders and fill
+        essentially instantly; a filled order cannot be cancelled, so the previous
+        cancel-only handler could not have flattened anything even if it had run. The
+        exposure has to be CLOSED, not called back.
+
+        Per leg: verify the fill at the BROKER (never assume), then
+          * filled_qty > 0            -> square off: reversed side, MARKET, exactly the
+                                         filled quantity
+          * filled_qty == 0           -> cancel (correct and harmless for a working order)
+          * fill status UNKNOWN       -> CANCEL, never square off. Squaring off a position
+                                         we may not hold would OPEN an opposite one, so a
+                                         blind closing order is not a safe default. A cancel
+                                         is harmless either way (no-op on a filled order),
+                                         and the halt + reconciliation block below is the
+                                         real containment for an unverifiable leg.
+        Then halt LIVE and require reconciliation. Injection seams keep it fully offline
+        in tests."""
         from app.services.live_execution_service import cancel_live_order
+        squared: list[str] = []
+        cancelled: list[str] = []
+        failed: list[str] = []
+        unresolved: list[str] = []   # fill status could not be verified at the broker
+
         for r in legs or []:
+            order = dict(r.get("_order") or {})
+            leg_name = r.get("leg") or order.get("leg") or "?"
             boid = (r.get("result") or {}).get("brokerOrderId") if isinstance(r.get("result"), dict) \
                 else r.get("brokerOrderId")
-            if boid:
-                try:
-                    await cancel_live_order(broker_order_id=str(boid),
-                                            send_adapter=self._live_send_adapter)
-                except Exception:  # noqa: BLE001 — flatten attempt must not raise
-                    pass
-        logger.critical("LIVE_%s_TRADE_ROW_FAILED | reason=%s | action=FLATTEN+HALT | "
-                        "both legs cancel attempted | reconciliationRequired=True", intent, reason)
-        return self._result(False, "LIVE_TRADE_ROW_FAILED",
-                            f"{intent} legs acknowledged but trade row creation failed — flatten+halt.",
-                            {"reconciliationRequired": True, "halted": True})
+            loid = r.get("liveOrderId") or order.get("live_order_id")
+
+            filled: int | None = None
+            try:
+                summary = await (sync_fn or _default_sync_order)(loid) if loid else {}
+                if isinstance(summary, dict) and summary.get("filled_qty") is not None:
+                    filled = int(summary.get("filled_qty") or 0)
+            except Exception:  # noqa: BLE001 — unverifiable; handled as the cancel case below
+                filled = None
+
+            # UNKNOWN (None) or provably unfilled (0) -> cancel, never trade blind.
+            if filled is None or filled == 0:
+                if filled is None:
+                    unresolved.append(leg_name)
+                if boid:
+                    try:
+                        await cancel_live_order(broker_order_id=str(boid),
+                                                send_adapter=self._live_send_adapter)
+                        cancelled.append(leg_name)
+                    except Exception:  # noqa: BLE001 — flatten attempt must never raise
+                        failed.append(leg_name)
+                else:
+                    failed.append(leg_name)
+                continue
+
+            qty = int(filled)
+            if not qty or not order:
+                failed.append(leg_name)
+                continue
+            rev = dict(order)
+            rev["side"] = "BUY" if str(order.get("side", "")).upper() == "SELL" else "SELL"
+            rev["order_type"] = "MARKET"
+            rev["limit_price"] = None
+            rev["market_protection"] = _MARKET_PROTECTION_AUTO
+            rev["qty"] = qty
+            rev["intent"] = "EXIT"
+            rev["correlation_id"] = f"{order.get('correlation_id', 'FLATTEN')}_FLATTEN"
+            try:
+                res = await (submit_fn or self._submit_leg)(rev)
+                (squared if res and res.get("sent") else failed).append(leg_name)
+            except Exception:  # noqa: BLE001
+                failed.append(leg_name)
+
+        try:
+            (halt_fn or _default_halt_live)(
+                f"TRADE_ROW_FAILED:{intent}:{reason}")
+        except Exception:  # noqa: BLE001 — halt is best-effort; the block below still stands
+            logger.critical("LIVE_HALT_FAILED after trade-row failure — LIVE may still be armed")
+
+        logger.critical(
+            "LIVE_%s_TRADE_ROW_FAILED | reason=%s | action=SQUAREOFF/CANCEL+HALT | "
+            "squaredOff=%s | cancelled=%s | unresolvedFills=%s | failed=%s | "
+            "reconciliationRequired=True",
+            intent, reason, squared, cancelled, unresolved, failed)
+        return self._result(
+            False, "LIVE_TRADE_ROW_FAILED",
+            f"{intent} legs acknowledged but trade row creation failed — squared off + halted.",
+            {"reconciliationRequired": True, "halted": True,
+             "squaredOff": squared, "cancelled": cancelled,
+             "unresolvedFills": unresolved, "flattenFailed": failed})
 
     async def _live_entry(self, **kwargs: Any) -> Any:
         """LIVE entry: (1) place the two real broker legs, (2) create the strategy
@@ -947,7 +1042,27 @@ class ExecutionService:
         assert getattr(leg_result, "accepted", False), (
             "LIVE-24 invariant violated: trade-row creation reached without both "
             "legs ACKNOWLEDGED")
-        trade_result = await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        # SAFETY INVARIANT (2026-08-27 P0): from here on the broker legs are ACKNOWLEDGED
+        # and may already be FILLED. Every failure in this region — returned rejection OR
+        # raised exception — must converge on the same recovery: verify fills, square off
+        # what filled, halt LIVE, require reconciliation. There must never be a state where
+        # the broker holds a position and TradeKit keeps trading without a local record.
+        #
+        # The `try` is what was missing. open_strategy_trade RAISED IntegrityError
+        # ("UNIQUE constraint failed: trades.trade_id") on 2026-08-27; the exception flew
+        # straight past the accepted-check below, so the flatten path never ran and a real
+        # filled S3 straddle went untracked for 108 minutes. _stamp_trade_execution_id,
+        # _emit, _link_legs_to_trade and _run_entry_validator are each internally guarded
+        # and cannot raise — open_strategy_trade was the only unguarded call in the region.
+        try:
+            trade_result = await self._runner.paper_execution_adapter.open_strategy_trade(**kwargs)
+        except Exception as exc:  # noqa: BLE001 — broker exposure exists; never propagate
+            logger.critical(
+                "LIVE_ENTRY_TRADE_ROW_EXCEPTION | %s: %s | broker legs are LIVE — "
+                "entering flatten+halt", type(exc).__name__, exc)
+            return await self._flatten_after_trade_row_failure(
+                intent="ENTRY", legs=leg_result.raw.get("legs", []),
+                reason=f"{type(exc).__name__}:{exc}")
         if not getattr(trade_result, "accepted", False):
             return await self._flatten_after_trade_row_failure(
                 intent="ENTRY", legs=leg_result.raw.get("legs", []),
