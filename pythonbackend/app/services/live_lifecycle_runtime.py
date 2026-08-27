@@ -1129,6 +1129,29 @@ async def _operator_adopt_broker_order_impl(
         return {"adopted": False, "reason": "ALREADY_RECORDED"}
 
     # 3. Attribute to the single open trade holding this symbol.
+    #
+    # An UNLINKED same-symbol order (trade_id NULL) makes attribution unsafe, so refuse
+    # (2026-08-27). The set comprehension below silently drops those rows, which can
+    # leave exactly one candidate and turn an ambiguous case into a confident — and
+    # wrong — mapping. That is what happened on 24300CE: three orders on the symbol, one
+    # of them an entry leg whose trade_id was never written, so the two remaining rows
+    # pointed at 99351c2c and the operator's MANUAL exit was attributed to it instead of
+    # the trade that actually owned it. Adoption escaped only by luck — 99351c2c already
+    # had a CE exit leg, so the conflict guard at step 4 refused. With no such leg it
+    # would have adopted onto the wrong trade and booked someone else's P&L.
+    #
+    # An unlinked row means local truth is incomplete; the honest answer is to refuse and
+    # let an operator resolve it, exactly as the step-4 conflict guard does.
+    unlinked = [o for o in existing if not o.get("trade_id")]
+    if unlinked:
+        logger.warning(
+            "ADOPT_REFUSED_UNLINKED_ORDER | symbol=%s | order=%s | unlinked=%s — a "
+            "same-symbol order has no trade_id; attribution would be a guess",
+            sym, broker_order_id,
+            [o.get("broker_order_id") for o in unlinked])
+        return {"adopted": False, "reason": "UNLINKED_SAME_SYMBOL_ORDER",
+                "unlinkedOrders": [o.get("broker_order_id") for o in unlinked]}
+
     trade_ids = sorted({o.get("trade_id") for o in existing if o.get("trade_id")})
     if len(trade_ids) != 1:
         return {"adopted": False,
