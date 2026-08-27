@@ -266,19 +266,28 @@ async def test_live_trade_with_no_live_orders_is_a_no_op(db, monkeypatch):
 
 # ── Structural: the frozen save_trade path is NOT the fix ─────────────────────
 def test_save_trade_update_still_omits_entry_price():
-    """db/models.py is frozen and deliberately untouched. This pins the reason the
-    additive UPDATE has to exist — if someone later adds entry_price to save_trade's
-    UPDATE, this test fails and the two writers must be reconciled deliberately."""
+    """This pins the reason the additive UPDATE has to exist — if someone later lets
+    save_trade's update path write entry_price, this test fails and the two writers
+    must be reconciled deliberately.
+
+    save_trade's update path used to be a separate ``UPDATE trades SET`` statement.
+    It is now the ``ON CONFLICT ... DO UPDATE SET`` clause of a single atomic upsert
+    (see tests/test_save_trade_atomicity.py); the column list is what matters, not
+    which statement carries it."""
     import ast
     import pathlib
     src = pathlib.Path("db/models.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.walk(ast.parse(src))
               if isinstance(n, ast.AsyncFunctionDef) and n.name == "save_trade")
-    updates = [c.value for n in ast.walk(fn) if isinstance(n, ast.Constant)
-               for c in [n] if isinstance(n.value, str) and "UPDATE trades SET" in n.value]
-    assert updates, "save_trade UPDATE statement not found — re-verify this fix"
-    assert "entry_price" not in updates[0], \
-        "save_trade's UPDATE now writes entry_price — two writers; reconcile deliberately"
+    sql = [n.value for n in ast.walk(fn)
+           if isinstance(n, ast.Constant) and isinstance(n.value, str)
+           and ("UPDATE trades SET" in n.value or "DO UPDATE SET" in n.value)]
+    assert sql, "save_trade update path not found — re-verify this fix"
+
+    marker = "DO UPDATE SET" if "DO UPDATE SET" in sql[0] else "UPDATE trades SET"
+    update_clause = sql[0].split(marker, 1)[1]
+    assert "entry_price" not in update_clause, \
+        "save_trade's update path now writes entry_price — two writers; reconcile deliberately"
 
 
 def _async(value):
