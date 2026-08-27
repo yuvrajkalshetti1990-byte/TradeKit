@@ -53,28 +53,51 @@ async def _execute_audit_insert(db: aiosqlite.Connection, trade_id, session_id, 
 
 
 async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = "") -> None:
-    """Save or update a trade in the database with strict provenance immutability."""
+    """Save or update a trade in the database with strict provenance immutability.
+
+    The row write is a SINGLE atomic upsert. It used to be SELECT-then-INSERT/UPDATE
+    across three statements on a deferred-isolation connection, so a concurrent writer
+    on the same trade_id (the 1 Hz tick loop's update_floating_pnl vs the entry/exit
+    paths) could slip into the gap between the read and the write: both callers saw
+    "no row", both took the INSERT branch, and the loser raised IntegrityError on the
+    trade_id PRIMARY KEY -- inside the entry path, i.e. after broker legs had filled.
+
+    Immutability is now enforced by the SQL itself instead of by branching: the
+    DO UPDATE clause names ONLY the mutable columns, so origin_type, entry_price,
+    entry_time, lots, provenance and the created-session/entry-snapshot fields are
+    physically unreachable on the update path.
+
+    NOT fixed here, deliberately: concurrent saves remain last-writer-wins on the
+    mutable columns, so a stale status="ACTIVE" save issued after a CLOSED write
+    still reopens the row. That is an ordering problem in the callers, not an
+    atomicity gap in this function, and refusing it here would be new behaviour in
+    a frozen file -- it would also break the legitimate CLOSED -> ACTIVE paths
+    (operator adoption, the repair scripts).
+    """
     async with get_db_connection() as db:
-        # Check if trade already exists to handle immutability and state transitions
+        # Read only to classify the audit event and to decide whether the ownership
+        # stamp is worth computing. NOT a correctness gate any more -- the upsert
+        # below is atomic regardless of what this sees.
         async with db.execute("SELECT status, origin_type FROM trades WHERE trade_id = ?", (trade.trade_id,)) as cursor:
             existing = await cursor.fetchone()
-        
-        old_status = existing[0] if existing else None
-        
-        if not existing:
-            # BA-3: stamp broker/data ownership (read-only routing lookup) on
-            # strategy PAPER trades. Skipped for replay rows so backtest stays
-            # byte-identical and does no per-trade file read. Never blocks a trade.
-            _own: dict | None = None
-            if not getattr(trade, "is_replay", False):
-                try:
-                    from app.services import broker_registry as _reg
-                    _own = _reg.ownership_for_role("STRATEGY")
-                except Exception:
-                    _own = None
 
-            # First time save: INSERT
-            await db.execute(
+        old_status = existing[0] if existing else None
+
+        # BA-3: stamp broker/data ownership (read-only routing lookup) on
+        # strategy PAPER trades. Skipped for replay rows so backtest stays
+        # byte-identical and does no per-trade file read. Never blocks a trade.
+        # Still gated on `not existing` so the 1 Hz floating-pnl saves do not pay for
+        # a routing lookup on every tick; the provenance columns are insert-only in
+        # the SQL below, so a stale read here cannot corrupt them either way.
+        _own: dict | None = None
+        if not existing and not getattr(trade, "is_replay", False):
+            try:
+                from app.services import broker_registry as _reg
+                _own = _reg.ownership_for_role("STRATEGY")
+            except Exception:
+                _own = None
+
+        await db.execute(
                 """
                 INSERT INTO trades
                 (trade_id, index_name, strike_label, strike_price, direction, option_type,
@@ -87,6 +110,22 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                  market_data_provider, historical_data_provider, execution_broker,
                  execution_account_id, execution_mode, execution_role)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_id) DO UPDATE SET
+                    exit_price          = excluded.exit_price,
+                    exit_time           = excluded.exit_time,
+                    exit_reason         = excluded.exit_reason,
+                    realized_pnl        = excluded.realized_pnl,
+                    status              = excluded.status,
+                    current_price       = excluded.current_price,
+                    highest_high        = excluded.highest_high,
+                    lowest_low          = excluded.lowest_low,
+                    sl_safe             = excluded.sl_safe,
+                    trailing_sl_active  = excluded.trailing_sl_active,
+                    trailing_sl_level   = excluded.trailing_sl_level,
+                    floating_pnl        = excluded.floating_pnl,
+                    resolution_type     = excluded.resolution_type,
+                    resolved_session_id = excluded.resolved_session_id,
+                    exit_snapshot_json  = excluded.exit_snapshot_json
                 """,
                 (
                     trade.trade_id,
@@ -130,40 +169,24 @@ async def save_trade(trade: TradeState, status: str = "CLOSED", date_str: str = 
                     _own["execution_mode"] if _own else None,
                     _own["execution_role"] if _own else None,
                 )
-            )
+        )
+
+        # Which branch did the upsert actually take? get_db_connection() yields a
+        # fresh connection, so last_insert_rowid() is 0 until an INSERT succeeds on
+        # it, and the DO UPDATE path performs no insert. This is the authoritative
+        # answer even if the SELECT above raced a concurrent writer: the audit event
+        # is classified from what the database did, not from what we predicted.
+        async with db.execute("SELECT last_insert_rowid()") as cursor:
+            row_inserted = bool((await cursor.fetchone())[0])
+
+        if row_inserted:
             await record_trade_event(trade.trade_id, trade.created_session_id, "TRADE_OPEN", None, status, payload={"origin": trade.origin_type}, db=db)
-        else:
-            # Update: EXCLUDE origin_type to enforce immutability
-            await db.execute(
-                """
-                UPDATE trades SET
-                exit_price = ?, exit_time = ?, exit_reason = ?, realized_pnl = ?, status = ?,
-                current_price = ?, highest_high = ?, lowest_low = ?, sl_safe = ?,
-                trailing_sl_active = ?, trailing_sl_level = ?, floating_pnl = ?,
-                resolution_type = ?, resolved_session_id = ?, exit_snapshot_json = ?
-                WHERE trade_id = ?
-                """,
-                (
-                    trade.exit_price if trade.exit_time else None,
-                    trade.exit_time.isoformat() if trade.exit_time else None,
-                    trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason,
-                    trade.realized_pnl if trade.exit_time else None,
-                    status,
-                    trade.current_price,
-                    trade.highest_high,
-                    trade.lowest_low,
-                    1 if trade.sl_safe else 0,
-                    1 if trade.trailing_sl_active else 0,
-                    trade.trailing_sl_level,
-                    trade.floating_pnl,
-                    trade.resolution_type.value if trade.resolution_type and hasattr(trade.resolution_type, "value") else (trade.resolution_type if trade.resolution_type else None),
-                    trade.resolved_session_id,
-                    getattr(trade, "exit_snapshot_json", None),
-                    trade.trade_id
-                )
-            )
-            if old_status != status:
-                await record_trade_event(trade.trade_id, trade.resolved_session_id, "STATE_TRANSITION", old_status, status, reason=trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason, db=db)
+        elif old_status is not None and old_status != status:
+            # `old_status is None` here means the SELECT saw no row but the upsert
+            # still took the UPDATE path -- i.e. we lost a race to a concurrent
+            # first-save. The winner already logged TRADE_OPEN; logging a
+            # None -> ACTIVE "transition" on top of it would be noise, not truth.
+            await record_trade_event(trade.trade_id, trade.resolved_session_id, "STATE_TRANSITION", old_status, status, reason=trade.exit_reason.value if hasattr(trade.exit_reason, "value") else trade.exit_reason, db=db)
         await db.commit()
 
 
