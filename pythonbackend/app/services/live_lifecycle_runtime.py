@@ -45,6 +45,13 @@ _ACTIVE_STATES = frozenset({
 # mistaken for one by the adoption conflict guard (2026-09-02).
 _SUPERSEDED_EXIT_STATES = frozenset({"CANCELLED", "REJECTED"})
 
+# Marks a live_orders row that records an operator's OWN broker round-trip, executed
+# outside TradeKit and adopted only so reconciliation can see it. Such a row belongs to
+# a manual_trades entry, NOT to a strategy trade, so strategy-order attribution must
+# skip it — otherwise a manual leg on a strike's symbol would make every later strategy
+# adoption on that symbol AMBIGUOUS_TRADE_MAPPING. See operator_adopt_manual_round_trip.
+_MANUAL_STANDALONE = "OPERATOR_ADOPTED_MANUAL_STANDALONE"
+
 # An entry order in one of these states proves NOTHING — it never reached the market.
 # Any other state (incl. in-flight/UNKNOWN) means a position may exist, so an exit
 # must be allowed through: never trap a real position behind this guard.
@@ -1023,6 +1030,18 @@ async def operator_reconcile_and_recover(
         r2 = await run_position_reconciliation(
             broker=broker, execution_account_id=execution_account_id, persist=True)
         clean = bool(r2.get("ok")) and not r2.get("blocked")
+
+        # 4b. Anything still unknown that no strategy trade could claim is, in practice,
+        # the operator's own broker activity. Propose (never record) the groups that net
+        # FLAT so one confirmation can finish the job; a group with net exposure is never
+        # proposable and stays BLOCKED. Proposals do not affect `clean`.
+        manual_proposals: list[dict[str, Any]] = []
+        if not clean:
+            try:
+                manual_proposals = await _build_manual_roundtrip_proposals(
+                    _actionable_mismatches(r2))
+            except Exception as exc:  # noqa: BLE001 — proposing never breaks recovery
+                logger.warning("MANUAL_PROPOSAL_ERROR | %s", type(exc).__name__)
         logger.warning(
             "OPERATOR_RECON_FINAL | clean=%s | overall=%s | blocking=%s | resolvedOrphans=%s "
             "| adoptedOrders=%s | adoptSkipped=%s",
@@ -1039,7 +1058,271 @@ async def operator_reconcile_and_recover(
                 # Stage 3A — surface the exact per-order mismatches from the final
                 # broker-truth reconciliation so the operator sees WHICH orders are
                 # unknown/working and the recommended action (not a bare "blocked").
-                "mismatches": _actionable_mismatches(r2)}
+                "mismatches": _actionable_mismatches(r2),
+                # 4b — flat, unattributable broker round-trips awaiting ONE operator
+                # confirmation. Proposals only: nothing here has been recorded.
+                "manualProposals": manual_proposals}
+
+
+def _fetch_broker_books(fetch_orderbook: Any = None, fetch_tradebook: Any = None
+                       ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """READ-ONLY orderbook + tradebook, or (…, error). Never raises."""
+    from app.adapters.zerodha_readonly import (
+        get_readonly_zerodha_creds, fetch_kite_orderbook, fetch_kite_tradebook)
+    creds = get_readonly_zerodha_creds()
+    if not creds:
+        return [], [], "NO_REGISTRY_CREDS"
+    api_key, access_token = creds
+    _ob = fetch_orderbook or fetch_kite_orderbook
+    _tb = fetch_tradebook or fetch_kite_tradebook
+    try:
+        ob = _ob(api_key=api_key, access_token=access_token) or {}
+        tb = _tb(api_key=api_key, access_token=access_token) or {}
+    except Exception as exc:  # noqa: BLE001
+        return [], [], f"FETCH_ERROR:{type(exc).__name__}"
+    if not ob.get("ok") or not tb.get("ok"):
+        return [], [], "FETCH_FAILED"
+    return list(ob.get("data") or []), list(tb.get("data") or []), None
+
+
+def _signed_qty(order: dict[str, Any]) -> int:
+    q = int(order.get("filled_quantity") or 0)
+    return -q if str(order.get("transaction_type") or "").upper() == "SELL" else q
+
+
+async def _build_manual_roundtrip_proposals(
+    mismatches: list[dict[str, Any]], *,
+    fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+) -> list[dict[str, Any]]:
+    """Propose (never record) the operator's OWN broker round-trips.
+
+    After the adopt loop, a BROKER_ORDER_DB_MISSING that no strategy trade can claim is
+    almost always the operator trading by hand at the broker. Production 2026-09-02: the
+    operator sold 23800CE @184.55 at 09:16:46 and bought it back @184.95 at 09:17:56 —
+    a complete position that belongs to no strategy trade, so per-order adoption (which
+    only ever records an EXIT leg of an existing trade) can never absorb it, and the
+    button could not converge.
+
+    A group is proposable ONLY when its unknown orders on one symbol net EXACTLY FLAT.
+    That is the safety property: a naked leg nets non-zero, so it can never be proposed
+    away — it stays BLOCKED for a human, exactly as before. Proposals are returned for
+    operator confirmation; this function records nothing.
+    """
+    unknown_ids = {str(m.get("brokerOrderId")) for m in mismatches
+                   if m.get("type") == "BROKER_ORDER_DB_MISSING" and m.get("brokerOrderId")}
+    if not unknown_ids:
+        return []
+    orders, trades, err = _fetch_broker_books(fetch_orderbook, fetch_tradebook)
+    if err:
+        logger.warning("MANUAL_PROPOSAL_FETCH_FAILED | %s", err)
+        return []
+
+    from app.adapters.zerodha_readonly import map_kite_order_status
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for o in orders:
+        if str(o.get("order_id")) not in unknown_ids:
+            continue
+        if map_kite_order_status(o.get("status"), o.get("filled_quantity")) != "FILLED":
+            continue
+        by_symbol.setdefault(str(o.get("tradingsymbol")), []).append(o)
+
+    proposals: list[dict[str, Any]] = []
+    for sym, group in sorted(by_symbol.items()):
+        net = sum(_signed_qty(o) for o in group)
+        legs = sorted(
+            ({"brokerOrderId": str(o.get("order_id")),
+              "side": str(o.get("transaction_type") or "").upper(),
+              "qty": int(o.get("filled_quantity") or 0),
+              "price": float(o.get("average_price") or 0.0),
+              "time": str(o.get("order_timestamp") or "")} for o in group),
+            key=lambda l: l["time"])
+        if net != 0:
+            logger.warning(
+                "MANUAL_PROPOSAL_REJECTED_NOT_FLAT | symbol=%s | net=%s | orders=%s "
+                "— net exposure is never proposable; stays BLOCKED", sym, net,
+                [l["brokerOrderId"] for l in legs])
+            continue
+        # Short-first convention: money received minus money paid.
+        realized = round(sum((1 if l["side"] == "SELL" else -1) * l["qty"] * l["price"]
+                             for l in legs), 2)
+        proposals.append({
+            "brokerSymbol": sym, "net": 0, "flat": True,
+            "brokerOrderIds": [l["brokerOrderId"] for l in legs],
+            "legs": legs, "realizedPnl": realized,
+            "direction": "SHORT" if legs and legs[0]["side"] == "SELL" else "LONG",
+            "qty": max((l["qty"] for l in legs), default=0),
+        })
+    if proposals:
+        logger.warning("MANUAL_PROPOSALS_AVAILABLE | count=%s | symbols=%s",
+                       len(proposals), [p["brokerSymbol"] for p in proposals])
+    return proposals
+
+
+async def operator_adopt_manual_round_trip(
+    *, broker_symbol: str, broker_order_ids: list[str], label: str | None = None,
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    index: str = "NIFTY", fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+) -> dict[str, Any]:
+    """Record ONE operator-confirmed manual broker round-trip. Operator-gated.
+
+    CLAUDE.md §11: Manual/QTP trading remains PAPER-only when originated in TradeKit. A
+    LIVE manual trade may exist in TradeKit only as an adopted record of a real broker
+    round-trip already executed by the operator outside TradeKit. TradeKit does not place
+    manual broker orders through this reconciliation path.
+
+    Writes a manual_trades row (execution_mode=LIVE) plus the live_orders/broker_fills
+    rows that let reconciliation SEE those orders. The strategy book is never touched:
+    no `trades` row, no strategy P&L, no strike state.
+
+    FAILS CLOSED. The client's order ids are never trusted — everything is re-verified
+    against fresh broker truth: every id must exist, be FILLED, be on `broker_symbol`,
+    be unknown to the DB, and the group must net EXACTLY FLAT. Read-only against the
+    broker; places, cancels and squares off nothing.
+    """
+    async with _recon_run_lock:
+        return await _operator_adopt_manual_round_trip_impl(
+            broker_symbol=broker_symbol, broker_order_ids=broker_order_ids, label=label,
+            broker=broker, execution_account_id=execution_account_id, index=index,
+            fetch_orderbook=fetch_orderbook, fetch_tradebook=fetch_tradebook)
+
+
+async def _operator_adopt_manual_round_trip_impl(
+    *, broker_symbol: str, broker_order_ids: list[str], label: str | None = None,
+    broker: str = "ZERODHA", execution_account_id: str | None = None,
+    index: str = "NIFTY", fetch_orderbook: Any = None, fetch_tradebook: Any = None,
+) -> dict[str, Any]:
+    """Lock-free impl — see operator_adopt_manual_round_trip for the contract."""
+    if not is_runtime_reconciliation_enabled():
+        return {"adopted": False, "reason": f"{RUNTIME_ENABLED_VAR}_NOT_TRUE"}
+    if not broker_symbol or not broker_order_ids:
+        return {"adopted": False, "reason": "MISSING_SYMBOL_OR_ORDER_IDS"}
+
+    orders, trades, err = _fetch_broker_books(fetch_orderbook, fetch_tradebook)
+    if err:
+        return {"adopted": False, "reason": err}
+
+    from app.adapters.zerodha_readonly import map_kite_order_status
+    wanted = [str(b) for b in broker_order_ids]
+    by_id = {str(o.get("order_id")): o for o in orders}
+
+    # 1. Every requested id must exist, be FILLED, and be on the named symbol.
+    group: list[dict[str, Any]] = []
+    for boid in wanted:
+        o = by_id.get(boid)
+        if o is None:
+            return {"adopted": False, "reason": "ORDER_NOT_FOUND_AT_BROKER",
+                    "brokerOrderId": boid}
+        if map_kite_order_status(o.get("status"), o.get("filled_quantity")) != "FILLED":
+            return {"adopted": False, "reason": "ORDER_NOT_FILLED", "brokerOrderId": boid}
+        if str(o.get("tradingsymbol")) != str(broker_symbol):
+            return {"adopted": False, "reason": "SYMBOL_MISMATCH", "brokerOrderId": boid,
+                    "brokerSymbol": o.get("tradingsymbol")}
+        group.append(o)
+
+    # 2. Re-derive flatness from broker truth — never from what the client sent.
+    net = sum(_signed_qty(o) for o in group)
+    if net != 0:
+        logger.warning("MANUAL_ADOPT_REFUSED_NOT_FLAT | symbol=%s | net=%s", broker_symbol, net)
+        return {"adopted": False, "reason": "NOT_FLAT", "net": net}
+
+    # 3. None of them may already be recorded (idempotency + no double-book).
+    from db.live_models import (
+        find_live_orders_by_symbol, insert_live_order, insert_broker_fill,
+    )
+    known = {str(r.get("broker_order_id")) for r in (await find_live_orders_by_symbol(broker_symbol))}
+    already = [b for b in wanted if b in known]
+    if already:
+        return {"adopted": False, "reason": "ALREADY_RECORDED", "brokerOrderIds": already}
+
+    # 4. Book the round-trip from the actual fills (never an LTP recompute).
+    legs = sorted(group, key=lambda o: str(o.get("order_timestamp") or ""))
+    qty = max((int(o.get("filled_quantity") or 0) for o in legs), default=0)
+    sells = [o for o in legs if str(o.get("transaction_type") or "").upper() == "SELL"]
+    buys = [o for o in legs if str(o.get("transaction_type") or "").upper() == "BUY"]
+    if not sells or not buys:
+        return {"adopted": False, "reason": "NOT_A_ROUND_TRIP"}
+    realized = round(
+        sum(int(o.get("filled_quantity") or 0) * float(o.get("average_price") or 0.0)
+            for o in sells)
+        - sum(int(o.get("filled_quantity") or 0) * float(o.get("average_price") or 0.0)
+              for o in buys), 2)
+    opened_short = str(legs[0].get("transaction_type") or "").upper() == "SELL"
+    entry_leg, exit_leg = (sells[0], buys[0]) if opened_short else (buys[0], sells[0])
+
+    manual_trade_id = f"MANUAL_LIVE_{broker_symbol}_{legs[0].get('order_id')}"
+    # record_adopted_live_round_trip is the ONLY writer that may set execution_mode=LIVE.
+    # save_manual_trade / upsert_single_leg_trade still hardcode PAPER, so a
+    # TradeKit-originated manual trade cannot be LIVE by construction (CLAUDE.md §11).
+    from db.manual_models import record_adopted_live_round_trip
+    await record_adopted_live_round_trip({
+        "manual_trade_id": manual_trade_id, "index_name": index,
+        "strike_label": "MANUAL", "strike_price": 0.0,
+        "direction": "SHORT" if opened_short else "LONG",
+        "source": "OPERATOR_ADOPTED_MANUAL", "price_mode": "BROKER_FILL",
+        "entry_price": float(entry_leg.get("average_price") or 0.0),
+        "entry_time": str(entry_leg.get("order_timestamp") or ""),
+        "exit_price": float(exit_leg.get("average_price") or 0.0),
+        "exit_time": str(exit_leg.get("order_timestamp") or ""),
+        "exit_reason": "OPERATOR_MANUAL_CLOSE",
+        "lots": 0, "lot_size": 0, "qty": qty,
+        "realized_pnl": realized,
+        "session_date": str(entry_leg.get("order_timestamp") or "")[:10],
+        "instrument_type": "SINGLE_LEG",
+        "leg": "CE" if str(broker_symbol).upper().endswith("CE") else "PE",
+        "symbol": broker_symbol, "price_source": "BROKER_FILL",
+        "execution_broker": broker, "execution_account_id": execution_account_id,
+        "execution_role": "OPERATOR_MANUAL",
+        "notes": label or None,
+    })
+
+    # 5. Record the orders + fills so reconciliation can SEE them. Tagged
+    #    _MANUAL_STANDALONE so strategy attribution skips them (see step 3 of
+    #    _operator_adopt_broker_order_impl).
+    from app.adapters.zerodha_readonly import (
+        kite_order_to_simulated, kite_trade_to_simulated_fill)
+    recorded: list[str] = []
+    for o in legs:
+        boid = str(o.get("order_id"))
+        sim = kite_order_to_simulated(o)
+        gid = f"MANUAL_ADOPT_{boid}"
+        lo_id = await insert_live_order({
+            "execution_broker": broker, "execution_account_id": execution_account_id,
+            "broker_symbol": broker_symbol, "broker_order_id": boid,
+            "order_side": sim.transaction_type, "transaction_type": sim.transaction_type,
+            "requested_qty": sim.requested_qty, "filled_qty": sim.filled_qty,
+            "avg_fill_price": sim.avg_fill_price, "status": "FILLED",
+            "straddle_group_id": gid, "correlation_id": f"{gid}_MANUAL",
+            "trade_id": manual_trade_id,
+            "reconciliation_status": _MANUAL_STANDALONE,
+            "reconciliation_reason": "OPERATOR_ADOPT_MANUAL_ROUND_TRIP",
+        })
+        for t in (t for t in trades if str(t.get("order_id")) == boid):
+            f = kite_trade_to_simulated_fill(t)
+            await insert_broker_fill({
+                "trade_id": manual_trade_id, "live_order_id": lo_id,
+                "execution_broker": broker, "execution_account_id": execution_account_id,
+                "broker_order_id": boid, "broker_fill_id": f.broker_fill_id,
+                "broker_symbol": broker_symbol, "transaction_type": f.transaction_type,
+                "fill_qty": f.fill_qty, "fill_price": f.fill_price,
+                "fill_time": f.fill_time, "source": "BROKER",
+            })
+        recorded.append(boid)
+
+    logger.warning(
+        "MANUAL_ROUND_TRIP_ADOPTED | manualTradeId=%s | symbol=%s | orders=%s | qty=%s "
+        "| realizedPnl=%s | label=%s",
+        manual_trade_id, broker_symbol, recorded, qty, realized, label)
+
+    # 6. Re-reconcile — the ONLY step that may persist CLEAN.
+    r = await run_position_reconciliation(
+        broker=broker, execution_account_id=execution_account_id, persist=True)
+    clean = bool(r.get("ok")) and not r.get("blocked")
+    return {"adopted": True, "manualTradeId": manual_trade_id,
+            "brokerSymbol": broker_symbol, "brokerOrderIds": recorded,
+            "qty": qty, "realizedPnl": realized, "label": label,
+            "clean": clean, "reason": r.get("overallStatus"),
+            "blockingReasons": r.get("blockingReasons"),
+            "mismatches": _actionable_mismatches(r)}
 
 
 async def operator_adopt_broker_order(
@@ -1162,6 +1445,13 @@ async def _operator_adopt_broker_order_impl(
     #
     # An unlinked row means local truth is incomplete; the honest answer is to refuse and
     # let an operator resolve it, exactly as the step-4 conflict guard does.
+    # A standalone manual round-trip the operator executed outside TradeKit is recorded
+    # against a manual_trades id, not a strategy trade. It is legitimately on this symbol
+    # and legitimately not a strategy order, so it must not participate in strategy
+    # attribution — counting it would make every later adoption on the symbol ambiguous.
+    existing = [o for o in existing
+                if str(o.get("reconciliation_status") or "") != _MANUAL_STANDALONE]
+
     unlinked = [o for o in existing if not o.get("trade_id")]
     if unlinked:
         logger.warning(
