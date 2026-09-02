@@ -74,3 +74,24 @@ export function adoptReconciliationOrder(
       `&index=${encodeURIComponent(index)}`,
   );
 }
+
+/**
+ * Operator confirmation of ONE manual broker round-trip surfaced as a
+ * `manualProposals` entry by Reconcile & Recover — a complete position the operator
+ * opened and closed themselves at the broker, outside TradeKit.
+ *
+ * Records it in the MANUAL book only (never the strategy book). The server re-verifies
+ * every order id against fresh broker truth and refuses anything that does not net
+ * exactly flat, so this call cannot record a naked leg away.
+ */
+export function adoptManualRoundTrip(
+  brokerSymbol: string,
+  brokerOrderIds: string[],
+  label: string | null,
+  index: string,
+): Promise<Response> {
+  return postJson(
+    `/api/v1/live/reconciliation/adopt-manual-trade?index=${encodeURIComponent(index)}`,
+    { brokerSymbol, brokerOrderIds, label },
+  );
+}

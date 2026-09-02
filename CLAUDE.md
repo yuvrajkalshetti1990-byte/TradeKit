@@ -229,6 +229,12 @@ QTP/manual trading is PAPER-only until broker fill ownership exists. Manual trad
 - Manual trades shown only in the Manual PAPER Trades section.
 - Preserve existing QTP popup UI unless user explicitly approves a UI redesign.
 
+**Adopted LIVE manual trades (operator-approved 2026-09-02):**
+
+> Manual/QTP trading remains PAPER-only when originated in TradeKit. A LIVE manual trade may exist in TradeKit only as an adopted record of a real broker round-trip already executed by the operator outside TradeKit. TradeKit does not place manual broker orders through this reconciliation path.
+
+Enforced by construction, not convention: `save_manual_trade()` and `upsert_single_leg_trade()` hardcode `execution_mode='PAPER'` and are unchanged. The ONLY writer that may set `'LIVE'` is `db/manual_models.py::record_adopted_live_round_trip()`, reachable solely from `operator_adopt_manual_round_trip()` — which re-verifies every order id against fresh broker truth and refuses any group that does not net EXACTLY flat (`NOT_FLAT`). A naked leg nets non-zero, so it can never be recorded away; it stays BLOCKED for a human. Adopted rows carry `source='OPERATOR_ADOPTED_MANUAL'`, and their `live_orders` rows carry `reconciliation_status='OPERATOR_ADOPTED_MANUAL_STANDALONE'` so strategy-order attribution skips them.
+
 CE/PE manual trades:
 
 - QTP shows live configured strikes from table-snapshot — never hardcoded strikes.

@@ -24,6 +24,7 @@ still never places or squares off, and still cannot fabricate a CLEAN verdict.
 from typing import Any
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/v1/live/reconciliation", tags=["live-reconciliation"])
 
@@ -116,4 +117,38 @@ async def adopt_broker_order(brokerOrderId: str, index: str = "NIFTY") -> dict[s
     the broker (records to the DB only); never places, cancels or squares off."""
     from app.services.live_lifecycle_runtime import operator_adopt_broker_order
     result = await operator_adopt_broker_order(broker_order_id=brokerOrderId, index=index)
+    return {"status": "success", "data": result}
+
+
+class ManualRoundTripBody(BaseModel):
+    brokerSymbol: str
+    brokerOrderIds: list[str]
+    label: str | None = None
+
+
+@router.post("/adopt-manual-trade")
+async def adopt_manual_round_trip(body: ManualRoundTripBody,
+                                  index: str = "NIFTY") -> dict[str, Any]:
+    """Operator-confirmed adoption of ONE manual broker round-trip (2026-09-02).
+
+    CLAUDE.md §11: Manual/QTP trading remains PAPER-only when originated in TradeKit. A
+    LIVE manual trade may exist in TradeKit only as an adopted record of a real broker
+    round-trip already executed by the operator outside TradeKit. TradeKit does not place
+    manual broker orders through this reconciliation path.
+
+    Confirms a ``manualProposals`` entry returned by Reconcile & Recover: records a
+    manual_trades row (execution_mode=LIVE, source=OPERATOR_ADOPTED_MANUAL) with P&L
+    computed from the ACTUAL broker fills, plus the live_orders/broker_fills rows that let
+    reconciliation see those orders, then re-reconciles. The strategy book is never
+    touched — no trades row, no strategy P&L, no strike state.
+
+    FAILS CLOSED and never trusts the request: every order id is re-verified against fresh
+    broker truth (must exist, be FILLED, be on brokerSymbol, be unknown to the DB) and the
+    group must net EXACTLY FLAT. A group with net exposure is refused (NOT_FLAT) so a naked
+    leg can never be recorded away. Read-only against the broker; places, cancels and
+    squares off nothing."""
+    from app.services.live_lifecycle_runtime import operator_adopt_manual_round_trip
+    result = await operator_adopt_manual_round_trip(
+        broker_symbol=body.brokerSymbol, broker_order_ids=body.brokerOrderIds,
+        label=body.label, index=index)
     return {"status": "success", "data": result}

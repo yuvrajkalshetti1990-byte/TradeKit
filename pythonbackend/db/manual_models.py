@@ -93,7 +93,8 @@ async def ensure_manual_trades_table() -> None:
                 historical_data_provider TEXT,
                 execution_broker         TEXT,
                 execution_account_id     TEXT,
-                execution_role           TEXT
+                execution_role           TEXT,
+                notes                    TEXT
             )
         """)
 
@@ -112,6 +113,8 @@ async def ensure_manual_trades_table() -> None:
             "execution_broker":         "ALTER TABLE manual_trades ADD COLUMN execution_broker TEXT",
             "execution_account_id":     "ALTER TABLE manual_trades ADD COLUMN execution_account_id TEXT",
             "execution_role":           "ALTER TABLE manual_trades ADD COLUMN execution_role TEXT",
+            # Operator label for an adopted LIVE round-trip (2026-09-02).
+            "notes":                    "ALTER TABLE manual_trades ADD COLUMN notes TEXT",
         }
         added: list[str] = []
         for col, ddl in migrations.items():
@@ -180,6 +183,78 @@ async def save_manual_trade(trade: dict[str, Any]) -> None:
         trade["manual_trade_id"], trade["index"], trade["label"],
         trade["direction"], trade["entry_price"],
     )
+
+
+async def record_adopted_live_round_trip(trade: dict[str, Any]) -> None:
+    """Record a CLOSED, LIVE manual round-trip the operator executed at the broker.
+
+    CLAUDE.md §11: Manual/QTP trading remains PAPER-only when originated in TradeKit. A
+    LIVE manual trade may exist in TradeKit only as an adopted record of a real broker
+    round-trip already executed by the operator outside TradeKit. TradeKit does not place
+    manual broker orders through this reconciliation path.
+
+    This is the ONLY writer that may set execution_mode='LIVE'. ``save_manual_trade`` and
+    ``upsert_single_leg_trade`` hardcode 'PAPER' and are unchanged, so a TradeKit-originated
+    manual trade still cannot be LIVE — the boundary is enforced by construction, not by
+    convention. Called only from operator_adopt_manual_round_trip, which re-verifies the
+    round-trip against fresh broker truth and refuses anything that is not exactly flat.
+
+    Inserts a terminal row: status CLOSED, both prices and times present, realized_pnl
+    computed from the ACTUAL broker fills.
+    """
+    now_str = datetime.now().isoformat()
+    async with get_db_connection() as db:
+        await db.execute(
+            """INSERT INTO manual_trades
+               (manual_trade_id, index_name, strike_label, strike_price,
+                direction, source, price_mode, entry_price, entry_time,
+                exit_price, exit_time, exit_reason,
+                lots, lot_size, qty, status, realized_pnl,
+                execution_mode, session_date, created_at, updated_at,
+                instrument_type, leg, symbol, price_source,
+                market_data_provider, historical_data_provider, execution_broker,
+                execution_account_id, execution_role, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                trade["manual_trade_id"],
+                trade["index_name"],
+                trade.get("strike_label") or "MANUAL",
+                trade.get("strike_price", 0.0),
+                trade["direction"],
+                trade.get("source") or "OPERATOR_ADOPTED_MANUAL",
+                trade.get("price_mode") or "BROKER_FILL",
+                trade["entry_price"],
+                trade["entry_time"],
+                trade["exit_price"],
+                trade["exit_time"],
+                trade.get("exit_reason") or "OPERATOR_MANUAL_CLOSE",
+                trade.get("lots", 0),
+                trade.get("lot_size", 0),
+                trade["qty"],
+                "CLOSED",
+                trade["realized_pnl"],
+                "LIVE",
+                trade.get("session_date"),
+                now_str,
+                now_str,
+                trade.get("instrument_type") or "SINGLE_LEG",
+                trade.get("leg"),
+                trade.get("symbol"),
+                trade.get("price_source") or "BROKER_FILL",
+                # Ownership is broker truth here, not the PAPER placeholder map.
+                trade.get("market_data_provider"),
+                trade.get("historical_data_provider"),
+                trade.get("execution_broker"),
+                trade.get("execution_account_id"),
+                trade.get("execution_role") or "OPERATOR_MANUAL",
+                trade.get("notes"),
+            ),
+        )
+        await db.commit()
+    logger.warning(
+        "MANUAL_LIVE_ROUND_TRIP_RECORDED | id=%s | symbol=%s | qty=%s | realized=%s",
+        trade["manual_trade_id"], trade.get("symbol"), trade["qty"], trade["realized_pnl"])
 
 
 async def upsert_single_leg_trade(trade: dict[str, Any]) -> tuple[str, dict[str, Any]]:

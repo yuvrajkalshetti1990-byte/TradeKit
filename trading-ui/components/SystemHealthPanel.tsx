@@ -15,7 +15,7 @@ import React, { useState } from 'react';
 import { useMarketHealth, useMarketHealthError } from '@/providers/MarketProvider';
 import { useExecutionMode } from '@/providers/StrategyProvider';
 import { useReadiness } from '@/providers/ValidationProvider';
-import { adoptReconciliationOrder, resolveReconciliation } from '@/services/validation';
+import { adoptReconciliationOrder, resolveReconciliation, adoptManualRoundTrip } from '@/services/validation';
 import BrokerAuthCapabilities from '@/components/BrokerAuthCapabilities';
 import SystemDiagnostics from '@/components/SystemDiagnostics';
 
@@ -230,8 +230,16 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
       cancelledOrders?: string[]; adoptedOrders?: string[];
       adoptSkipped?: { brokerOrderId?: string | null; reason?: string }[];
       mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
-                     reason?: string; recommendedAction?: string; adoptable?: boolean }[]
+                     reason?: string; recommendedAction?: string; adoptable?: boolean }[];
+      manualProposals?: { brokerSymbol?: string; brokerOrderIds?: string[]; realizedPnl?: number;
+                          direction?: string; qty?: number;
+                          legs?: { brokerOrderId?: string; side?: string; qty?: number;
+                                   price?: number; time?: string }[] }[];
     } | null>(null);
+  // 4b — a flat, unattributable broker round-trip awaiting ONE operator confirmation.
+  // Nothing is recorded until the operator confirms; the server re-verifies flatness.
+  const [manualLabel, setManualLabel] = useState<Record<string, string>>({});
+  const [confirmingManual, setConfirmingManual] = useState<string | null>(null);
   const runReconcileRecover = async () => {
     if (recovering) return;
     setRecovering(true);
@@ -244,10 +252,15 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
         cancelledOrders?: string[]; adoptedOrders?: string[];
         adoptSkipped?: { brokerOrderId?: string | null; reason?: string }[];
         mismatches?: { type?: string; brokerOrderId?: string | null; brokerSymbol?: string | null;
-                       reason?: string; recommendedAction?: string; adoptable?: boolean }[] };
+                       reason?: string; recommendedAction?: string; adoptable?: boolean }[];
+        manualProposals?: { brokerSymbol?: string; brokerOrderIds?: string[]; realizedPnl?: number;
+                            direction?: string; qty?: number;
+                            legs?: { brokerOrderId?: string; side?: string; qty?: number;
+                                     price?: number; time?: string }[] }[] };
       setRecoverResult({ clean: d.clean === true, reason: d.reason, blockingReasons: d.blockingReasons,
         cancelledOrders: d.cancelledOrders, adoptedOrders: d.adoptedOrders,
-        adoptSkipped: d.adoptSkipped, mismatches: d.mismatches });
+        adoptSkipped: d.adoptSkipped, mismatches: d.mismatches,
+        manualProposals: d.manualProposals });
     } catch {
       setRecoverResult({ clean: false, reason: 'REQUEST_FAILED' });
     } finally {
@@ -265,6 +278,21 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
       /* the refresh below surfaces the resulting state */
     } finally {
       setAdopting(null);
+      await runReconcileRecover();
+    }
+  };
+  // 4b — operator confirms ONE proposed manual round-trip. It is booked to the MANUAL
+  // book only; the strategy book is never touched. The server refuses anything that is
+  // not exactly flat, so confirming cannot record a naked leg away.
+  const runConfirmManual = async (sym?: string, ids?: string[]) => {
+    if (!sym || !ids?.length || confirmingManual) return;
+    setConfirmingManual(sym);
+    try {
+      await adoptManualRoundTrip(sym, ids, manualLabel[sym]?.trim() || null, indexName);
+    } catch {
+      /* the refresh below surfaces the resulting state */
+    } finally {
+      setConfirmingManual(null);
       await runReconcileRecover();
     }
   };
@@ -775,6 +803,74 @@ const SystemHealthPanel: React.FC<Props> = ({ indexName = 'NIFTY' }) => {
                       Unresolved {recoverResult.adoptSkipped!.length} order
                       {recoverResult.adoptSkipped!.length > 1 ? 's' : ''}: {recoverResult.adoptSkipped!
                         .map((s) => `${s.brokerOrderId ?? '?'} (${s.reason ?? 'skipped'})`).join(', ')}
+                    </div>
+                  )}
+                  {/* 4b — flat, unattributable broker round-trips: the operator's OWN
+                      trades, executed outside TradeKit. ONE confirmation each books them
+                      to the MANUAL book (never the strategy book) and re-reconciles.
+                      A group with net exposure is never proposed — it stays blocked. */}
+                  {(recoverResult.manualProposals?.length ?? 0) > 0 && (
+                    <div className="mt-2 rounded border border-amber-500/40 bg-amber-500/5 p-2">
+                      <div className="text-[11px] font-bold text-amber-300">
+                        Unrecognised broker activity — confirm to clear
+                      </div>
+                      <div className="text-[10px] text-gray-400 leading-snug mt-0.5">
+                        These orders net flat and belong to no strategy trade, so they look
+                        like your own manual trading at the broker. Confirming records them
+                        in the Manual book only — strategy P&amp;L is never touched.
+                      </div>
+                      {recoverResult.manualProposals!.map((p) => {
+                        const sym = p.brokerSymbol ?? '';
+                        const busy = confirmingManual === sym;
+                        return (
+                          <div key={sym} className="mt-2 border-t border-amber-500/20 pt-2">
+                            <div className="font-mono text-[11px] text-gray-200">{sym}</div>
+                            <table className="mt-1 text-[10px] font-mono text-gray-300">
+                              <tbody>
+                                {(p.legs ?? []).map((l) => (
+                                  <tr key={l.brokerOrderId}>
+                                    <td className={`pr-3 font-bold ${
+                                      l.side === 'SELL' ? 'text-red-300' : 'text-green-300'}`}>{l.side}</td>
+                                    <td className="pr-3">{l.qty}</td>
+                                    <td className="pr-3">@ {l.price}</td>
+                                    <td className="text-gray-500">{l.time}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                            <div className="mt-1 text-[10px]">
+                              <span className="text-gray-400">Net: </span>
+                              <span className="font-bold text-gray-200">FLAT</span>
+                              <span className="text-gray-400"> · Realised: </span>
+                              <span className={`font-bold ${
+                                (p.realizedPnl ?? 0) < 0 ? 'text-red-300' : 'text-green-300'}`}>
+                                ₹{(p.realizedPnl ?? 0).toFixed(2)}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={manualLabel[sym] ?? ''}
+                                onChange={(e) => setManualLabel((m) => ({ ...m, [sym]: e.target.value }))}
+                                placeholder="Label (optional) — e.g. hedge, misclick"
+                                className="flex-1 min-w-0 bg-gray-900 border border-gray-600 rounded px-2 py-1
+                                           text-[10px] text-gray-200 placeholder-gray-600"
+                              />
+                              <button
+                                onClick={() => runConfirmManual(sym, p.brokerOrderIds)}
+                                disabled={busy || recovering}
+                                className={`px-2.5 py-1 text-[10px] font-bold rounded border whitespace-nowrap ${
+                                  busy || recovering
+                                    ? 'bg-gray-700 text-gray-400 border-gray-600 cursor-not-allowed'
+                                    : 'bg-amber-600/20 text-amber-200 border-amber-600/40 hover:bg-amber-600/30'
+                                }`}
+                              >
+                                {busy ? 'Recording…' : 'Confirm — my trade'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                   {/* Stage 3A — actionable per-order detail: WHY it is still blocked. */}
