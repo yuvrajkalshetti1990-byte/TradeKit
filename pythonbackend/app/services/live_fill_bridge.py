@@ -5,7 +5,9 @@ real fills arrive asynchronously (ingested into ``broker_fills`` by the order po
 This module is the ONLY place that turns confirmed fills into strategy-position truth:
 
   * ENTRY confirmation — when BOTH entry legs are FILLED, set the trade's entry price
-    to the combined broker fill average (never the LTP estimate used at ACK time).
+    to the combined broker fill average (never the LTP estimate used at ACK time), and
+    re-anchor the RUNTIME risk price (``strike.ep`` / ``strike.epLong``) onto that same
+    fill so exit_engine's SL/target/TSL measure the price actually paid.
   * EXIT booking      — when BOTH exit legs are FILLED, compute realized P&L from the
     actual entry vs exit fills (``live_fill_pnl.compute_gross_pnl``), book it into
     ``trade.realized_pnl`` + ``strike.banked`` + ``record_trade_exit``, and clear
@@ -52,6 +54,68 @@ def _strike_for(runner: Any, trade: Any):
         return None
 
 
+def _reanchor_risk_price(runner: Any, trade: Any, old_ep: float | None,
+                         new_ep: float) -> str | None:
+    """Re-anchor the runtime risk price onto the confirmed broker fill.
+
+    ``entry_coordinator`` seeds ``strike.ep`` / ``strike.epLong`` from the
+    decision-time LTP BEFORE the adapter is awaited, so every fixed-SL, fixed-target
+    and TSL threshold in ``exit_engine`` measures a price that was never paid. The
+    broker fill is the price that was paid.
+
+    ``recovery_service`` already seeds these anchors from ``trades.entry_price`` on
+    restart, so without this the live and restart paths disagree — the path
+    divergence CLAUDE.md #3 warns about, and it is what hid this bug: production
+    2026-09-02, S2 decided 260.65 and filled 279.55, an 18.90-point slip that armed a
+    10-point SL 19 points too tight and stopped the trade out 7 seconds after entry.
+
+    SHORT (``ep``) and LONG (``epLong`` + ``hh``) are handled symmetrically. Never
+    raises; returns a log line, or None when nothing was re-anchored.
+    """
+    try:
+        if not new_ep or old_ep is None or new_ep == old_ep:
+            return None
+        # A confirmation landing after the exit must never re-arm a flat strike.
+        if getattr(trade, "exit_time", None) is not None:
+            return None
+        strike = _strike_for(runner, trade)
+        if strike is None:
+            return None
+        # ...nor clobber the anchor of a LATER trade already open on this strike.
+        if getattr(strike, "current_trade_id", None) != trade.trade_id:
+            return None
+        # Direction from the TRADE: strike.is_long may describe a newer position.
+        direction = getattr(getattr(trade, "direction", None), "value",
+                            getattr(trade, "direction", ""))
+        is_long = str(direction).upper() == "LONG"
+
+        if is_long:
+            strike.epLong = new_ep
+            # hh is seeded to the entry price at entry; advance it only while it is
+            # still that seed — once a real high has moved it, it is price data.
+            if getattr(strike, "hh", None) == old_ep:
+                strike.hh = new_ep
+        else:
+            strike.ep = new_ep
+            # SHORT's ll is seeded None and filled from the first bar low, so it is
+            # never the stale anchor — leave it alone.
+
+        # The trade-row seeds feed strike.ll / strike.hh back on restart
+        # (recovery_service). Left stale they fabricate `ep - ll` profit that never
+        # happened. Same rule: advance only while still the untouched seed.
+        for field in ("highest_high", "lowest_low"):
+            if getattr(trade, field, None) == old_ep:
+                setattr(trade, field, new_ep)
+
+        return (f"LIVE_ENTRY_ANCHOR_REPRICED | trade={trade.trade_id} | "
+                f"side={'LONG' if is_long else 'SHORT'} | oldEp={old_ep} | "
+                f"newEp={new_ep} | slipPoints={round(new_ep - old_ep, 2)}")
+    except Exception as exc:  # noqa: BLE001 — this module never raises
+        logger.warning("LIVE_ENTRY_ANCHOR_REPRICE_FAILED | trade=%s | %s",
+                       getattr(trade, "trade_id", "?"), type(exc).__name__)
+        return None
+
+
 async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
     """Reconcile one LIVE strategy trade against its broker fills. Idempotent; returns
     a small action summary. Never raises."""
@@ -90,6 +154,11 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
         if filled:
             combined = round(sum(float(s.get("avg_fill_price") or 0) for s in summaries.values()), 2)
             persisted = False
+            reanchored = None
+            # Captured BEFORE the overwrite — it is the decision-time anchor that
+            # exit_engine is still measuring against, and the seed value that tells
+            # _reanchor_risk_price which high/low fields are untouched.
+            old_ep = getattr(trade, "entry_price", None)
             if combined > 0:
                 trade.entry_price = combined
                 # The in-memory assignment above is NOT enough: db.models.save_trade
@@ -113,10 +182,17 @@ async def reconcile_trade(runner: Any, trade: Any) -> dict[str, Any]:
             # then reload as a phantom open position. Keyed on exit_time, the same
             # field save_trade itself uses to decide whether to write exit columns.
             still_open = getattr(trade, "exit_time", None) is None
+            # BEFORE _persist_trade: save_trade's DO UPDATE names highest_high and
+            # lowest_low, so the corrected seeds land in that same write.
+            if combined > 0:
+                reanchored = _reanchor_risk_price(runner, trade, old_ep, combined)
             await _persist_trade(trade, status="ACTIVE" if still_open else "CLOSED")
             logger.warning(
                 "LIVE_ENTRY_FILL_CONFIRMED | trade=%s | entryPrice=%s | persisted=%s | open=%s",
                 trade.trade_id, combined, persisted, still_open)
+            if reanchored:
+                logger.warning(reanchored)
+                actions.append("anchor_repriced")
             actions.append("entry_confirmed")
 
     # ── EXIT booking: realized P&L from actual fills, then close the trade row ─────
