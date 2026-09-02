@@ -61,13 +61,18 @@ async def test_scan_clean_when_no_orders(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_scan_records_in_flight_and_blocks_submit(db_ready):
+async def test_scan_records_in_flight_but_clean_active_does_not_block_submit(db_ready):
+    """The scan still SEES the in-flight order; it just no longer gates on it.
+
+    Clean-active is known, unsettled exposure. Only ambiguity gates — the two tests
+    directly below (UNKNOWN, RECONCILIATION_REQUIRED) are unchanged and still block.
+    """
     await _seed(oid="A1", status="ACKNOWLEDGED")
     r = await rt.startup_recovery_scan()
-    assert r["active_count"] == 1
+    assert r["active_count"] == 1, "visibility of in-flight orders must not regress"
     gate = await rt.is_new_live_submit_blocked()
-    assert gate["blocked"] is True
-    assert any("ACTIVE_ORDER_PRESENT" in x for x in gate["reasons"])
+    assert gate["blocked"] is False, gate["reasons"]
+    assert not any("ACTIVE_ORDER_PRESENT" in x for x in gate["reasons"])
 
 
 @pytest.mark.asyncio
@@ -168,12 +173,40 @@ async def test_rate_limit_blocks_after_kill_switch_passes(db_ready, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_submit_gate_blocks_when_inflight(db_ready, monkeypatch):
+async def test_submit_gate_allows_when_clean_active_inflight(db_ready, monkeypatch):
+    """A clean-active order in flight no longer stops the next send reaching the adapter.
+
+    This is what blocked sibling strikes at market open (prod 2026-09-02): S2's own
+    un-settled legs refused S3 and S4.
+    """
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     await _seed(oid="IF1", status="ACKNOWLEDGED")
     sent = []
+
+    async def _send():
+        sent.append(1)
+        return {"ok": True}
+
     r = await gm.guarded_place_order(
-        send_fn=lambda: sent.append(1),
+        send_fn=_send,
+        duplicate_check={"execution_broker": "ZERODHA", "broker_symbol": "Z", "side": "BUY"})
+    assert r["sent"] is True, r
+    assert sent == [1]
+
+
+@pytest.mark.asyncio
+async def test_submit_gate_still_blocks_when_ambiguous(db_ready, monkeypatch):
+    """...but an UNKNOWN order still stops it at the SUBMIT_GATE. Ambiguity is absolute."""
+    monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
+    await _seed(oid="IF2", status="UNKNOWN")
+    sent = []
+
+    async def _send():
+        sent.append(1)
+        return {"ok": True}
+
+    r = await gm.guarded_place_order(
+        send_fn=_send,
         duplicate_check={"execution_broker": "ZERODHA", "broker_symbol": "Z", "side": "BUY"})
     assert r["sent"] is False and r["reason"].startswith("SUBMIT_GATE") and sent == []
 

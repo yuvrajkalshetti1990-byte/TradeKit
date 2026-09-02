@@ -183,14 +183,30 @@ async def evaluate_live_readiness(
         operator_capability = False
     evidence["operatorCapabilityEnabled"] = operator_capability
 
-    # ── DB clean (no active / UNKNOWN / recon live orders) ───────────────────
+    # ── DB clean (no UNKNOWN / recon live orders) ────────────────────────────
+    # Ambiguity blocks; concurrency does not. A clean-active order (ACKNOWLEDGED,
+    # SUBMITTED, PARTIALLY_FILLED...) is a KNOWN order that simply has not settled —
+    # it says nothing about whether THIS submission is safe, and readiness has no
+    # order context with which to answer that. Concurrency is a per-submission
+    # question, so it is owned by the submit boundary
+    # (live_lifecycle_runtime.is_new_live_submit_blocked), which does carry the
+    # straddle_group_id. Same split this module already documents for operator
+    # capability: readiness reports TECHNICAL readiness, the boundary enforces.
+    #
+    # Counting clean-active orders here made multi-strike market-open entry
+    # structurally impossible: the strikes are entered sequentially inside one tick
+    # pass, so the first strike's own un-settled legs blocked every sibling. Prod
+    # 2026-09-02 — S2 entered 09:15:07, then S3 (09:15:08) and S4 (09:15:14) were
+    # both refused DB_ACTIVE_ORDERS:2 despite deciding ENTER, and the one-shot
+    # forced_entry flag was already burned. Every LIVE session since 2026-08-20 shows
+    # the same signature: exactly one strike per 3-minute bar.
+    #
+    # UNKNOWN and RECONCILIATION_REQUIRED still block absolutely, in BOTH gates.
     from app.services.live_lifecycle_runtime import scan_in_flight_live_orders
     summary = await scan_in_flight_live_orders()
-    evidence["dbActiveOrders"] = summary["active_count"]
+    evidence["dbActiveOrders"] = summary["active_count"]   # evidence only — see above
     evidence["dbUnknown"] = summary["unknown_count"]
     evidence["dbReconRequired"] = summary["recon_count"]
-    if summary["active_count"] > 0:
-        blockers.append(f"DB_ACTIVE_ORDERS:{summary['active_count']}")
     if summary["unknown_count"] > 0:
         blockers.append(f"DB_UNKNOWN_ORDERS:{summary['unknown_count']}")
     if summary["recon_count"] > 0:
