@@ -86,12 +86,32 @@ async def test_same_group_acknowledged_does_not_block(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_b_unrelated_action_still_blocked(db_ready):
-    """B: a different group's active order still blocks (ACTIVE_ORDER_PRESENT)."""
+async def test_b_unrelated_clean_active_no_longer_blocks(db_ready):
+    """B (SUPERSEDED): a different group's CLEAN-ACTIVE order no longer blocks.
+
+    T2D originally asserted the opposite — one straddle action in flight,
+    account-wide. That made multi-strike market-open entry structurally impossible:
+    the strikes are entered sequentially inside one tick pass, so the first strike's
+    own un-settled legs blocked every sibling. Prod 2026-09-02, S2 entered 09:15:07
+    and S3 (09:15:08) + S4 (09:15:14) were both refused DB_ACTIVE_ORDERS:2 after
+    deciding ENTER, with the one-shot forced_entry flag already burned.
+
+    A clean-active order is KNOWN exposure, not ambiguous exposure. Ambiguity — the
+    property this gate actually protects — is still absolute; see tests C and D,
+    which are unchanged.
+    """
     await _seed(status="ACKNOWLEDGED", group="SR_OTHER_GROUP", oid="X")
     g = await is_new_live_submit_blocked(straddle_group_id=_GROUP)
-    assert g["blocked"] is True
-    assert any("ACTIVE_ORDER_PRESENT" in r for r in g["reasons"])
+    assert g["blocked"] is False, g["reasons"]
+    assert not any("ACTIVE_ORDER_PRESENT" in r for r in g["reasons"])
+
+
+@pytest.mark.asyncio
+async def test_b2_unrelated_clean_active_does_not_block_without_a_group(db_ready):
+    """A caller with no straddle_group_id (cancel/modify) is not blocked either."""
+    await _seed(status="ACKNOWLEDGED", group="SR_OTHER_GROUP", oid="X")
+    g = await is_new_live_submit_blocked()
+    assert g["blocked"] is False, g["reasons"]
 
 
 @pytest.mark.asyncio

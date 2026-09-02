@@ -277,15 +277,19 @@ async def is_new_live_submit_blocked(
     straddle_group_id: str | None = None, strategy_side: str | None = None,
 ) -> dict[str, Any]:
     """The single gate for a FUTURE live submit. Returns
-    {"blocked": bool, "reasons": [...]} — blocked when any in-flight / UNKNOWN /
+    {"blocked": bool, "reasons": [...]} — blocked when an UNKNOWN or
     reconciliation-required order exists, or a blocking reconciliation state is
     persisted. Read-only; no broker call.
 
-    LIVE-7A T2D — straddle-group-aware: a clean-active order belonging to the SAME
-    ``straddle_group_id`` as the submission in progress (i.e. the sibling leg of the
-    same straddle action) does NOT count as a concurrent order, so both legs of one
-    straddle pass. UNKNOWN and reconciliation-required orders ALWAYS block,
-    regardless of group (ambiguity must never be waived).
+    LIVE-7A T2D seeded group-awareness so the two legs of ONE straddle could pass
+    together while any other clean-active order still blocked. That "one straddle
+    action in flight, account-wide" rule is SUPERSEDED: clean-active orders no longer
+    gate a new submit at all, regardless of group, because they are known — not
+    ambiguous — exposure. See the concurrency note in the body for the production
+    evidence (2026-09-02) and what replaced it.
+
+    UNKNOWN and reconciliation-required orders ALWAYS block, regardless of group:
+    ambiguity must never be waived.
 
     Project B3D — ``strategy_side`` (SHORT|LONG) selects the PER-SIDE reconciliation
     verdict, so an independent LONG and SHORT entry are gated by their own side's verdict
@@ -298,19 +302,26 @@ async def is_new_live_submit_blocked(
         reasons.append(f"UNKNOWN_ORDER_PRESENT:{summary['unknown_count']}")
     if summary["recon_count"] > 0:
         reasons.append(f"RECONCILIATION_REQUIRED:{summary['recon_count']}")
-    # Same-straddle sibling legs (clean active: not UNKNOWN, not recon-required) are
-    # ONE action, not concurrent orders — exclude them from the concurrency block.
-    same_group_clean = sum(
-        1 for o in summary["active"]
-        if straddle_group_id and o.get("straddle_group_id") == straddle_group_id
-        and o.get("status") != "UNKNOWN"
-        and o.get("reconciliation_status") != "RECONCILIATION_REQUIRED"
-    ) if straddle_group_id else 0
-    # Any OTHER (unrelated) active order still blocks a new send.
-    other_active = (summary["active_count"] - summary["unknown_count"]
-                    - summary["recon_count"] - same_group_clean)
-    if other_active > 0:
-        reasons.append(f"ACTIVE_ORDER_PRESENT:{other_active}")
+    # A clean-active order (ACKNOWLEDGED / SUBMITTED / PARTIALLY_FILLED...) is a
+    # KNOWN order that has simply not settled yet. It carries no ambiguity about
+    # current exposure, so it no longer blocks an unrelated send — whether it is the
+    # sibling leg of THIS straddle or a leg of a different strike's straddle.
+    #
+    # This used to block: `other_active` counted every clean-active order outside the
+    # caller's own straddle_group_id. Because the strikes are entered sequentially
+    # inside one tick pass, the first strike's own un-settled legs blocked every
+    # sibling strike, making multi-strike market-open entry structurally impossible.
+    # Prod 2026-09-02 — S2 entered 09:15:07; S3 (09:15:08) and S4 (09:15:14) both
+    # decided ENTER and were refused DB_ACTIVE_ORDERS:2, with the one-shot
+    # forced_entry flag already burned. Every LIVE session since 2026-08-20 shows the
+    # same signature: exactly one strike per 3-minute bar, the rest trickling in on
+    # later bars.
+    #
+    # What still blocks, unconditionally and in BOTH gates: UNKNOWN and
+    # RECONCILIATION_REQUIRED, handled above. Ambiguity is never waived — that is the
+    # property this gate exists to protect and it is fully intact. Throughput is
+    # owned by broker_rate_limit, not by this gate.
+    _ = straddle_group_id  # still accepted from callers; group identity no longer gates
     try:
         from app.adapters.live_reconciliation import is_live_entry_blocked_by_reconciliation
         if await is_live_entry_blocked_by_reconciliation(

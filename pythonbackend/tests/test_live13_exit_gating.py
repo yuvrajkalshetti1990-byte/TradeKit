@@ -171,12 +171,31 @@ async def test_exit_not_blocked_by_in_flight_order(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_entry_still_blocked_by_in_flight_order(db_ready, monkeypatch):
-    """ENTRY behavior UNCHANGED: an in-flight order still blocks a new entry."""
+async def test_entry_no_longer_blocked_by_clean_active_order(db_ready, monkeypatch):
+    """SUPERSEDED: a clean-active order on ANOTHER instrument no longer blocks an ENTRY.
+
+    It used to, and that is what stopped sibling strikes entering at market open
+    (prod 2026-09-02: S2's own ACKNOWLEDGED 23800 legs refused S3 and S4). A sibling
+    strike is a different instrument, hence the different symbol here; a clean-active
+    order on the SAME instrument is still stopped by live_duplicate_guard.
+
+    Ambiguity still blocks too — see the test below.
+    """
     _open_send_gates(monkeypatch)
-    await _seed(oid="IF2", status="ACKNOWLEDGED")
+    await _seed(oid="IF2", status="ACKNOWLEDGED", symbol="NIFTY2660923350CE")
     a = _RecAdapter()
     r = await ex.submit_live_order(order=_ENTRY, correlation_id="entry-c1", send_adapter=a)
+    assert r["sent"] is True, r
+    assert a.calls and a.calls[0][0] == "place"
+
+
+@pytest.mark.asyncio
+async def test_entry_still_blocked_by_ambiguous_order(db_ready, monkeypatch):
+    """An UNKNOWN order still blocks a new ENTRY at the submit gate."""
+    _open_send_gates(monkeypatch)
+    await _seed(oid="IF3", status="UNKNOWN")
+    a = _RecAdapter()
+    r = await ex.submit_live_order(order=_ENTRY, correlation_id="entry-c2", send_adapter=a)
     assert r["sent"] is False and str(r["reason"]).startswith("SUBMIT_GATE") and a.calls == []
 
 

@@ -116,13 +116,35 @@ async def test_rate_limit_blocks_before_send(db_ready, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_active_order_blocks_before_send(db_ready, monkeypatch):
+async def test_clean_active_order_does_not_block_send(db_ready, monkeypatch):
+    """SUPERSEDED: a clean-active order on ANOTHER instrument no longer blocks a send.
+
+    It used to block, which made concurrent straddles impossible (prod 2026-09-02:
+    S2's own ACKNOWLEDGED 23800 legs refused S3's 23850 entry). A sibling strike is a
+    DIFFERENT instrument, which is why this seeds a different symbol.
+
+    Two protections deliberately remain and are covered below:
+      * same instrument       -> live_duplicate_guard (DUPLICATE_ACTIVE_INSTRUMENT)
+      * ambiguous (UNKNOWN)   -> submit gate
+    """
     monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
     monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
-    await _seed(oid="IF1", status="ACKNOWLEDGED")
+    await _seed(oid="IF1", status="ACKNOWLEDGED", symbol="NIFTY2660923350CE")
     a = _RecAdapter()
     r = await ex.submit_live_order(order=_GOOD_ORDER, correlation_id="c1", send_adapter=a)
-    assert r["sent"] is False and r["reason"].startswith("SUBMIT_GATE") and a.calls == []
+    assert r["sent"] is True, r
+    assert a.calls and a.calls[0][0] == "place"
+
+
+@pytest.mark.asyncio
+async def test_clean_active_order_on_SAME_instrument_still_blocks(db_ready, monkeypatch):
+    """Relaxing concurrency must not open the door to double-sending one leg."""
+    monkeypatch.setattr(ks, "assert_broker_mutation_allowed", lambda action="MUTATION": None)
+    monkeypatch.setattr(zla, "live_send_allowed", lambda: True)
+    await _seed(oid="IF1", status="ACKNOWLEDGED")   # same symbol as _GOOD_ORDER
+    a = _RecAdapter()
+    r = await ex.submit_live_order(order=_GOOD_ORDER, correlation_id="c1", send_adapter=a)
+    assert r["sent"] is False and r["reason"].startswith("DUPLICATE") and a.calls == []
 
 
 @pytest.mark.asyncio

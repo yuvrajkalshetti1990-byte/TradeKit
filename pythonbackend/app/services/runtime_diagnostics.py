@@ -292,13 +292,18 @@ _BLOCKER_PREFIX: list[tuple[str, dict[str, str]]] = [
             "and all technical prerequisites are healthy. Check orchestrator logs for stand-down reasons."
         ),
     }),
+    # DB_ACTIVE_ORDERS is no longer emitted as a blocker: a clean-active order is known,
+    # not ambiguous, exposure and does not gate a new submit. Kept as a mapping so any
+    # historical blocker string still resolves to a readable diagnosis.
     ("DB_ACTIVE_ORDERS:", {
         "layer": "RECONCILIATION",
-        "evidence": "scan_in_flight_live_orders() found active live_orders rows",
+        "evidence": "scan_in_flight_live_orders() found active live_orders rows "
+                    "(historical — no longer emitted as a blocker)",
         "owner": "app/services/live_lifecycle_runtime.py:scan_in_flight_live_orders()",
         "remediation": (
-            "Active unresolved LIVE orders exist in DB. Wait for the order poller to reconcile, "
-            "or manually resolve via Zerodha console + scripts/live_reconcile.py."
+            "Unsettled LIVE orders exist in DB. These no longer block new entries — only "
+            "UNKNOWN (DB_UNKNOWN_ORDERS) and reconciliation-required (DB_RECON_REQUIRED) do. "
+            "If you are seeing this string, it came from a stored verdict predating that change."
         ),
     }),
     ("DB_UNKNOWN_ORDERS:", {

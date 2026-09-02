@@ -5,11 +5,14 @@ leg-2 via the single-submit gate? READ-ONLY certification — no production chan
 LIVE stays disabled (we monkeypatch kill/capability IN-PROCESS only to exercise the
 dormant gate; nothing real is sent).
 
-Finding (proven below): the submit gate `is_new_live_submit_blocked` blocks a new
-submit whenever ANY active order exists (`other_active > 0`,
-live_lifecycle_runtime.py:84-86; `_ACTIVE_STATES` includes ACKNOWLEDGED, line 32).
-So leg-1 ACKNOWLEDGED → leg-2 blocked with ACTIVE_ORDER_PRESENT → two-leg NOT
-SUPPORTED today.
+Original finding: the submit gate blocked whenever ANY active order existed
+(`other_active > 0`), so leg-1 ACKNOWLEDGED → leg-2 blocked with
+ACTIVE_ORDER_PRESENT → two-leg NOT supported. T2D then carved out same-group legs.
+
+Current behaviour (proven below): clean-active orders do not gate a new submit at
+all. Only UNKNOWN and reconciliation-required do. Two-leg is supported, and so are
+concurrent straddles on different strikes — the concurrency block was what made
+multi-strike market-open entry structurally impossible (prod 2026-09-02).
 """
 from __future__ import annotations
 
@@ -82,12 +85,16 @@ async def test_gate_clean_allows(db_ready):
 
 
 @pytest.mark.asyncio
-async def test_gate_blocks_on_acknowledged_active(db_ready):
-    """B: leg-1 ACKNOWLEDGED → leg-2 is NOT permitted (ACTIVE_ORDER_PRESENT)."""
+async def test_gate_allows_on_acknowledged_active(db_ready):
+    """B (SUPERSEDED): leg-1 ACKNOWLEDGED no longer blocks leg-2 or any other send.
+
+    An ACKNOWLEDGED order is known, unsettled exposure — not ambiguous exposure.
+    Ambiguity still blocks absolutely; see C (UNKNOWN) and D (recon-required) below.
+    """
     await _seed(status="ACKNOWLEDGED")
     g = await is_new_live_submit_blocked()
-    assert g["blocked"] is True
-    assert any("ACTIVE_ORDER_PRESENT" in r for r in g["reasons"])
+    assert g["blocked"] is False, g["reasons"]
+    assert not any("ACTIVE_ORDER_PRESENT" in r for r in g["reasons"])
 
 
 @pytest.mark.asyncio
