@@ -39,6 +39,12 @@ _ACTIVE_STATES = frozenset({
     "CANCEL_REQUESTED", "MODIFY_REQUESTED", "UNKNOWN", "RECONCILIATION_REQUIRED",
 })
 
+# Terminal states in which an order reached the market but closed NOTHING. Paired
+# with filled_qty == 0 this identifies a SUPERSEDED exit attempt — a leg that was
+# placed, never filled, and cancelled/rejected. It is not an exit, and must not be
+# mistaken for one by the adoption conflict guard (2026-09-02).
+_SUPERSEDED_EXIT_STATES = frozenset({"CANCELLED", "REJECTED"})
+
 # An entry order in one of these states proves NOTHING — it never reached the market.
 # Any other state (incl. in-flight/UNKNOWN) means a position may exist, so an exit
 # must be allowed through: never trap a real position behind this guard.
@@ -1052,13 +1058,16 @@ async def operator_adopt_broker_order(
     OPERATOR_ADOPTED_MANUAL EXIT leg, book realized P&L from the ACTUAL broker fills via
     the existing live_fill bridge (never an LTP recompute), then re-reconcile.
 
-    FAIL CLOSED at every step. Notably, if the trade already has an EXIT leg for this
+    FAIL CLOSED at every step. Notably, if the trade already has a REAL EXIT leg for this
     option (a tangled / phantom case like the 2026-07-17 late-filling exit that re-opened
     the opposite position), adoption REFUSES (ADOPT_CONFLICT_EXISTING_EXIT) and defers to
     the manual repair — auto-booking across a phantom round-trip would produce a wrong
-    P&L. Read-only against the broker except the DB records; never places/cancels/squares
-    off. Operator-triggered only; serialized by the shared recon lock. Injection seams
-    (fetch_*, get_runner_fn, reconcile_trade_fn) keep it fully offline in tests."""
+    P&L. "Real" means it filled, or is still able to fill; a TERMINAL exit leg with zero
+    fills closed nothing and is ignored as a superseded attempt (2026-09-02 — see the
+    step-4 guard). Read-only against the broker except the DB records; never
+    places/cancels/squares off. Operator-triggered only; serialized by the shared recon
+    lock. Injection seams (fetch_*, get_runner_fn, reconcile_trade_fn) keep it fully
+    offline in tests."""
     async with _recon_run_lock:
         return await _operator_adopt_broker_order_impl(
             broker_order_id=broker_order_id, broker=broker,
@@ -1171,15 +1180,48 @@ async def _operator_adopt_broker_order_impl(
     trade_id = trade_ids[0]
 
     # 4. Conflict guard — refuse a tangled/phantom leg; defer to manual repair.
+    #
+    # "Existing EXIT leg" means a leg that actually CLOSED something. A terminal
+    # exit order with zero fills closed nothing — it is a superseded attempt, and
+    # treating it as a real exit blocks adoption of the order that did the closing.
+    # Production 2026-09-02: the S2 PE exit rested unfilled while the kill switch
+    # engaged mid-exit, was CANCELLED at 09:18:29 with filled_qty=0, and the operator
+    # closed the naked PE by hand at 09:17:56. Reconcile & Recover then refused that
+    # manual close with ADOPT_CONFLICT_EXISTING_EXIT — pointing at the cancelled
+    # placeholder — so the trade kept a CE-only P&L and the block could not clear.
+    #
+    # Anything else still refuses, unchanged: a filled or partially-filled exit is a
+    # real exit, and a non-terminal one (working, UNKNOWN) may still fill, so both
+    # remain conflicts. Only terminal-and-zero-fill is newly ignored.
     from app.services.live_fill_bridge import reconcile_trade
     from app.services.live_order_identity import _intent_of, _leg_of
     leg = "CE" if str(sym).upper().endswith("CE") else "PE"
     existing_orders = await get_live_orders_for_trade(trade_id)
-    if any(_intent_of(o) == "EXIT" and _leg_of(o) == leg for o in existing_orders):
+
+    def _closed_something(o: dict[str, Any]) -> bool:
+        """True when this exit leg is a real exit — filled, or still able to fill."""
+        try:
+            if float(o.get("filled_qty") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            return True  # unparseable qty → treat as real, fail closed
+        return str(o.get("status") or "").upper() not in _SUPERSEDED_EXIT_STATES
+
+    conflicting = [o for o in existing_orders
+                   if _intent_of(o) == "EXIT" and _leg_of(o) == leg and _closed_something(o)]
+    superseded = [o for o in existing_orders
+                  if _intent_of(o) == "EXIT" and _leg_of(o) == leg and not _closed_something(o)]
+    if conflicting:
         logger.warning("ADOPT_CONFLICT | trade=%s | leg=%s | order=%s — existing EXIT leg; "
                        "manual repair required", trade_id, leg, broker_order_id)
         return {"adopted": False, "reason": "ADOPT_CONFLICT_EXISTING_EXIT",
                 "tradeId": trade_id, "leg": leg}
+    if superseded:
+        logger.warning(
+            "ADOPT_SUPERSEDED_EXIT_IGNORED | trade=%s | leg=%s | order=%s | superseded=%s "
+            "— terminal exit leg(s) with zero fills closed nothing; adoption proceeds",
+            trade_id, leg, broker_order_id,
+            [(o.get("broker_order_id"), o.get("status")) for o in superseded])
 
     # 4b. Project B3B — side attribution for the adopted leg (after all structural
     # refusals, before recording). The adopted order belongs to exactly ONE existing
