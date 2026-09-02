@@ -532,6 +532,52 @@ async def set_trade_entry_price(trade_id: str, entry_price: float) -> bool:
         return (cur.rowcount or 0) > 0
 
 
+async def set_trade_realized_pnl(trade_id: str, realized_pnl: float,
+                                 exit_price: float | None = None) -> bool:
+    """Rewrite a TERMINAL trade's realized P&L to the fill-derived truth.
+
+    Same additive-UPDATE precedent as ``set_trade_entry_price`` — deliberately OFF the
+    frozen ``db.models.save_trade`` path, because rebooking needs to happen for a trade
+    that is no longer in ``active_trades`` and therefore has no TradeState to persist.
+
+    WHY (2026-09-02): ``_book_live_close`` is the only thing that computes fill-based
+    realized P&L, and it runs ONLY while the trade is still in ``active_trades``. When a
+    manual exit leg is adopted AFTER the trade went terminal, the order and its fills are
+    recorded but the P&L is never recomputed — the row keeps a partial, single-leg figure
+    forever. Production: NIFTY_SHORT_c0aafb98 booked -243.75 (CE leg only) while the DB
+    held all four fills proving -445.25.
+
+    Writes realized_pnl (and exit_price when given); touches no status, entry, provenance
+    or lifecycle field. Rejects a non-finite P&L. Returns True when a row was updated.
+    """
+    import math
+
+    from db.database import get_db_connection
+
+    if not isinstance(realized_pnl, (int, float)) or isinstance(realized_pnl, bool):
+        return False
+    pnl = float(realized_pnl)
+    if not math.isfinite(pnl):
+        return False
+
+    sets, params = ["realized_pnl = ?"], [pnl]
+    if exit_price is not None:
+        if not isinstance(exit_price, (int, float)) or isinstance(exit_price, bool):
+            return False
+        xp = float(exit_price)
+        if not math.isfinite(xp) or xp <= 0:
+            return False
+        sets.append("exit_price = ?")
+        params.append(xp)
+    params.append(trade_id)
+
+    async with get_db_connection() as db:
+        cur = await db.execute(
+            f"UPDATE trades SET {', '.join(sets)} WHERE trade_id = ?", tuple(params))
+        await db.commit()
+        return (cur.rowcount or 0) > 0
+
+
 async def set_trade_option_type(trade_id: str, option_type: str) -> bool:
     """Correct a strategy trade's recorded SHAPE to what the broker actually opened.
 
@@ -598,6 +644,28 @@ async def get_trade_execution_id(trade_id: str) -> str | None:
         return None
     val = row[0] if not isinstance(row, dict) else row.get("execution_id")
     return str(val) if val else None
+
+
+async def get_trade_accounting_row(trade_id: str) -> dict[str, Any] | None:
+    """The few ``trades`` columns needed to rebook a terminal trade's P&L, or None.
+
+    Deliberately narrow: direction (entry side), realized_pnl (what is booked now),
+    lots/lot_size (the banked-points divisor), date (is this today?) and strike_label
+    (which strike's banked to correct). Read-only.
+    """
+    from db.database import get_db_connection
+
+    cols = ("direction", "realized_pnl", "lots", "lot_size", "date", "strike_label")
+    async with get_db_connection() as db:
+        async with db.execute(
+            f"SELECT {', '.join(cols)} FROM trades WHERE trade_id = ?", (trade_id,)
+        ) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return {c: row.get(c) for c in cols}
+    return dict(zip(cols, row))
 
 
 async def get_trade_direction(trade_id: str) -> str | None:

@@ -348,6 +348,117 @@ async def _recover_stuck_exit_legs(runner: Any, trade: Any,
     return acted
 
 
+async def rebook_terminal_trade_pnl(runner: Any, trade_id: str) -> dict[str, Any]:
+    """Recompute a TERMINAL trade's realized P&L from every broker fill it now has.
+
+    ``_book_live_close`` is the only thing that derives fill-based P&L, and it runs ONLY
+    while the trade is still in ``runner.state.active_trades``. So when a manual exit leg
+    is ADOPTED after the trade has already gone CLOSED/ORPHANED, the order and its fills
+    are recorded and then nothing recomputes the money — the row keeps whatever partial
+    figure it had when it closed.
+
+    Production 2026-09-02, NIFTY_SHORT_c0aafb98: the engine's PE exit was cancelled
+    unfilled, so the trade booked the CE leg alone (-243.75). The operator's real PE close
+    was adopted later; the DB then held all four fills proving -445.25, and the row still
+    said -243.75. Nothing in the system would ever have corrected it.
+
+    Only rebooks a COMPLETE round-trip — every leg with a filled entry AND a filled exit.
+    A trade still missing an exit leg is left alone (its P&L is legitimately partial and
+    the position may still be open). Never touches status, lifecycle, ``active_trades`` or
+    ``current_trade_id``: the trade is already terminal and stays that way. ``strike.banked``
+    is corrected by the DELTA only, and only for a same-day trade, so nothing double-counts.
+
+    Never raises. Returns {"rebooked": bool, ...}.
+    """
+    try:
+        from db.live_models import get_live_orders_for_trade, set_trade_realized_pnl
+        from app.services.live_fill_pnl import compute_gross_pnl, fills_for_order
+
+        orders = await get_live_orders_for_trade(trade_id)
+        if not orders:
+            return {"rebooked": False, "reason": "NO_LIVE_ORDERS"}
+
+        def _filled(o: dict[str, Any]) -> bool:
+            try:
+                return float(o.get("filled_qty") or 0) > 0
+            except (TypeError, ValueError):
+                return False
+
+        entry_by_leg = {_leg_of(o): o for o in orders if _intent_of(o) == "ENTRY" and _filled(o)}
+        exit_by_leg = {_leg_of(o): o for o in orders if _intent_of(o) == "EXIT" and _filled(o)}
+        if not entry_by_leg:
+            return {"rebooked": False, "reason": "NO_FILLED_ENTRY_LEGS"}
+        missing = sorted(set(entry_by_leg) - set(exit_by_leg))
+        if missing:
+            # A leg with no filled exit is an OPEN leg, not a mispriced one.
+            return {"rebooked": False, "reason": "INCOMPLETE_ROUND_TRIP", "openLegs": missing}
+
+        trade = next((t for t in getattr(getattr(runner, "state", None), "active_trades", []) or []
+                      if getattr(t, "trade_id", None) == trade_id), None)
+        if trade is not None:
+            # Still live — _book_live_close owns it; rebooking here would double-count.
+            return {"rebooked": False, "reason": "TRADE_STILL_ACTIVE"}
+
+        from db.live_models import get_trade_accounting_row
+        row = await get_trade_accounting_row(trade_id)
+        if not row:
+            return {"rebooked": False, "reason": "TRADE_ROW_NOT_FOUND"}
+        entry_side = "SELL" if str(row.get("direction") or "").upper() == "SHORT" else "BUY"
+
+        total = 0.0
+        for leg, ent_o in entry_by_leg.items():
+            res = compute_gross_pnl(await fills_for_order(ent_o["id"]),
+                                    await fills_for_order(exit_by_leg[leg]["id"]),
+                                    entry_side=entry_side)
+            total += float(res.get("gross_pnl") or 0.0)
+        new_pnl = round(total, 2)
+        old_pnl = round(float(row.get("realized_pnl") or 0.0), 2)
+        exit_combined = round(
+            sum(float(o.get("avg_fill_price") or 0.0) for o in exit_by_leg.values()), 2)
+
+        if new_pnl == old_pnl:
+            return {"rebooked": False, "reason": "ALREADY_CORRECT", "realizedPnl": new_pnl}
+
+        persisted = await set_trade_realized_pnl(trade_id, new_pnl,
+                                                 exit_combined if exit_combined > 0 else None)
+
+        # Correct today's runtime banked by the DELTA only. A prior-day trade never
+        # contributes to today's banked, so it must not be adjusted.
+        banked_delta = None
+        try:
+            from datetime import datetime as _dt
+            if str(row.get("date") or "") == _dt.now(_IST).strftime("%Y-%m-%d"):
+                strike = _strike_for(runner, _S(row))
+                if strike is not None:
+                    lot_size = (getattr(getattr(runner, "_index_config", None), "lot_size", 0)
+                                or int(row.get("lot_size") or 0) or 25)
+                    lots = int(row.get("lots") or 1) or 1
+                    banked_delta = (new_pnl - old_pnl) / (lots * lot_size)
+                    strike.banked += banked_delta
+        except Exception as exc:  # noqa: BLE001 — the DB row is the book of record
+            logger.warning("ADOPT_REBOOK_BANKED_SKIPPED | trade=%s | %s",
+                           trade_id, type(exc).__name__)
+
+        logger.warning(
+            "ADOPT_REBOOK_PNL | trade=%s | oldPnl=%s | newPnl=%s | exitPrice=%s | "
+            "persisted=%s | bankedDelta=%s | legs=%s",
+            trade_id, old_pnl, new_pnl, exit_combined, persisted, banked_delta,
+            sorted(entry_by_leg))
+        return {"rebooked": bool(persisted), "trade_id": trade_id,
+                "oldRealizedPnl": old_pnl, "realizedPnl": new_pnl,
+                "exitPrice": exit_combined, "bankedDelta": banked_delta}
+    except Exception as exc:  # noqa: BLE001 — this module never raises
+        logger.error("ADOPT_REBOOK_ERROR | trade=%s | %s", trade_id, type(exc).__name__)
+        return {"rebooked": False, "reason": f"ERROR:{type(exc).__name__}"}
+
+
+class _S:
+    """Minimal strike_label carrier so _strike_for can resolve a DB row."""
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        self.strike_label = row.get("strike_label")
+
+
 async def _book_live_close(runner: Any, trade: Any, entry: list[dict[str, Any]],
                            exits: list[dict[str, Any]],
                            exit_summaries: dict[str, dict[str, Any]]) -> None:
