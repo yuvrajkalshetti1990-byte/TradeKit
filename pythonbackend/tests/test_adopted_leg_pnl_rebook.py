@@ -29,6 +29,7 @@ Pinned here:
 from __future__ import annotations
 
 import types
+from datetime import datetime
 
 import pytest
 
@@ -36,7 +37,11 @@ from app.services import live_fill_bridge as fb
 
 _CE, _PE = "NIFTY2690823800CE", "NIFTY2690823800PE"
 _TID = "NIFTY_SHORT_c0aafb98"
-_TODAY = "2026-09-02"
+# Must track the SAME clock the code under test reads. The banked adjustment is
+# gated on row["date"] == today (a prior-day trade never moves today's banked),
+# so a hardcoded date turns the same-day test into a prior-day test the next
+# morning and it silently asserts the wrong branch. Do NOT hardcode this.
+_TODAY = datetime.now(fb._IST).strftime("%Y-%m-%d")
 
 
 def _order(oid, leg, intent, filled=65, price=0.0):
