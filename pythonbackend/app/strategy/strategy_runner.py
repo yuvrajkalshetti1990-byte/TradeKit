@@ -161,6 +161,19 @@ def _trailing_closed_loss_streak(trades_desc: list[dict]) -> int:
     return streak
 
 
+def compute_bar_target(now: datetime, tf: int) -> datetime | None:
+    """Candle that just CLOSED, or None if it precedes today's session open.
+
+    Pre-open targets (09:12 for tf=3 at the 09:15:03 wake) name a bar NSE never
+    printed; processing one runs the exit engine on the PRIOR SESSION's OHLC.
+    """
+    target = now.replace(minute=(now.minute // tf) * tf, second=0, microsecond=0) - timedelta(minutes=tf)
+    session_open = now.replace(
+        hour=MARKET_OPEN_HOUR, minute=MARKET_OPEN_MINUTE, second=0, microsecond=0
+    )
+    return None if target < session_open else target
+
+
 class StrategyRunner:
     """
     Main strategy execution engine with per-strike state machines.
@@ -704,21 +717,21 @@ class StrategyRunner:
                     # Exchange Timestamp Authority: Target the candle that just CLOSED.
                     # Snap to the previous tf-minute grid boundary (Fyers uses open-time as candle timestamp).
                     # E.g. tf=5, now=14:20:03 → floor(20/5)*5=20 → 14:20:00 - 5min = 14:15:00
-                    tf_floor_min = (now.minute // tf) * tf
-                    target_time = now.replace(minute=tf_floor_min, second=0, microsecond=0) - timedelta(minutes=tf)
-                    await self._process_bar(target_time)
+                    target_time = compute_bar_target(now, tf)
+                    if target_time is None:
+                        logger.info("PRE_OPEN_BAR_SKIPPED | now=%s | tf=%d", now.isoformat(), tf)
+                    else:
+                        await self._process_bar(target_time)
 
-                    # Session-open early anchor: if the computed target fell BEFORE 09:15
-                    # (e.g. 09:12 on market-open day), the _process_bar above got a
-                    # CANDLE_MISS. Proactively fetch today's 09:15 open and seed day_open
-                    # now so the UI OPEN/CHANGE is correct from 09:15:03 onward rather
-                    # than waiting until 09:18:03 when the 09:15 candle is normally
-                    # processed as a completed bar.
-                    # Called AFTER _process_bar so the signal/entry loop inside it saw a
-                    # consistent prior-session day_open (avoids mixed-state entries).
+                    # Session-open early anchor: on the first market-hours wake the
+                    # computed target falls BEFORE 09:15 (e.g. 09:12 on tf=3), so no bar
+                    # is processed at all — the anchor is the only work done on that wake.
+                    # Proactively fetch today's 09:15 open and seed day_open now so the UI
+                    # OPEN/CHANGE is correct from 09:15:03 onward rather than waiting until
+                    # 09:18:03 when the 09:15 candle is normally processed as a completed bar.
                     _session_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
                     _today = now.date()
-                    if (target_time <= _session_open <= now
+                    if ((target_time is None or target_time <= _session_open) and _session_open <= now
                             and getattr(self, "_session_anchor_date", None) != _today):
                         await self._acquire_session_open_anchor(now)
                         self._session_anchor_date = _today
