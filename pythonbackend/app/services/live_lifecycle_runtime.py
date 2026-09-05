@@ -1026,6 +1026,32 @@ async def operator_reconcile_and_recover(
             logger.warning("OPERATOR_RECON_ADOPT_LOOP | adopted=%s | skipped=%s",
                            adopted_orders, adopt_skipped)
 
+        # 3c. Rebook sweep (2026-09-02) — self-heal the accounting, don't just fix it
+        # going forward. A leg adopted in an EARLIER pass (or by the per-order button)
+        # left its trade terminal with a partial, single-leg P&L, and nothing would ever
+        # revisit it. Recompute every current-session terminal trade whose fills now
+        # prove a different number. Idempotent: a trade already correct, still active, or
+        # missing an exit leg is skipped, so this is safe to run on every click.
+        rebooked_trades: list[dict[str, Any]] = []
+        try:
+            from app.services.live_fill_bridge import rebook_terminal_trade_pnl
+            from db.live_models import get_current_session_live_orders
+            from app.runtime.registry import get_runner
+            from app.strategy.types import IndexType
+            _runner = get_runner(IndexType(index))
+            seen_trades = {t for t in (str(o.get("trade_id") or "")
+                                       for o in await get_current_session_live_orders()) if t}
+            for tid in sorted(seen_trades):
+                res = await rebook_terminal_trade_pnl(_runner, tid)
+                if res.get("rebooked"):
+                    rebooked_trades.append(res)
+        except Exception as exc:  # noqa: BLE001 — a rebook never aborts recovery
+            logger.warning("OPERATOR_RECON_REBOOK_SWEEP_ERROR | %s", type(exc).__name__)
+        if rebooked_trades:
+            logger.warning("OPERATOR_RECON_REBOOKED | %s",
+                           [(r.get("trade_id"), r.get("oldRealizedPnl"),
+                             r.get("realizedPnl")) for r in rebooked_trades])
+
         # 4. Recon #2 (fresh broker truth) — the ONLY step that may persist CLEAN.
         r2 = await run_position_reconciliation(
             broker=broker, execution_account_id=execution_account_id, persist=True)
@@ -1061,7 +1087,10 @@ async def operator_reconcile_and_recover(
                 "mismatches": _actionable_mismatches(r2),
                 # 4b — flat, unattributable broker round-trips awaiting ONE operator
                 # confirmation. Proposals only: nothing here has been recorded.
-                "manualProposals": manual_proposals}
+                "manualProposals": manual_proposals,
+                # 3c — terminal trades whose realized P&L was recomputed from the full
+                # fill set (an adopted leg the close path could no longer book).
+                "rebookedTrades": rebooked_trades}
 
 
 def _fetch_broker_books(fetch_orderbook: Any = None, fetch_tradebook: Any = None
@@ -1564,7 +1593,15 @@ async def _operator_adopt_broker_order_impl(
 
     # 6. Book P&L from fills via the existing bridge (books only when BOTH exit legs
     #    are present; otherwise records truth and waits for the other leg's adoption).
+    #
+    #    If the trade is no longer ACTIVE, the bridge's close path cannot run — it is
+    #    gated on `trade in active_trades`. That is the common case for an adopted leg:
+    #    the trade went terminal precisely BECAUSE its own exit leg failed, and the
+    #    operator closed by hand afterwards. Without the rebook branch the order and its
+    #    fills are recorded and the money is never recomputed, leaving a permanently
+    #    partial figure (prod 2026-09-02: -243.75 booked, -445.25 provable from fills).
     booked = None
+    rebooked = None
     try:
         if get_runner_fn is not None:
             runner = get_runner_fn()
@@ -1577,6 +1614,9 @@ async def _operator_adopt_broker_order_impl(
         if trade is not None:
             _rc = reconcile_trade_fn or reconcile_trade
             booked = await _rc(runner, trade)
+        else:
+            from app.services.live_fill_bridge import rebook_terminal_trade_pnl
+            rebooked = await rebook_terminal_trade_pnl(runner, trade_id)
     except Exception as exc:  # noqa: BLE001 — booking never crashes adoption
         logger.error("ADOPT_BOOK_ERROR | trade=%s | %s", trade_id, type(exc).__name__)
 
@@ -1587,7 +1627,10 @@ async def _operator_adopt_broker_order_impl(
     logger.warning("ADOPT_FINAL | trade=%s | order=%s | clean=%s | booked=%s",
                    trade_id, broker_order_id, clean, booked)
     return {"adopted": True, "tradeId": trade_id, "leg": leg,
-            "liveOrderId": live_order_id, "booked": booked, "clean": clean,
+            "liveOrderId": live_order_id, "booked": booked,
+            # Present when the trade was already terminal and its P&L was recomputed
+            # from the full fill set instead (see rebook_terminal_trade_pnl).
+            "rebooked": rebooked, "clean": clean,
             "reason": r.get("overallStatus"),
             "blockingReasons": r.get("blockingReasons"),
             "mismatches": _actionable_mismatches(r)}
