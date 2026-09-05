@@ -427,11 +427,10 @@ class DayOpenService:
         Does NOT update indicators, the candle buffer, bar_index, or
         last_data_received_at. Does NOT trigger entries or exits.
 
-        Called once per trading day from _run_loop immediately after the
-        first _process_bar() that targets a pre-09:15 slot (CANDLE_MISS at
-        09:12 on market-open day). Calling it AFTER _process_bar ensures the
-        signal/entry loop in that same _process_bar invocation uses a
-        consistent prior-session day_open rather than a mixed state.
+        Called once per trading day from _run_loop on the first market-hours
+        wake, whose computed bar target falls before 09:15 (09:12 on tf=3).
+        That pre-open target is skipped (PRE_OPEN_BAR_SKIPPED) — no bar is
+        processed on that wake, so this anchor is the only work done there.
         """
         from app.strategy.data_engine import fetch_strike_candles
 
