@@ -219,9 +219,43 @@ class BarProcessor:
             
             last_rejection = "NONE"
 
+            # A position opened STRICTLY INSIDE this bar must not be risk-checked
+            # against this bar's extremes — they include price action that predates it.
+            # 2026-09-07 S3: the 09:15 bar's high (188.55) WAS its open, printed at
+            # 09:15:00.000; the forced entry opened at 09:15:00.660308 with ep=157.95 and
+            # a 20-pt stop at 177.95. At the 09:18:03 pass check_short_exit saw
+            # bar_high >= stop and fired FIXED_SL against a print from 660ms before the
+            # trade existed. The straddle never traded through 177.95 after the entry,
+            # which is exactly why the 1 Hz tick loop — which owns risk for that bar —
+            # correctly never fired.
+            #
+            # STRICTLY '>' is the whole design: candle-path, replay and backfill entries
+            # are stamped at EXACTLY the bar timestamp, so this is never true for them and
+            # the guard is dead code off the tick path. Only a tick-path (market-open
+            # forced) entry carries sub-second precision and trips it. Replay cert and
+            # restart parity must therefore be byte-identical.
+            #
+            # Converse of the DIV-013 precedent below: don't enter on the bar we just
+            # exited; don't exit on the bar we just entered mid-flight.
+            # strike.et is the single entry-time field — entry_coordinator writes it on
+            # BOTH the long and short branches, and a strike holds one position at a time.
+            #
+            # The tzinfo check is fail-open insurance, not logic: current_time is always
+            # MARKET_TZ-aware, and this is the FIRST direct et-vs-current_time comparison
+            # in this file (line ~530 compares isoformat strings instead). Every et in
+            # practice is aware — entry_coordinator copies current_time, and rehydration
+            # parses an offset-bearing ISO string — but a naive value from some future or
+            # legacy writer would raise here and halt the bar loop for EVERY strike. On a
+            # naive et we fall through to the exact pre-guard behavior instead.
+            _entered_mid_bar = (
+                strike.et is not None
+                and strike.et.tzinfo is not None
+                and strike.et > current_time
+            )
+
             # --- 1. Short Exit ---
             exited_short = False
-            if strike.has_short:
+            if strike.has_short and not _entered_mid_bar:
                 exit_result, new_ll, new_sl_safe = check_short_exit(
                     lSig=strike.lSig,
                     ep=strike.ep,
@@ -355,8 +389,9 @@ class BarProcessor:
                     if signal.sell: last_rejection = reason
 
             # --- 3. Long Exit ---
+            # Same mid-bar entry guard as the short exit above (see comment there).
             exited_long = False
-            if strike.has_long:
+            if strike.has_long and not _entered_mid_bar:
                 exit_result, new_hh = check_long_exit(
                     lSigLong=strike.lSigLong,
                     epLong=strike.epLong,
