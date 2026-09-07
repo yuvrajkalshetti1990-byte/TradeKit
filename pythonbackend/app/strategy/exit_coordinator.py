@@ -17,6 +17,7 @@ without the full parity battery (replay cert + restart parity).
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from typing import Any
 
@@ -52,6 +53,14 @@ class ExitCoordinator:
         # is missing from the in-memory active_trades list; read after the reset it
         # would always say "STR" and a CE/PE trade would settle at the COMBINED close.
         _shape_hint = getattr(strike, "active_option_type", None)
+        # Risk anchor for the booked exit price, captured here for the same reason as
+        # _shape_hint — read it before any state reset. (ep/epLong survive the reset
+        # today, but the reset is what this ordering block exists to defend against.)
+        # getattr, not attribute access: this method's standing contract is that an exit
+        # must NEVER fail on a lookup — the same reason _shape_hint above uses getattr.
+        # A missing anchor falls through to the resolve_exit_price fallback below.
+        _exit_ep = (getattr(strike, "ep", None) if _exit_direction == "SHORT"
+                    else getattr(strike, "epLong", None))
         if getattr(exit_result, "reason", None) == "TIME_EXIT":
             self._r._time_exit_fired.add(_exit_direction)
 
@@ -72,19 +81,57 @@ class ExitCoordinator:
         # The runner has DECIDED the exit above (signal/time/structure/panic exit,
         # strike-state reset). The adapter only OWNS HOW the PAPER trade is closed:
         # close_trade + banked + exit_snapshot_json + record_trade_exit +
-        # capture_drift + current_trade_id clear + EXIT_EVIDENCE log. Behavior is
-        # byte-identical: same exit price source (strike.close at this instant),
-        # same realized_pnl formula, same DB CLOSED row shape, same API/UI contract.
-        # Opening Trade Mode: CE/PE opening trades settle at their leg's price;
-        # STR trades keep strike.close byte-identical (resolve_exit_price default).
+        # capture_drift + current_trade_id clear + EXIT_EVIDENCE log. Same
+        # realized_pnl formula, same DB CLOSED row shape, same API/UI contract.
+        # The exit PRICE source is described in the block below — it is the exit
+        # engine's pnl_points, no longer strike.close. (This comment previously
+        # claimed strike.close; that was the defect corrected below.)
         # Defensive getattr chain: an exit must NEVER fail on this lookup — a
         # missing runner.state / unknown trade falls back to _shape_hint (the strike's
         # pre-reset instrument) and only then to the pre-feature behavior.
+        # ── Booked exit price comes from the exit engine's own pnl_points ──────────
+        # The frozen exit engine ALREADY computes the settlement for every reason, on
+        # the held instrument, relative to the entry anchor:
+        #   SHORT  FIXED_SL      pnl = -(fixed_sl)              -> ep + fixed_sl
+        #          FIXED_TARGET  pnl = fixed_target             -> ep - fixed_target
+        #          TRAILING_SL   pnl = ep - (ll + tsl_dist)     -> ll + tsl_dist
+        #          TIME/SMART/SIGNAL_EXIT  pnl = ep - r_close   -> r_close
+        #   LONG   mirrored: exit_price = epLong + pnl_points
+        # This path used to DISCARD pnl_points and re-derive the price from
+        # strike.close. Two consequences, both seen in production 2026-09-07 S3:
+        #   1. A level-based exit booked at the close, not the level. The engine said
+        #      FIXED_SL = -20.00 points; the row booked +3.90 — a stop loss recorded as
+        #      a gain, a 23.90-point error on one trade.
+        #   2. Even a close-based exit was mis-booked, because every `await` above
+        #      yields to _tick_update, which overwrites strike.close. pnl_points was
+        #      computed from the frozen candle snapshot and cannot drift.
+        # For close-based reasons this is the SAME number by construction (ep - (ep -
+        # r_close) == r_close), so the change is confined to what was actually wrong.
+        # The engine is untouched; we simply stop throwing its answer away.
+        #
+        # LIVE is unaffected either way: _book_live_close overwrites exit_price and
+        # realized_pnl from broker fills. This governs the PAPER book.
+        #
+        # resolve_exit_price remains the fallback for a missing/unusable anchor, so a
+        # must-complete exit still books rather than failing.
         from app.strategy.leg_pricing import resolve_exit_price
         _trades = getattr(getattr(self._r, "state", None), "active_trades", None) or []
         _trade = next((t for t in _trades if t.trade_id == trade_id), None)
-        exit_price = resolve_exit_price(strike, _trade, strike.close,
-                                        fallback_option_type=_shape_hint)
+        _pnl_points = getattr(exit_result, "pnl_points", None)
+        exit_price = None
+        if (_exit_ep is not None
+                and isinstance(_pnl_points, (int, float))
+                and not isinstance(_pnl_points, bool)
+                and math.isfinite(_exit_ep) and math.isfinite(_pnl_points)):
+            exit_price = ((_exit_ep - _pnl_points) if _exit_direction == "SHORT"
+                          else (_exit_ep + _pnl_points))
+            # An option settles above zero; a non-positive derivation means the anchor
+            # or the points are not trustworthy, so defer to the observed price.
+            if not math.isfinite(exit_price) or exit_price <= 0:
+                exit_price = None
+        if exit_price is None:
+            exit_price = resolve_exit_price(strike, _trade, strike.close,
+                                            fallback_option_type=_shape_hint)
         adapter_result = await self._r.execution_service.execute_exit(
             trade_id=trade_id,
             label=label,
