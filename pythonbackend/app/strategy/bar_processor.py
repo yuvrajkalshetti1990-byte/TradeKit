@@ -253,6 +253,33 @@ class BarProcessor:
                 and strike.et > current_time
             )
 
+            # Mirror image of the guard above, closing the other half of DIV-013.
+            # DIV-013 ("don't enter on the bar we just exited") is implemented by the
+            # `exited_short` / `exited_long` flags, which only ever see exits taken by
+            # THIS candle pass. A tick-path exit inside the same bar leaves both flags
+            # False, so the bar's own signal re-enters a strike that already traded
+            # inside that bar — and the new trade is stamped at the BAR timestamp, so it
+            # lands in the book before the tick entry it followed.
+            #
+            # Production 2026-09-10, S2 (NIFTY 23400): market-open forced entry at
+            # 09:15:01.309 (ep=241.5) -> tick FIXED_SL at 09:15:18 (261.5). At 09:18:07
+            # the candle pass over the 09:15 bar found the strike flat, `exited_short`
+            # False, and opened a second SHORT at the bar close 250.7 stamped
+            # 2026-09-10T09:15:00 — two S2 entries one second apart in the P&L table.
+            #
+            # STRICTLY '>' for the same reason as _entered_mid_bar: candle-path, replay
+            # and backfill exits stamp strike.xt at EXACTLY the bar timestamp, so this is
+            # never true for them (they are already covered by exited_short/exited_long)
+            # and the guard is dead code off the tick path. Replay cert and restart
+            # parity must therefore be byte-identical. It covers exactly one bar — the
+            # next bar's current_time is past xt and entries resume normally.
+            # tzinfo check is the same fail-open insurance as above.
+            _exited_mid_bar = (
+                strike.xt is not None
+                and strike.xt.tzinfo is not None
+                and strike.xt > current_time
+            )
+
             # --- 1. Short Exit ---
             exited_short = False
             if strike.has_short and not _entered_mid_bar:
@@ -318,7 +345,7 @@ class BarProcessor:
                     f"ENTRY_BLOCKED_STALE_TICK | side=SHORT | strike={label.value} | "
                     f"time={current_time.strftime('%H:%M:%S')} IST"
                 )
-            if not exited_short and not strike.has_short and not strike.has_long and not self._r._mtm_halted.get("account") and not _entry_frozen:
+            if not exited_short and not _exited_mid_bar and not strike.has_short and not strike.has_long and not self._r._mtm_halted.get("account") and not _entry_frozen:
                 scope_ok = self._r.config.short.scope.is_in_scope(label.value) if self._r.config.short.restrict_scope else True
                 allowed, reason = can_enter_short(
                     sell_cond=signal.sell,
@@ -441,7 +468,7 @@ class BarProcessor:
                     f"ENTRY_BLOCKED_STALE_TICK | side=LONG | strike={label.value} | "
                     f"time={current_time.strftime('%H:%M:%S')} IST"
                 )
-            if not exited_long and not strike.has_long and strike.lSig == 0 and not self._r._mtm_halted.get("account") and not _entry_frozen:
+            if not exited_long and not _exited_mid_bar and not strike.has_long and strike.lSig == 0 and not self._r._mtm_halted.get("account") and not _entry_frozen:
                 scope_ok = self._r.config.long.scope.is_in_scope(label.value) if self._r.config.long.restrict_scope else True
                 allowed, reason = can_enter_long(
                     close=c_close,
